@@ -40,6 +40,17 @@ import type {
   ReviewSubmissionV1,
 } from "./ports-github-requests.ts";
 
+/** Advisory scheduling mode of one strict issue read. */
+export interface GitHubIssueReadOptionsV1 {
+  /**
+   * Read issue state without native dependency-relation enrichment. Matches the
+   * batched live-input observation, not authoritative intake or step evidence.
+   * Relations remain unknown, never an empty blocker set; authoritative reads
+   * omit this option and retain the trusted enrichment policy.
+   */
+  liveInputsOnly?: boolean;
+}
+
 /** Optional enrichment or advisory-only mode of one strict check read. */
 export interface GitHubChecksReadOptionsV1 {
   /** Include older runs on the exact head for an enrolled gate's native backstop. */
@@ -118,7 +129,10 @@ export interface GitHubPort {
   readUnfilteredIssue?(
     issueNumber: number,
   ): Promise<PortResultV1<GitHubIssueV1 | null>>;
-  readIssue(issueNumber: number): Promise<PortResultV1<GitHubIssueV1 | null>>;
+  readIssue(
+    issueNumber: number,
+    options?: GitHubIssueReadOptionsV1,
+  ): Promise<PortResultV1<GitHubIssueV1 | null>>;
   listOpenIssues(
     options?: GitHubIssueListOptionsV1,
   ): Promise<PortResultV1<GitHubIssueV1[]>>;

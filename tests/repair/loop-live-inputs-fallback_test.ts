@@ -3,11 +3,20 @@ import assert from "node:assert/strict";
 import { INACTIVE_CI_MINUTES } from "../../src/budget/ci-minutes.ts";
 import { RollingStartBudget } from "../../src/budget/mod.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
+import { GitHubPortImpl } from "../../src/github/impl.ts";
+import { scopeLocalRepairIssues } from "../../src/host/local-github.ts";
 import { DurableGitHubCooldownGate } from "../../src/repair/github-cooldown.ts";
 import { PassLiveInputs } from "../../src/repair/loop-live-inputs.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import { PASS_SUMMARY_LINE_KIND } from "../../src/repair/pass-summary-line.ts";
 import { repositoryConfig } from "../budget/helpers.ts";
+import {
+  FakeAuthProvider,
+  FakeCooldownGate,
+  FakeGitExecutor,
+  FakeReviewService,
+  issueWire,
+} from "../github/helpers.ts";
 import { SHA1, SHA2, T0, workRecord } from "../state/helpers.ts";
 import {
   FakeClock,
@@ -90,7 +99,7 @@ function network(clock: FakeClock) {
   let active = 0;
   let peak = 0;
   let calls = 0;
-  const read = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const read = async <T>(operation: () => T | Promise<T>): Promise<T> => {
     calls++;
     active++;
     peak = Math.max(peak, active);
@@ -405,4 +414,88 @@ Deno.test("repair fallback: a slow base tip overlaps live reads for 60 records",
   assert.equal(unchanged.summary.recordsSkipped, 60);
   assert.equal(rig.state.repairHead, head);
   assert.deepEqual(rig.state.repair!.reservations, []);
+});
+
+Deno.test("repair fallback: 60 issue observations do not depend on GraphQL relations", async () => {
+  const rig = makeRig();
+  const net = network(rig.clock);
+  let issueReads = 0;
+  let relationReads = 0;
+  let closedIssue: number | null = null;
+  const port = new GitHubPortImpl({
+    repository: rig.work[0].repository,
+    clock: rig.clock,
+    auth: new FakeAuthProvider(),
+    cooldownGate: new FakeCooldownGate(),
+    git: new FakeGitExecutor(),
+    reviewService: new FakeReviewService(),
+    trustedPrAuthor: "sentinel",
+    trustedReviewer: "sentinel-reviewer",
+    trustedResolutionAuthors: [],
+    includeIssueRelations: true,
+    http: (request) =>
+      net.read(() => {
+        const path = new URL(request.url).pathname;
+        if (path === "/graphql") {
+          relationReads++;
+          return { status: 503, headers: new Headers(), bodyText: "" };
+        }
+        const match = path.match(/\/issues\/(\d+)$/);
+        assert.ok(match, `unexpected advisory request: ${path}`);
+        issueReads++;
+        const number = Number(match[1]);
+        return {
+          status: 200,
+          headers: new Headers(),
+          bodyText: JSON.stringify(issueWire({
+            number,
+            state: number === closedIssue ? "closed" : "open",
+          })),
+        };
+      }),
+  });
+  // Exercise the hosted scope wrapper and real port/client forwarding, with
+  // native dependencies enabled. Only the issue's REST state is advisory input.
+  const scoped = scopeLocalRepairIssues(port);
+  rig.github.readIssue = scoped.readIssue.bind(scoped);
+
+  const startedAt = rig.clock.now();
+  const first = await pass(rig);
+  assert.ok(
+    rig.clock.now() - startedAt <= 8_000,
+    "60 REST issue reads need at most eight waves, with no GraphQL round trips",
+  );
+  assert.equal(first.summary.recordsRead, 60);
+  assert.equal(first.summary.batchUnavailable, 1);
+  assert.equal(first.stepped.length, 60);
+  assert.equal(issueReads, 60);
+  assert.equal(relationReads, 0);
+
+  rig.clock.advance(5 * 60_000);
+  const head = rig.state.repairHead;
+  const unchanged = await pass(rig);
+  assert.equal(unchanged.summary.recordsSkipped, 60);
+  assert.deepEqual(unchanged.stepped, []);
+  assert.equal(rig.state.repairHead, head, "unchanged inputs cost no write");
+  assert.equal(issueReads, 120);
+  assert.equal(relationReads, 0);
+
+  closedIssue = 100;
+  rig.clock.advance(5 * 60_000);
+  const changed = await pass(rig);
+  assert.deepEqual(changed.stepped, [rig.work[0].id]);
+  assert.equal(changed.summary.recordsSkipped, 59);
+  assert.equal(relationReads, 0);
+  assert.equal(net.stats().active, 0);
+  assert.ok(
+    net.stats().peak <= 8,
+    "advisory reads retain their existing bound",
+  );
+
+  // The same port's authoritative reads still require complete dependency
+  // evidence: the GraphQL outage is unavailable, never an empty blocker set.
+  const authoritative = await scoped.readIssue(100);
+  assert.equal(authoritative.ok, false);
+  if (!authoritative.ok) assert.equal(authoritative.error.kind, "unavailable");
+  assert.equal(relationReads, 1);
 });

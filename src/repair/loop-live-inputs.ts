@@ -308,7 +308,7 @@ export class PassLiveInputs {
           if (record.related.issueNumber === null) return "none";
           const number = record.related.issueNumber;
           const read = await this.readFallback(() =>
-            this.deps.github.readIssue(number)
+            this.deps.github.readIssue(number, { liveInputsOnly: true })
           );
           return read.ok ? read.value?.state ?? null : undefined;
         })(),

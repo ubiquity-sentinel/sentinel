@@ -6,6 +6,7 @@ import type {
   GitHubCheckSuitesV1,
   GitHubChecksV1,
   GitHubIssueListOptionsV1,
+  GitHubIssueReadOptionsV1,
   GitHubIssueRelationsV1,
   GitHubIssueV1,
   GitHubPullRequestV1,
@@ -498,6 +499,7 @@ export abstract class GitHubClientHttp {
 
   abstract readIssue(
     issueNumber: number,
+    options?: GitHubIssueReadOptionsV1,
   ): Promise<PortResultV1<GitHubIssueV1 | null>>;
 
   protected abstract readIssueRelations(
