@@ -1,3 +1,5 @@
+import { refundedReviewIntentStatus } from "../src/repair/loop-accounting.ts";
+import { countReviewRound } from "../src/repair/transitions.ts";
 import { isIssueCandidateMode } from "../src/repair/issue-candidate-markers.ts";
 import { classifyReviewFirstMigration } from "../src/repair/review-first-migration-classification.ts";
 import { MATRIX_PRESERVATION_UNCERTAINTY_DETAIL } from "../src/host/matrix-uncertainty-maintenance.ts";
@@ -249,22 +251,27 @@ export function applyHostedRetirements(
     stateHead: head,
     sequence: snapshot.sequence + 1,
     updatedAt: now,
-    work: snapshot.work.map((record) =>
-      ids.has(record.id)
-        ? {
-          ...record,
-          nextStep: "blocked",
-          wait: null,
-          blocker: {
-            kind: "other",
-            message: HOSTED_AUTONOMY_RETIRED,
-            since: now,
-          },
-          intent: null,
-          updatedAt: now,
-        }
-        : record
-    ),
+    work: snapshot.work.map((record) => {
+      if (!ids.has(record.id)) return record;
+      const refund = refundedReviewIntentStatus(snapshot, record);
+      // Retirement must not erase an interrupted refund's ordinal. Finish
+      // only the exact proven cleanup; retain unproved evidence for recovery.
+      const retired = refund === "proved"
+        ? countReviewRound(record, now)
+        : record;
+      return {
+        ...retired,
+        nextStep: "blocked",
+        wait: null,
+        blocker: {
+          kind: "other",
+          message: HOSTED_AUTONOMY_RETIRED,
+          since: now,
+        },
+        intent: refund === "unproved" ? record.intent : null,
+        updatedAt: now,
+      };
+    }),
   });
 }
 
