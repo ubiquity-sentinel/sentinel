@@ -24,6 +24,7 @@ import {
 } from "./ci-readiness.ts";
 import { legacyCutoff } from "./loop-review-round-cap.ts";
 import { configFor } from "./loop-records.ts";
+import { deliveryRefreshQueueDeferral } from "./private-gate-delivery.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
@@ -162,6 +163,9 @@ export async function ensureReviewFreshness(
       };
     }
     return await ensureBaseRefreshIntent(deps, context, record, (tip) => {
+      if (deps.github.privateGate !== undefined) {
+        return deliveryRefreshQueueDeferral(deps, context, record, tip);
+      }
       const ahead = ciRefreshAhead(
         context.snapshot,
         record,

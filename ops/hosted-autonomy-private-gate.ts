@@ -1,4 +1,4 @@
-import { isGitSha } from "../src/contracts/brands.ts";
+import { type GitSha, isGitSha } from "../src/contracts/brands.ts";
 import type {
   PrivateGateDeliveryPortV1,
   PrivateGateMergeReceiptReferenceV1,
@@ -62,6 +62,9 @@ import {
   spentDeliveryAdmissible,
   spentMergeRefusal,
 } from "./hosted-autonomy-spent-delivery.ts";
+import { authorizingReceipt } from "./hosted-autonomy-delivery.ts";
+import type { HostedDeliveryProof } from "./hosted-autonomy-delivery-proof.ts";
+import { verifiedTrainDelivery } from "./hosted-autonomy-train-landing.ts";
 import type {
   HostedAutonomyPullV1,
   HostedAutonomyRecordV1,
@@ -213,8 +216,71 @@ export function observesHostedPrivateGate(
   return true;
 }
 
+export interface HostedPrivateGateLandingProof {
+  readonly trainReceipt: ReviewReceiptV1 | null;
+}
+
+const landingProofs = new WeakMap<HostedPrivateGateLandingProof, {
+  scope: HostedAutonomyScopeV1;
+  record: HostedAutonomyRecordV1;
+  revision: GitSha;
+}>();
+
+/** Issue a proof only after the enrolled landing has been independently verified. */
+export async function proveHostedPrivateGateLanding(
+  context:
+    & Pick<HostedAutonomyPassContextV1, "deps" | "snapshot">
+    & Partial<Pick<HostedAutonomyPassContextV1, "actions">>,
+  record: HostedAutonomyRecordV1,
+  scope: HostedAutonomyScopeV1,
+  pull: HostedAutonomyPullV1,
+  task: ReviewTaskStatementV1 | null | "unavailable",
+): Promise<HostedPrivateGateLandingProof | null | undefined> {
+  if (!observesHostedPrivateGate(scope)) return undefined;
+  const receipt = authorizingReceipt(context.snapshot, record, task);
+  const revision = pull.mergeCommitSha;
+  if (receipt === null || !isGitSha(revision)) return null;
+  // An ordinary train has its own immutable base and tested tree.
+  const priorTrain = record.intent === null && record.blocker === null &&
+    await verifiedTrainDelivery(
+        context.deps,
+        record,
+        pull,
+        scope.surface,
+        scope.baseBranch,
+      ) !== null;
+  const landing = priorTrain
+    ? "without_receipt"
+    : await settleHostedPrivateGateLanding(scope, record, pull);
+  if (landing !== "gated") {
+    const detail = landing === "without_receipt"
+      ? "landed_without_gate_receipt"
+      : `private_gate_landing_${landing}`;
+    const action = `delivery:${record.id}:${detail}`;
+    if (!context.actions?.includes(action)) context.actions?.push(action);
+  }
+  if (landing === "off_tip" || landing === "unavailable") return null;
+  const proof = Object.freeze({ trainReceipt: priorTrain ? receipt : null });
+  landingProofs.set(proof, { scope, record, revision });
+  return proof;
+}
+
+/** An ordinary delivery proof cannot authorize closure of an enrolled row. */
+export function hostedPrivateGateLandingProofMatches(
+  scope: HostedAutonomyScopeV1,
+  record: HostedAutonomyRecordV1,
+  delivery: HostedDeliveryProof,
+): boolean {
+  if (!observesHostedPrivateGate(scope)) return true;
+  const proof = delivery.privateGateLanding;
+  if (proof === undefined) return false;
+  const seal = landingProofs.get(proof);
+  return seal?.scope === scope && seal.record === record &&
+    seal.revision === delivery.revision;
+}
+
 /** Verify an already-merged enrolled pull before the launcher can book it. */
-export async function settleHostedPrivateGateLanding(
+async function settleHostedPrivateGateLanding(
   scope: HostedAutonomyScopeV1,
   record: HostedAutonomyRecordV1,
   pull: HostedAutonomyPullV1,

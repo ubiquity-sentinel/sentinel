@@ -943,3 +943,32 @@ Deno.test("private gate usage retains executed jobs when the runner id is missin
     );
   }
 });
+
+Deno.test("private gate monthly usage counts jobs with an omitted runner id from proven execution", async () => {
+  const { runner_id: _runnerId, ...jobDetails } = job(91, 1, 1, 61);
+  const steps = [{
+    status: "completed",
+    conclusion: "success",
+    started_at: jobDetails.started_at,
+    completed_at: jobDetails.completed_at,
+  }];
+  for (
+    const [completedAt, expected] of [
+      [jobDetails.completed_at, { minutes: 2, unavailableRepositories: 0 }],
+      [null, { minutes: 0, unavailableRepositories: 1 }],
+    ] as const
+  ) {
+    const { open } = fixture({
+      "/actions/runs": [run(91)],
+      "/actions/runs/91/attempts/1/jobs": [{
+        ...jobDetails,
+        completed_at: completedAt,
+        steps,
+      }],
+    });
+    assert.deepEqual(
+      await readPrivateGateMonthMinutes("2026-11-01", [GATE], open),
+      expected,
+    );
+  }
+});

@@ -77,6 +77,7 @@ function parseTarget(
     ? undefined
     : strings(raw.expectedJobs);
   const paths = strings(raw.ciPaths);
+  const { admission } = raw;
   if (
     !target || !gate || target.id === gate.id ||
     target.fullName === gate.fullName ||
@@ -90,6 +91,8 @@ function parseTarget(
     ) ||
     !isGitSha(raw.workflowBlob) || raw.event !== "workflow_dispatch" ||
     typeof raw.dispatchCoversPullRequest !== "boolean" ||
+    (admission !== undefined && admission !== "open" &&
+      admission !== "drain") ||
     jobs === null || jobs?.length === 0 || paths === null ||
     paths.some((p) =>
       p.startsWith("/") || p.includes("\\") ||
@@ -103,6 +106,7 @@ function parseTarget(
     workflowBlob: raw.workflowBlob,
     event: raw.event,
     dispatchCoversPullRequest: raw.dispatchCoversPullRequest,
+    ...(admission === undefined ? {} : { admission }),
     ...(jobs === undefined ? {} : { expectedJobs: jobs }),
     ciPaths: paths,
   };

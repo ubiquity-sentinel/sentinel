@@ -70,6 +70,7 @@ import { reviewAuthorizesMerge } from "./review-gate.ts";
 import { privateGateQueueAhead } from "./private-gate-delivery-queue.ts";
 import {
   evaluatePrivateGate,
+  privateGateAllowsNativeAttribution,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
 import { clearIntent, markTerminalBlocked, setWait } from "./transitions.ts";
@@ -589,7 +590,20 @@ export async function gateReviewedDelivery(
       plan.kind === "waiting" ? plan.reason : "CI change proof unavailable",
     );
   }
-  if (change === "unknown") return wait("candidate change set unavailable");
+  if (change === "unknown") {
+    if (
+      gate.settleCandidate !== undefined &&
+      deps.clock.now() < context.bounds.runDeadline
+    ) {
+      await evaluatePrivateGate(
+        gate,
+        live.subject,
+        "settle",
+        record.repository,
+      );
+    }
+    return wait("candidate change set unavailable");
+  }
 
   const result = await deps.github.readChecks(
     live.subject.head,
@@ -597,6 +611,17 @@ export async function gateReviewedDelivery(
     { includeAllRuns: true },
   );
   if (!result.ok || result.value.head !== live.subject.head) {
+    if (
+      gate.settleCandidate !== undefined &&
+      deps.clock.now() < context.bounds.runDeadline
+    ) {
+      await evaluatePrivateGate(
+        gate,
+        live.subject,
+        "settle",
+        record.repository,
+      );
+    }
     return wait("target check observation unavailable");
   }
   const target = privateGateTargetCheckState(
@@ -629,12 +654,12 @@ export async function gateReviewedDelivery(
   const decision = await evaluatePrivateGate(
     gate,
     live.subject,
-    target.kind === "failed" || candidateHold !== null ? "verify" : "advance",
+    target.kind === "failed" || candidateHold !== null ? "settle" : "advance",
     record.repository,
   );
   if (
     target.kind === "failed" &&
-    (decision.kind === "passed" || decision.kind === "waiting")
+    privateGateAllowsNativeAttribution(decision)
   ) {
     return step(
       await routeFailedDeliveryChecks(

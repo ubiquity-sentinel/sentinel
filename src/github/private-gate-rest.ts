@@ -1,9 +1,10 @@
 import { isGitSha } from "../contracts/brands.ts";
-import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
+import { portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
   PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
+  PrivateGateWriteGuardV1,
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
@@ -42,12 +43,17 @@ function safeReason(error: unknown): string {
     : "github_unavailable";
 }
 
-function portFailure(error: unknown): PortResultV1<never> {
+function portFailure(
+  error: unknown,
+): Extract<PortResultV1<never>, { ok: false }> {
   const reason = safeReason(error);
-  return portError(
-    reason === "github_unavailable" ? "unavailable" : "conflict",
-    reason,
-  );
+  return {
+    ok: false,
+    error: {
+      kind: reason === "github_unavailable" ? "unavailable" : "conflict",
+      detail: reason,
+    },
+  };
 }
 
 /** Protected GitHub-native transport. The caller owns durable effect intent. */
@@ -94,6 +100,7 @@ export function createPrivateGateRestV1(
     },
 
     async dispatch(request, beforeWrite, defaultTip) {
+      let issued = false;
       try {
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
@@ -102,10 +109,11 @@ export function createPrivateGateRestV1(
           await requireGateOpenPull(target, request.binding);
         }
         const ready = await beforeWrite();
-        if (!ready.ok) return ready;
+        if (!ready.ok) return { ...ready, notSent: true };
         await requireGateDefaultTip(gate, defaultTip);
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
+        issued = true;
         const response = await gate.request(
           "POST",
           `/actions/workflows/${request.binding.workflowId}/dispatches`,
@@ -116,7 +124,8 @@ export function createPrivateGateRestV1(
         if (!gatePositiveId(id)) gateFailure("run_mismatch");
         return portOk(id);
       } catch (error) {
-        return portFailure(error);
+        const failure = portFailure(error);
+        return issued ? failure : { ...failure, notSent: true };
       }
     },
 
@@ -205,7 +214,7 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async recoverComment(request, claim) {
+    async recoverComment(request, claim, beforeCleanup) {
       try {
         await requirePrivateGateRequest(request);
         const target = await open(request.binding.target);
@@ -215,6 +224,7 @@ export function createPrivateGateRestV1(
             request,
             claim,
             options.appAuthor,
+            commentGuard(beforeCleanup),
           ),
         );
       } catch (error) {
@@ -222,7 +232,15 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async publishComment(request, receipt, knownId, beforeWrite, replaces) {
+    async publishComment(
+      request,
+      receipt,
+      knownId,
+      beforeWrite,
+      replaces,
+      beforeCleanup,
+      previousBodies,
+    ) {
       try {
         const { target, gate } = await openRequest(request);
         const id = await publishPrivateGateComment(
@@ -232,16 +250,21 @@ export function createPrivateGateRestV1(
           receipt,
           knownId,
           options.appAuthor,
-          async () => {
-            const ready = await beforeWrite();
-            if (!ready.ok) gateFailure("pull_changed");
-          },
+          commentGuard(beforeWrite),
           replaces,
+          commentGuard(beforeCleanup ?? beforeWrite),
+          previousBodies,
         );
         return portOk(id);
       } catch (error) {
         return portFailure(error);
       }
     },
+  };
+}
+
+function commentGuard(validate: PrivateGateWriteGuardV1) {
+  return async () => {
+    if (!(await validate()).ok) gateFailure("pull_changed");
   };
 }

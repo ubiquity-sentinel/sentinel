@@ -49,6 +49,7 @@ import {
 } from "./private-gate-delivery.ts";
 import {
   evaluatePrivateGate,
+  privateGateAllowsNativeAttribution,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
 import { reviewAuthorizesMerge } from "./review-gate.ts";
@@ -407,7 +408,7 @@ export async function confirmCiCorrection(
     const verified = await evaluatePrivateGate(
       gate,
       live.subject,
-      "verify",
+      "settle",
       record.repository,
     );
     if (verified.kind === "parked") {
@@ -426,6 +427,13 @@ export async function confirmCiCorrection(
         kind: "confirmed",
         finding: privateGateCorrectionFinding(verified.receipt),
       };
+    }
+    if (!privateGateAllowsNativeAttribution(verified)) {
+      return persistWork(
+        deps,
+        context,
+        advanceToDelivery(record, deps.clock.now()),
+      );
     }
   }
   const observed = await observeHeadFailure(deps, record);

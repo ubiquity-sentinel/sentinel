@@ -21,6 +21,7 @@ import {
   resolveHostedDelivery,
   retainHostedDeliveryProvenance,
 } from "./hosted-autonomy-delivery-proof.ts";
+import { hostedPrivateGateLandingProofMatches } from "./hosted-autonomy-private-gate.ts";
 import {
   gateDeliveryChecks,
   persistDeliveryCheckUpdates,
@@ -69,6 +70,18 @@ import { parseRepairStateSnapshotV1 } from "../src/contracts/state-snapshots.ts"
 
 const RETIREMENT_STATUS_READ_CONCURRENCY = 4;
 
+/** Require protected evidence independently of the shared resolver. */
+async function resolveHostedClosureDelivery(
+  ...input: Parameters<typeof resolveHostedDelivery>
+) {
+  const [, record, scope] = input;
+  const proof = await resolveHostedDelivery(...input);
+  return proof !== null &&
+      hostedPrivateGateLandingProofMatches(scope, record, proof)
+    ? proof
+    : null;
+}
+
 /** Gateway merge evidence alone never enters the foreign closure authority. */
 async function gatewayClosureGate(
   context: HostedAutonomyPassContextV1,
@@ -79,7 +92,7 @@ async function gatewayClosureGate(
   const pull = record.target.pr === null
     ? null
     : await context.readPull(scope, record.target.pr);
-  const proof = await resolveHostedDelivery(
+  const proof = await resolveHostedClosureDelivery(
     context,
     record,
     scope,
@@ -309,7 +322,7 @@ export async function runHostedClosurePass(
       }
       const pull = await readPull(scope, pr);
       if (pull === null) continue;
-      const evidence = await resolveHostedDelivery(
+      const evidence = await resolveHostedClosureDelivery(
         context,
         record,
         scope,
@@ -531,7 +544,7 @@ export async function runHostedClosurePass(
         pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR
       )
     ) continue;
-    const evidence = await resolveHostedDelivery(
+    const evidence = await resolveHostedClosureDelivery(
       context,
       record,
       scope,
@@ -649,13 +662,15 @@ export async function runHostedClosurePass(
       const scope = await scopeFor(plan.repository);
       if (isGatewayVpsRepository(record.repository)) {
         const pull = await readPull(scope, record.target.pr!);
-        const evidence = pull === null ? null : await resolveHostedDelivery(
-          context,
-          record,
-          scope,
-          pull,
-          "closure",
-        );
+        const evidence = pull === null
+          ? null
+          : await resolveHostedClosureDelivery(
+            context,
+            record,
+            scope,
+            pull,
+            "closure",
+          );
         const gate = evidence === null
           ? "wait"
           : await gatewayClosureGate(context, record, evidence.revision);
@@ -690,7 +705,7 @@ export async function runHostedClosurePass(
             pull === null || pull.number !== record.target.pr ||
             pull.author !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR ||
             pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR ||
-            await resolveHostedDelivery(
+            await resolveHostedClosureDelivery(
                 context,
                 record,
                 scope,
@@ -740,7 +755,7 @@ export async function runHostedClosurePass(
         }
         if (gate !== "accepted") continue;
         if (record.intent?.kind !== "issue_closure") {
-          const proof = await resolveHostedDelivery(
+          const proof = await resolveHostedClosureDelivery(
             context,
             record,
             scope,
@@ -793,7 +808,7 @@ export async function runHostedClosurePass(
         const request = snapshot.releaseRequests.find((item) =>
           releaseRequestMatchesDelivery(item, record)
         );
-        const proof = await resolveHostedDelivery(
+        const proof = await resolveHostedClosureDelivery(
           context,
           record,
           scope,
