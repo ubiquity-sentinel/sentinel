@@ -15,7 +15,10 @@ import { DELIVERY_TRAIN_MAX_LANDINGS } from "./hosted-autonomy-train-types.ts";
 import type { HostedAutonomyRecordV1 } from "./hosted-autonomy-types.ts";
 import type { Outcome, TrainRun } from "./hosted-autonomy-train-run.ts";
 
-export async function mergeTrain(run: TrainRun): Promise<Outcome> {
+export async function mergeTrain(
+  run: TrainRun,
+  beforeFirstMerge?: () => Promise<Outcome | null>,
+): Promise<Outcome> {
   // Every member's gate is re-read before the first merge, so a train
   // seldom stops between members (a stop leaves the merged prefix).
   if (
@@ -86,6 +89,13 @@ export async function mergeTrain(run: TrainRun): Promise<Outcome> {
     if (run.late()) return "deferred";
     if (gate.refusal !== null) {
       return await run.end(`stopped:${m.recordId}:${gate.refusal}`);
+    }
+    // A resumed train must revalidate its saved CI after adopting any lost
+    // landing, but before persisting another merge intent or calling merge.
+    if (beforeFirstMerge !== undefined) {
+      const outcome = await beforeFirstMerge();
+      if (outcome !== null) return outcome;
+      beforeFirstMerge = undefined;
     }
     const tipNow = await run.context.readTip(run.scope);
     if (run.late()) return "deferred";
