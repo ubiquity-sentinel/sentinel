@@ -101,6 +101,18 @@ export async function runActionsMatrixHost(
         );
         const first = configs[0];
         if (first === undefined) {
+          // Every intake can fail without a usable source read. Settle the
+          // existing unavailable empty plan instead of crashing the native job.
+          // Deadline-skipped targets and authoritative state faults stay fatal.
+          if (
+            cycles.failed.length > 0 &&
+            cycles.failed.length === input.configs.length
+          ) {
+            return {
+              ...cycles,
+              outcome: { status: "idle", detail: STATIC_TARGETS_DEFERRED },
+            };
+          }
           throw new Error("matrix planner addressed no configured target");
         }
         const pooled = { ...input, configs };
@@ -265,8 +277,7 @@ export async function runActionsMatrixHost(
       };
     },
   });
-  // A custody hold, or every committed target read unavailable (the host
-  // deferred before any target work), leaves the planner with no cycle.
+  // A custody hold or unavailable target reads/intakes leave no planned wave.
   const emptyPlanCause = result !== null || job !== "matrix_plan" ||
       hosted.outcome.status !== "idle"
     ? null
@@ -276,7 +287,7 @@ export async function runActionsMatrixHost(
     ? "targets_unavailable" as const
     : null;
   if (emptyPlanCause !== null) {
-    // The actual host verified this execution and started no ordinary cycle.
+    // The host verified this execution; no work received a grant.
     // An empty manifest records zero grants; it claims no successful queue
     // or target read.
     const execution = hosted.execution;
