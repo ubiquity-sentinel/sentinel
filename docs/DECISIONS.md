@@ -1,5 +1,9 @@
 # Sentinel decisions
 
+## Automatic gateway failure triage (2026-12-06)
+
+Owner directive: every observed gateway failure gets a disposition. Record: [runbook](daily-gateway-failures.md#decision-record-2026-12-06).
+
 ## Opt-in gate for private target CI (2026-11-30)
 
 An enrolled private controller can run a target's own CI in a separate private repository in its billing organization. Enrollment pins both repository IDs, the workflow path and blob, the dispatch event and a coverage assertion. A changed base workflow needs a new assertion. The private controller accepts a nonempty document only when every row validates. Any invalid row holds all private target merges and makes the pacing estimate unavailable. Only an absent or literally empty value turns enrollment off. A public controller refuses a supplied value before parsing it.
