@@ -361,28 +361,37 @@ class RepositoryTrain extends TrainRun {
   }
 
   async awaitCi(): Promise<Outcome> {
+    const outcome = await this.checkCi();
+    if (outcome !== null) return outcome;
+    if (
+      !await this.persist({
+        ...this.ledger,
+        train: { ...this.train, phase: "merging" },
+      })
+    ) return "done";
+    return await mergeTrain(this);
+  }
+
+  /** CI stays bound to the original tip; the live base follows proved landings. */
+  async checkCi(): Promise<Outcome | null> {
     if (this.late()) return "deferred";
     const train = this.train;
     const tip = await this.context.readTip(this.scope);
     if (this.late()) return "deferred";
-    if (tip === null) {
-      this.act(`train:${train.operationId}:base_unreadable`);
-      return "done";
-    }
-    if (tip !== train.tip) return await this.end("dissolved:base_moved");
     const verdict = await trainCiVerdict(this.surface, train.sha, train.tip);
     if (this.late()) return "deferred";
-    if (verdict.kind === "green") {
-      this.act(`train:${train.operationId}:ci_green`);
-      if (
-        !await this.persist({
-          ...this.ledger,
-          train: { ...train, phase: "merging" },
-        })
-      ) return "done";
-      return await mergeTrain(this);
+    const expectedTip = train.members.findLast((m) => m.revision !== null)
+      ?.revision ?? train.tip;
+    if (tip !== null && tip !== expectedTip) {
+      return await this.end("dissolved:base_moved");
     }
+    // An unreadable live base cannot hide a known red rerun.
     if (verdict.kind === "red") return await this.red(verdict);
+    if (tip !== null && verdict.kind === "green") {
+      this.act(`train:${train.operationId}:ci_green`);
+      return null;
+    }
+    if (tip === null) this.act(`train:${train.operationId}:base_unreadable`);
     const now = this.context.deps.clock.now();
     // Legacy records have no attempt proof: retain their original conservative
     // clock instead of manufacturing a current timestamp during an upgrade.
@@ -394,7 +403,7 @@ class RepositoryTrain extends TrainRun {
         "dissolved:ci_unavailable",
         [
           ...this.ledger.drops,
-          ...train.members.map((m) => ({
+          ...train.members.filter((m) => m.revision === null).map((m) => ({
             recordId: m.recordId,
             head: m.head,
             tip: train.tip,
@@ -415,7 +424,7 @@ class RepositoryTrain extends TrainRun {
     return "done";
   }
 
-  /** Drop the newest member and retry once; a second red dissolves. */
+  /** A red merge phase ends in place; otherwise drop newest and retry once. */
   async red(
     verdict: { runId: number | null; check: string | null },
   ): Promise<Outcome> {
@@ -436,7 +445,10 @@ class RepositoryTrain extends TrainRun {
         at: now,
       };
     };
-    if (train.attempt === 1 && train.members.length > 1) {
+    if (
+      train.phase !== "merging" && train.attempt === 1 &&
+      train.members.length > 1
+    ) {
       const drops = [...this.ledger.drops, drop(train.members.at(-1)!)]
         .slice(-DELIVERY_TRAIN_MAX_DROPS);
       // The red train's ref ends with it; the retry gets its own ref.
@@ -452,7 +464,10 @@ class RepositoryTrain extends TrainRun {
     // or a new head before it trains again.
     return await this.end(
       "dissolved:ci_red",
-      [...this.ledger.drops, ...train.members.map(drop)]
+      [
+        ...this.ledger.drops,
+        ...train.members.filter((m) => m.revision === null).map(drop),
+      ]
         .slice(-DELIVERY_TRAIN_MAX_DROPS),
     );
   }
@@ -462,7 +477,9 @@ class RepositoryTrain extends TrainRun {
     if (train === null) return await this.build(group);
     if (train.phase === "publishing") return await this.publish();
     if (train.phase === "published") return await this.awaitCi();
-    return await mergeTrain(this);
+    // Reconcile an already-landed intent before checking CI, then gate the
+    // first fresh merge without republishing or resetting the CI clock.
+    return await mergeTrain(this, () => this.checkCi());
   }
 }
 
