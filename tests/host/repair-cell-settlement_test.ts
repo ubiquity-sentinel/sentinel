@@ -94,6 +94,66 @@ Deno.test("repair cell child: a cell that wrote its result settles even when the
   }
 });
 
+Deno.test("repair cell child: pending owner review cannot suppress its result and launcher marker", async () => {
+  const r = await rig();
+  try {
+    // An absent shared repair snapshot makes the trusted owner's review phase
+    // pending. A read-only cell must still write its own bounded refusal.
+    const before = await r.store.readRepair();
+    assert.ok(before.ok && before.value.status === "absent");
+    const deps = await r.job("repair-cell-owner-pending", "repair_cell");
+    const carrier = { planDigest: D, repairPlanDigest: D, cellId: CELL };
+    const { value, lines } = await quietly(() =>
+      runRepairCellHost({ ...deps, state: r.store, carrier })
+    );
+    assert.ok(typeof value === "object" && value.status === "ran");
+    const resolved = resolveRepairCellLauncherResult(
+      {
+        outcome: "exited",
+        exitCode: 0,
+        stdout: new TextEncoder().encode(
+          lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
+        ),
+        stderr: new Uint8Array(),
+        truncated: false,
+        settled: true,
+        detail: "repair cell child exited",
+      },
+      value.execution,
+      JSON.stringify(carrier),
+    );
+    assert.equal(
+      resolved.status,
+      "healthy",
+      "a pending trusted owner review must not divert a read-only cell",
+    );
+    const printed = await quietly(() =>
+      Promise.resolve(emitHostedRuntimeCliResult(resolved))
+    );
+    assert.equal(printed.value, 0);
+    assert.equal(
+      lines.filter((line) => line.kind === "sentinel_repair_cell").length,
+      1,
+    );
+    assert.deepEqual(
+      parseRepairCellRefusalV1(JSON.parse(
+        await Deno.readTextFile(
+          r.root + "/repair-cell-owner-pending/.sentinel-repair/result.json",
+        ),
+      )),
+      {
+        version: "v1",
+        kind: "repair_cell_refusal",
+        cellId: CELL,
+        reason: "plan_unavailable",
+      },
+    );
+    assert.deepEqual(await r.store.readRepair(), before);
+  } finally {
+    await r.cleanup();
+  }
+});
+
 Deno.test("repair cell child: a crash before its result still fails the cell", async () => {
   const r = await rig();
   try {
