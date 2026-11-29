@@ -17,8 +17,10 @@ import { baseRepairNoChangeNext } from "./base-repair-no-change.ts";
 import {
   BASE_REVIEW_HOLD_MS,
   BASE_REVIEW_NOT_ESTABLISHED,
+  baseReviewDue,
   baseReviewHoldExpired,
   baseReviewOrigin,
+  baseReviewTimeoutDetail,
   holdNoChange,
   MAX_NO_CHANGE_BASE_REVIEWS,
   noChangeOutcomes,
@@ -52,8 +54,7 @@ export type BaseTaskReviewGitHubV1 = GitHubPort & {
 };
 
 /** Park of a hold whose bound passed before any base review completed. */
-export const BASE_REVIEW_HOLD_EXPIRED =
-  "base review did not complete within its hold bound";
+export { BASE_REVIEW_HOLD_EXPIRED } from "./base-satisfaction-marker.ts";
 
 export { BASE_REVIEW_NOT_ESTABLISHED };
 
@@ -82,6 +83,7 @@ export async function resumeBaseSatisfaction(
   if (port === undefined) return null;
   const record = context.snapshot.work.find((row) =>
     !attempted.has(row.id) && configFor(deps, row.repository) !== null &&
+    baseReviewDue(row, deps.clock.now()) &&
     baseReviewOrigin(row, context.snapshot) !== null
   );
   if (!record) return null;
@@ -180,11 +182,18 @@ export async function resumeBaseSatisfaction(
       // separately charged review. Review rounds are accounting only.
     }
   }
-  if (expired) {
+  // A re-armed window may inspect repeatedly, but buys at most one native
+  // start. Its fresh review intent and wait are journaled at the same instant.
+  // A re-arm over an older review preserves that intent and moves wait.since.
+  const retryWindow = record.intent?.failure;
+  const retried = retryWindow !== undefined && retryWindow.attempts > 1;
+  const retryUsed = retried && record.intent?.kind === "issue_closure" &&
+    record.intent.startedAt === record.wait?.since;
+  if (expired || retryUsed) {
     return persistWork(
       deps,
       context,
-      park(record, BASE_REVIEW_HOLD_EXPIRED, deps.clock.now()),
+      park(record, baseReviewTimeoutDetail(record), deps.clock.now()),
     );
   }
   const latestStartAt = Math.min(
@@ -294,6 +303,7 @@ export async function resumeBaseSatisfaction(
     counters: { ...record.counters, reviewRounds: round },
     intent: {
       kind: "issue_closure",
+      ...(retried ? { failure: retryWindow } : {}),
       key: `base-review:${origin}:${inspected.value.digest}`,
       startedAt: now,
       branch: null,

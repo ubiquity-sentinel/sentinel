@@ -2,7 +2,10 @@ import {
   parseRepairStateSnapshotV1,
   type RepairStateSnapshotV1,
 } from "../src/contracts/state-snapshots.ts";
-import { attemptEquivalenceRefusalForRecordV1 } from "../src/repair/attempt-policy.ts";
+import {
+  ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
+  attemptEquivalenceRefusalForRecordV1,
+} from "../src/repair/attempt-policy.ts";
 import { baseReviewOrigin } from "../src/repair/base-satisfaction-marker.ts";
 import { identicalAttemptRegrantVerdictV1 } from "../src/repair/identical-attempt.ts";
 import {
@@ -20,6 +23,10 @@ import {
   sameRepository,
 } from "./hosted-autonomy-policy.ts";
 import { evidenceExpired } from "./hosted-autonomy-evidence-expiry.ts";
+import {
+  SOURCE_READ_EXHAUSTED_DETAIL,
+  sourceReadRetryVerdict,
+} from "./hosted-autonomy-source-read-retry.ts";
 import { planHistoricalRearm } from "./hosted-autonomy-historical-rearms.ts";
 import {
   currentHeadReviewTerminal,
@@ -320,7 +327,7 @@ export interface RetryPlanV1 {
   /** Retained API shape; implementation retries use zero and never lower history. */
   grant: number;
   /** `delivery` re-gates a reviewed head; it charges and refreshes nothing. */
-  nextStep: "work" | "review" | "delivery";
+  nextStep: "work" | "review" | "delivery" | "blocked";
   /**
    * The exact review-round counter a review-returning plan persists, or null
    * when the counter is preserved. It is the computed floor — the highest
@@ -590,7 +597,23 @@ export function planHostedRetries(
       continue;
     }
     const blocker = record.blocker;
-    if (blocker === null) continue;
+    if (blocker === null || !Number.isSafeInteger(now)) continue;
+    const sourceRead = sourceReadRetryVerdict(snapshot, record, now);
+    if (sourceRead === "backoff") continue;
+    if (sourceRead === "exhausted") {
+      if (!intentClosable(record, snapshot.reservations)) continue;
+      plans.push({
+        id: record.id,
+        repository: record.repository,
+        grant: 0,
+        nextStep: "blocked",
+        reviewRounds: null,
+        advanceBase: false,
+        observedBase: null,
+        detail: SOURCE_READ_EXHAUSTED_DETAIL,
+      });
+      continue;
+    }
     // A repeat-failure park is named every pass; an edited issue, a changed
     // model route or a changed implementer prompt re-arms it once as an
     // ordinary work grant.
@@ -604,10 +627,11 @@ export function planHostedRetries(
     const rule: (typeof HOSTED_AUTONOMY_RETRYABLE)[number] | undefined =
       rearm !== null
         ? { prefix: `repeat_failure_rearmed:${rearm}`, nextStep: "work" }
+        : sourceRead === "ready"
+        ? { prefix: ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE, nextStep: "work" }
         : HOSTED_AUTONOMY_RETRYABLE.find((item) =>
           blocker.message.startsWith(item.prefix)
         );
-    if (!Number.isSafeInteger(now)) continue;
     // A conflict resolution that was charged and did not publish keeps the
     // conflict marker on its retained intent: one charge per (task, base tip).
     const marked = conflictMarkerBase(record.intent);
@@ -920,6 +944,13 @@ export function applyHostedRetries(
     work: snapshot.work.map((record) => {
       const plan = byId.get(record.id);
       if (plan === undefined) return record;
+      if (plan.nextStep === "blocked") {
+        return {
+          ...record,
+          blocker: { kind: "other", message: plan.detail, since: now },
+          updatedAt: now,
+        };
+      }
       if (plan.nextStep === "work" && plan.grant !== 0) {
         throw new TypeError(
           "implementation retry cannot lower charged attempt history",
