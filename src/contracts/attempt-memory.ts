@@ -397,6 +397,7 @@ export function mergeAttemptOutcomeV1(
     controllerSha: GitSha;
     atMs: number;
   },
+  separateDetail?: string,
 ): AttemptMemoryRecordV1 {
   const entries = [...record.entries];
   const index = entries.findIndex((entry) =>
@@ -404,7 +405,8 @@ export function mergeAttemptOutcomeV1(
   );
   if (index !== -1) {
     const prior = entries[index];
-    entries[index] = {
+    entries.splice(index, 1);
+    entries.push({
       ...prior,
       stage: outcome.stage,
       failureClass: outcome.failureClass,
@@ -412,7 +414,7 @@ export function mergeAttemptOutcomeV1(
       controllerSha: outcome.controllerSha,
       count: prior.count + 1,
       lastAtMs: outcome.atMs,
-    };
+    });
     return { ...record, entries };
   }
   entries.push({
@@ -426,16 +428,27 @@ export function mergeAttemptOutcomeV1(
     lastAtMs: outcome.atMs,
   });
   if (entries.length > MaxItems.attemptEntries) {
-    const [oldest, ...rest] = entries;
-    const target = rest[0];
-    if (oldest !== undefined && target !== undefined) {
-      rest[0] = {
-        ...target,
-        count: target.count + oldest.count,
-        firstAtMs: Math.min(target.firstAtMs, oldest.firstAtMs),
-      };
+    // Fold two entries from the same accounting group. The launcher's
+    // source-read allowance must survive rotation of bases and runtimes.
+    const group = (entry: AttemptMemoryEntryV1) =>
+      entry.detail === separateDetail;
+    let oldest = 0;
+    let successor = entries.findIndex((entry, i) =>
+      i > 0 && group(entry) === group(entries[0])
+    );
+    if (successor < 0) {
+      // The oldest is the only member of its group.
+      oldest = 1;
+      successor = 2;
     }
-    return { ...record, entries: rest };
+    const from = entries[oldest];
+    const to = entries[successor];
+    entries[successor] = {
+      ...to,
+      count: to.count + from.count,
+      firstAtMs: Math.min(to.firstAtMs, from.firstAtMs),
+    };
+    entries.splice(oldest, 1);
   }
   return { ...record, entries };
 }

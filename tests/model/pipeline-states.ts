@@ -69,7 +69,7 @@ export function key(state: PStateV1): string {
     state.aged ? "aged" : "-"
   }|${state.moved ? "moved" : "-"}|${state.repo}|pr:${state.pr}|failure:${
     state.lastFailure ?? "none"
-  }:${state.sameFailures ?? 0}`;
+  }:${state.sameFailures ?? 0}|sourceReads:${state.sourceFailures ?? 0}`;
 }
 
 /** The abstract waits the runtime never ends on its own (until === null). */

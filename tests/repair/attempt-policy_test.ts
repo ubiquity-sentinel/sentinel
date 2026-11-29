@@ -18,6 +18,7 @@ import {
   ATTEMPT_DETAIL_INTERRUPTED_BOUND,
   ATTEMPT_DETAIL_LOOP_STOP,
   ATTEMPT_DETAIL_NO_TRUSTED_RECEIPT,
+  ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
   ATTEMPT_DETAIL_UNCERTAIN,
   ATTEMPT_TRANSIENT_DECAY_MS,
   attemptEquivalenceRefusalForRecordV1,
@@ -629,4 +630,36 @@ Deno.test("attempt policy: worked-before failures are reported as versioned regr
     ).length,
     0,
   );
+});
+
+Deno.test("attempt policy: bounded memory keeps source read counts separate through compaction", async () => {
+  const record = workRecord(TASK);
+  const snapshot = snapshotWith([], record);
+  let sourceFailures = 0;
+  for (let index = 0; index < 40; index++) {
+    const detail = index === 0 || index >= 20
+      ? ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE
+      : DETAIL;
+    if (detail === ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE) sourceFailures++;
+    const settle = await attemptMemorySettlementMutationV1({
+      record,
+      detail,
+      runtimeSha: index.toString(16).padStart(40, "0") as GitSha,
+      now: T0 + index,
+    });
+    settle(snapshot);
+    const entries =
+      parseRepairStateSnapshotV1(snapshot).attemptMemory[0]!.entries;
+    assert.equal(
+      entries.filter((entry) =>
+        entry.detail === ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE
+      )
+        .reduce((count, entry) => count + entry.count, 0),
+      sourceFailures,
+    );
+    assert.equal(
+      entries.reduce((count, entry) => count + entry.count, 0),
+      index + 1,
+    );
+  }
 });
