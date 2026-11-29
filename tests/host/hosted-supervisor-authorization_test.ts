@@ -1,5 +1,13 @@
 /** Hosted hosted-supervisor-authorization_test responsibility. */
 import assert from "node:assert/strict";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
+import { selectSourceRequest } from "../../src/host/actions-supervisor-source.ts";
+import {
+  compareBody,
+  makeRig as makeGitHubRig,
+  REPO,
+  response,
+} from "../github/hosted-execution-helpers.ts";
 import {
   CANDIDATE,
   ISSUE,
@@ -13,6 +21,7 @@ import {
   skippedProof,
   TASK_BODY,
   TASK_DIGEST,
+  TASK_TITLE,
 } from "./actions-supervisor-fixture.ts";
 import {
   bootstrapHealthy,
@@ -20,6 +29,135 @@ import {
   ordinaryTurn,
   variantRequest,
 } from "./actions-supervisor-lifecycle-fixture.ts";
+
+Deno.test("hosted release selection with a one-parent request before a verified merge", async (t) => {
+  const rig = await makeRig();
+  try {
+    await bootstrapHealthy(rig);
+    await ordinaryTurn(rig, 2);
+    const squash = releaseRequest({ revision: "3".repeat(40) });
+    const merge = releaseRequest({
+      id: "release-2",
+      revision: "4".repeat(40),
+      createdAt: squash.createdAt + 1,
+      source: {
+        pullRequest: 6,
+        head: "5".repeat(40),
+        base: LAUNCHER,
+        reviewRequestId: "review-req-2",
+        reviewReceiptId: "review-receipt-2",
+      },
+    });
+    const task = { issueNumber: ISSUE + 1, title: TASK_TITLE, body: TASK_BODY };
+    const digest = await reviewTaskStatementDigest(task);
+    rig.evidence.tasks.set(task.issueNumber, { ...task, digest });
+    await rig.seedRepair([merge], [reviewReceipt(merge, {
+      taskAcceptance: {
+        issueNumber: task.issueNumber,
+        taskDigest: digest,
+        verdict: "fulfilled",
+        evidence: ["the second issue is fulfilled"],
+      },
+    })], {
+      id: `issue-ubiquity-sentinel-${task.issueNumber}`,
+      source: {
+        kind: "issue",
+        id: String(task.issueNumber),
+        revision: LAUNCHER,
+      },
+      related: { incidentId: null, issueNumber: task.issueNumber },
+    });
+    await rig.seedRepair([squash], [reviewReceipt(squash)]);
+    const repairBefore = await rig.repair.readRepair();
+    const { client, http } = makeGitHubRig();
+    rig.evidence.verifyRequest = (request) =>
+      client.verifyHostedReleaseRequest(request);
+    const repoPath = `/repos/${REPO}`;
+    for (const request of [squash, merge]) {
+      http.on(
+        "GET",
+        `${repoPath}/pulls/${request.source.pullRequest}`,
+        () =>
+          response(200, {
+            number: request.source.pullRequest,
+            state: "closed",
+            merged: true,
+            merge_commit_sha: request.revision,
+            head: { sha: request.source.head, repo: { full_name: REPO } },
+            base: { ref: "development", repo: { full_name: REPO } },
+          }),
+      );
+    }
+    const squashCommit = `${repoPath}/commits/${squash.revision}`;
+    http.on(
+      "GET",
+      `${repoPath}/commits/${merge.revision}`,
+      () =>
+        response(200, {
+          sha: merge.revision,
+          parents: [{ sha: merge.source.base }, { sha: merge.source.head }],
+        }),
+    );
+    http.on(
+      "GET",
+      `${repoPath}/compare/${merge.revision}...development`,
+      () =>
+        response(
+          200,
+          compareBody({
+            base_commit: { sha: merge.revision },
+            merge_base_commit: { sha: merge.revision },
+          }),
+        ),
+    );
+
+    await t.step(
+      "an unavailable commit read keeps the next request pending",
+      async () => {
+        http.on("GET", squashCommit, () => response(503, {}));
+        const state = await rig.snapshot();
+        const selected = await selectSourceRequest(
+          {
+            clock: rig.clock,
+            run: run(3),
+            state: rig.release,
+            evidence: rig.evidence,
+          },
+          state.hostedReleases,
+          state.hostedRuntimes[0],
+        );
+        assert.equal(selected.kind, "pending");
+        assert.ok(http.callsTo(squashCommit).length > 0);
+        assert.equal(
+          http.callsTo(`${repoPath}/pulls/${merge.source.pullRequest}`).length,
+          0,
+        );
+      },
+    );
+    await t.step(
+      "a successful one-parent read selects only the later merge",
+      async () => {
+        http.on("GET", squashCommit, () =>
+          response(200, {
+            sha: squash.revision,
+            parents: [{ sha: squash.source.base }],
+          }));
+        const execution = requireRun(await rig.prepare(run(3)));
+        const state = await rig.snapshot();
+        assert.deepEqual(
+          state.hostedReleases.map((release) => release.request),
+          [merge],
+        );
+        assert.equal(execution.purpose, "prior");
+        assert.equal(execution.releaseId, merge.id);
+        assert.equal(execution.revision, LAUNCHER);
+        assert.deepEqual(await rig.repair.readRepair(), repairBefore);
+      },
+    );
+  } finally {
+    await rig.cleanup();
+  }
+});
 
 Deno.test("hosted supervisor core: an exact ordinary not_started settlement restores due eligibility", async () => {
   const rig = await makeRig();
