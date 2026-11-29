@@ -1,5 +1,4 @@
 /** One isolated already-admitted matrix implementation cell. */
-import { ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE } from "../repair/attempt-policy.ts";
 import {
   MATRIX_CELL_RESULT_VERSION,
   matrixBundleFileNameV1,
@@ -159,7 +158,7 @@ export async function runMatrixCell(
   if (issueNumber !== null) {
     const read = await deps.github.readIssue(issueNumber);
     if (!read.ok) {
-      return refuse("not_started", ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE);
+      return refuse("not_started", "source issue read is unavailable");
     }
     const issue = read.value;
     if (issue === null || issue.state !== "open") {

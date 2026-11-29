@@ -2,7 +2,7 @@
  * Bounded hold for the trusted no-change disposition. The runtime's
  * pre-ranking base review (`loop-base-satisfaction.ts`) is its only exit: it
  * closes the issue, returns the task to implementation, or parks the record
- * when a window expires. A timed-out window has bounded retries. Ranking never
+ * once `BASE_REVIEW_HOLD_MS` passes without a completed review. Ranking never
  * steps a held record (`baseReviewHeld` in `isWaiting`).
  */
 import {
@@ -10,11 +10,7 @@ import {
   type RepairStateSnapshotV1,
 } from "../contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import {
-  ATTEMPT_DETAIL_NO_CHANGE,
-  ATTEMPT_TRANSIENT_DECAY_MS,
-  DEFAULT_ATTEMPT_EQUIVALENCE_POLICY_V1,
-} from "./attempt-policy.ts";
+import { ATTEMPT_DETAIL_NO_CHANGE } from "./attempt-policy.ts";
 import { candidateBranch } from "./keys.ts";
 
 export function noChangeIssue(record: WorkRecordV1): boolean {
@@ -50,36 +46,6 @@ export const BASE_REVIEW_NOT_ESTABLISHED =
 /** How long a no-change record waits for its base review before parking. */
 export const BASE_REVIEW_HOLD_MS = 24 * 60 * 60 * 1000;
 
-export const BASE_REVIEW_HOLD_EXPIRED =
-  "base review did not complete within its hold bound";
-
-// The original window plus three retries, matching the transient outcome bound.
-const MAX_HOLD_WINDOWS =
-  DEFAULT_ATTEMPT_EQUIVALENCE_POLICY_V1.maxEquivalentOutcomes
-    .transient_infrastructure;
-const HOLD_RETRIES_EXHAUSTED = `base review hold retries exhausted (${
-  MAX_HOLD_WINDOWS - 1
-}); owner action required`;
-
-export function baseReviewTimeoutPark(record: WorkRecordV1): boolean {
-  return record.nextStep === "blocked" &&
-    record.blocker?.kind === "missing_evidence" &&
-    (record.blocker.message === BASE_REVIEW_HOLD_EXPIRED ||
-      record.blocker.message === HOLD_RETRIES_EXHAUSTED);
-}
-
-export function baseReviewDue(record: WorkRecordV1, now: number): boolean {
-  return !baseReviewTimeoutPark(record) ||
-    (record.blocker!.message === BASE_REVIEW_HOLD_EXPIRED &&
-      now - record.blocker!.since >= ATTEMPT_TRANSIENT_DECAY_MS);
-}
-
-export function baseReviewTimeoutDetail(record: WorkRecordV1): string {
-  return (record.intent?.failure?.attempts ?? 1) >= MAX_HOLD_WINDOWS
-    ? HOLD_RETRIES_EXHAUSTED
-    : BASE_REVIEW_HOLD_EXPIRED;
-}
-
 /**
  * No-change implementation outcomes from which a base review that finds the
  * task still unsatisfied parks the record instead of returning it to
@@ -89,25 +55,21 @@ export function baseReviewTimeoutDetail(record: WorkRecordV1): string {
 export const MAX_NO_CHANGE_BASE_REVIEWS = 3;
 
 export function holdNoChange(record: WorkRecordV1, now: number): WorkRecordV1 {
-  const intent = record.intent;
-  const retry = baseReviewTimeoutPark(record);
-  if (
-    !intent || (intent.kind !== "implementation" &&
-      !(retry && intent.kind === "issue_closure"))
-  ) throw new Error("missing no-change admission");
+  if (record.intent?.kind !== "implementation") {
+    throw new Error("missing no-change admission");
+  }
   return {
     ...record,
     nextStep: "work",
     blocker: null,
     wait: { reason: "backoff", since: now, until: now + BASE_REVIEW_HOLD_MS },
     intent: {
-      ...intent,
+      ...record.intent,
       failure: {
         kind: "base_review",
         detail: ATTEMPT_DETAIL_NO_CHANGE,
-        // Replay of the producing cell binds the original no-change time.
-        atMs: retry ? intent.failure?.atMs ?? now : now,
-        attempts: retry ? (intent.failure?.attempts ?? 1) + 1 : 1,
+        atMs: now,
+        attempts: 1,
       },
     },
     updatedAt: now,
@@ -208,18 +170,17 @@ export function baseReviewOrigin(
   if (!noChangeIssue(record) || record.nextStep === "done") return null;
   const intent = record.intent;
   let origin: string | null = null;
-  const parked = baseReviewTimeoutPark(record);
   if (
     intent?.kind === "implementation" && intent.requestId !== null &&
     intent.key === `impl:${intent.requestId}` &&
     ((record.nextStep === "blocked" && exactNoChangeFailure(record)) ||
-      ((parked || (record.nextStep === "work" && noChangeHold(record.wait))) &&
+      (record.nextStep === "work" && noChangeHold(record.wait) &&
         intent.failure?.kind === "base_review" &&
         intent.failure.detail === ATTEMPT_DETAIL_NO_CHANGE))
   ) origin = intent.requestId;
   if (
-    intent?.kind === "issue_closure" && (parked ||
-      (record.nextStep === "work" && record.wait?.reason === "backoff")) &&
+    intent?.kind === "issue_closure" && record.nextStep === "work" &&
+    record.wait?.reason === "backoff" &&
     /^base-review:[0-9a-f]{64}:[0-9a-f]{64}$/.test(intent.key)
   ) origin = intent.key.split(":")[1];
   if (origin === null) return null;

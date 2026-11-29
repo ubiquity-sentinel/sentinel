@@ -25,10 +25,7 @@ import {
   attemptMemoryIdV1,
 } from "../contracts/attempt-memory.ts";
 import { candidateBranch } from "../repair/keys.ts";
-import {
-  baseReviewOrigin,
-  baseReviewTimeoutPark,
-} from "../repair/base-satisfaction-marker.ts";
+import { baseReviewOrigin } from "../repair/base-satisfaction-marker.ts";
 import { allReservationsV1 } from "../contracts/state-snapshots.ts";
 import { resolvedConflictCandidate } from "./matrix-conflict-candidate.ts";
 import type { MatrixBundleImporterV1 } from "./matrix-git.ts";
@@ -141,34 +138,20 @@ export async function replayAccountedNoChange(
   intent: IncompleteOperationV1,
   receiptHead: GitSha | null,
 ): Promise<MatrixIngestReplayResultV1 | null> {
-  const parked = baseReviewTimeoutPark(record);
-  // A later review window owns this intent now. Even a contradictory old
-  // artifact cannot replace its blocker or restart the retry count.
-  const moved: MatrixIngestReplayResultV1 | null = parked ||
-      (intent.failure?.kind === "base_review" && intent.failure.attempts > 1)
-    ? {
-      disposition: "binding_mismatch",
-      detail: "base review has advanced past this cell",
-    }
-    : null;
   if (
     result.status !== "failed" || result.detail !== ATTEMPT_DETAIL_NO_CHANGE ||
     result.receipt !== null || result.bundle !== null ||
     reservation.outcome !== "ambiguous" || reservation.settledAt === null ||
-    (!parked && (record.nextStep !== "work" || record.blocker !== null)) ||
+    record.nextStep !== "work" || record.blocker !== null ||
     baseReviewOrigin(record, context.snapshot) !== cell.reservationId ||
     intent.expectedHead !== null || intent.pr !== null ||
     intent.resultId !== null ||
     intent.branch !== candidateBranch(record.id) ||
     intent.observedBase !== cell.expectedBase ||
-    intent.failure?.kind !== "base_review" ||
-    intent.failure.detail !== ATTEMPT_DETAIL_NO_CHANGE ||
+    intent.failure?.attempts !== 1 ||
     // The resumed timeout reset advances record.updatedAt, so bind the
     // accounted failure identity and hold instead of that bookkeeping stamp.
-    (!parked &&
-      (intent.failure.attempts === 1
-        ? record.wait?.since !== intent.failure.atMs
-        : (record.wait?.since ?? 0) < intent.failure.atMs)) ||
+    record.wait?.since !== intent.failure.atMs ||
     result.completedAt <
       intent.startedAt - HOSTED_ACTIONS_CLOCK_TOLERANCE_MS ||
     result.completedAt >
@@ -179,7 +162,7 @@ export async function replayAccountedNoChange(
     await matrixDigestV1(cell.request) !== cell.requestDigest ||
     await matrixCellIdV1(plan.waveId, record.id, cell.reservationId) !==
       cell.cellId
-  ) return moved;
+  ) return null;
   const identity = {
     repository: record.repository,
     taskId: record.id,
@@ -206,7 +189,7 @@ export async function replayAccountedNoChange(
       entry.lastAtMs === intent.failure!.atMs
     )
   );
-  if (!accounted) return moved;
+  if (!accounted) return null;
   if (record.counters.timeouts !== undefined) {
     const reset = await resetCellTimeouts(deps, bounds, cell, receiptHead);
     if (!reset) {

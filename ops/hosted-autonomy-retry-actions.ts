@@ -5,8 +5,8 @@
  * The retry pass names every record it decided on as `retry:<id>:...`. Only
  * three of those lines report a state write: a grant
  * (`retry:<id>:grant=<n>:<detail>`), a re-admission
- * (`retry:<id>:readmit:<detail>`) and a park
- * (`retry:<id>:parked:<kind>:<label>`), each pushed only after the
+ * (`retry:<id>:readmit:<detail>`) and a repeat-failure park
+ * (`retry:<id>:parked:repeat_failure:<label>`), each pushed only after the
  * pass's own write was read back. Every other `retry:` line (`denied:`,
  * `skipped:`, the legacy class and held-head reports) is read-only and is
  * repeated on every pass while its record waits, so it never makes a pass
@@ -27,13 +27,9 @@ export function retryReadmitAction(id: string, detail: string): string {
   return `retry:${id}:readmit:${detail}`;
 }
 
-/** A terminal park the retry pass wrote. */
-export function retryParkAction(
-  id: string,
-  label: string,
-  kind: "repeat_failure" | "source_read" = "repeat_failure",
-): string {
-  return `retry:${id}:parked:${kind}:${label}`;
+/** A repeat-failure park the retry pass wrote. */
+export function retryParkAction(id: string, label: string): string {
+  return `retry:${id}:parked:repeat_failure:${label}`;
 }
 
 /**
@@ -43,7 +39,7 @@ export function retryParkAction(
  * any marker, so no denial or skip matches.
  */
 const WRITTEN_RETRY_ACTION =
-  /^retry:[A-Za-z0-9._:-]{1,256}?:(?:grant=\d+:|readmit:|parked:(?:repeat_failure|source_read):)/;
+  /^retry:[A-Za-z0-9._:-]{1,256}?:(?:grant=\d+:|readmit:|parked:repeat_failure:)/;
 
 /** True for one line the retry pass pushes only after its write. */
 export function isWrittenRetryAction(action: string): boolean {

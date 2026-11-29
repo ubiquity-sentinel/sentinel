@@ -41,8 +41,6 @@ import {
 } from "../../src/repair/model-port-checkout.ts";
 import { settlementClassification } from "../../src/host/matrix-ingest-state.ts";
 import { candidateBranch } from "../../src/repair/keys.ts";
-import type { BaseTaskReviewGitHubV1 } from "../../src/repair/loop-base-satisfaction.ts";
-import { runRepairCycle } from "../../src/repair/loop.ts";
 import { BASE_REVIEW_HOLD_MS } from "../../src/repair/base-satisfaction-marker.ts";
 import { decompositionChildId } from "../../src/repair/transitions.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
@@ -617,59 +615,4 @@ Deno.test("no-change outcome: the ingester classifies the closed detail as a mod
     stage: "model",
     failureClass: "transient_infrastructure",
   });
-});
-
-Deno.test("no-change outcome: replay cannot renew a parked or re-armed review window", async () => {
-  const rig = await makeRig([990399], 1);
-  try {
-    const seeded = await rig.store.writeRepair(
-      seedSnapshot([freshIssue(990399, rig.base)]),
-      null,
-    );
-    assert.ok(seeded.ok && seeded.value.status === "applied");
-    const model = modelReturning(
-      portError("unavailable", CANDIDATE_COMMIT_REFUSAL_DETAILS.unchanged_base),
-    );
-    const { plan, result, report } = await wave(rig, model.port);
-    assert.equal(report.ingested, 1);
-    assert.equal(result.detail, NO_CHANGE);
-    (rig.github as BaseTaskReviewGitHubV1).baseTaskReview = {
-      inspect: () => Promise.resolve(portError("unavailable", "CI pending")),
-      run: () => {
-        throw new Error("unexpected native start");
-      },
-      close: () => {
-        throw new Error("unexpected closure");
-      },
-    };
-    for (
-      const [advance, step] of [[BASE_REVIEW_HOLD_MS, "blocked"], [
-        6 * 60 * 60_000,
-        "work",
-      ]] as const
-    ) {
-      rig.clock.advance(advance);
-      await runRepairCycle(rig.deps, {
-        deadline: rig.clock.now() + 60 * 60_000,
-      });
-      const before = await snapshot(rig);
-      assert.equal(before.work[0].nextStep, step);
-      const replay = await ingestMatrixResults(
-        rig.deps,
-        plan,
-        [result],
-        rig.ingestOptions(),
-      );
-      assert.equal(replay.entries[0].disposition, "duplicate");
-      const conflict = await ingestMatrixResults(rig.deps, plan, [{
-        ...result,
-        detail: UNAVAILABLE,
-      }], rig.ingestOptions());
-      assert.equal(conflict.entries[0].disposition, "binding_mismatch");
-      assert.deepEqual(await snapshot(rig), before);
-    }
-    assert.equal(model.calls(), 1);
-  } finally {
-    await rig.cleanup();
-  }
 });

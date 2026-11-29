@@ -819,11 +819,7 @@ export async function runHostedRetryPass(
     // Only these three lines report the write (`retryWritten`); they are
     // pushed after its verified readback.
     for (const plan of plans) {
-      actions.push(
-        plan.nextStep === "blocked"
-          ? retryParkAction(plan.id, plan.detail, "source_read")
-          : retryGrantAction(plan.id, plan.grant, plan.detail),
-      );
+      actions.push(retryGrantAction(plan.id, plan.grant, plan.detail));
     }
     for (const readmission of [...readmissions, ...humanMerges]) {
       actions.push(retryReadmitAction(readmission.id, readmission.detail));
