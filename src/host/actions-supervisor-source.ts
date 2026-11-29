@@ -348,9 +348,11 @@ export async function selectSourceRequest(
     } catch {
       return { kind: "pending", detail: STATIC_REQUEST };
     }
-    if (!verified.ok || !verified.value) {
+    if (!verified.ok) {
       return { kind: "pending", detail: STATIC_REQUEST };
     }
+    // A definitive refusal applies only to this request. Leave it open.
+    if (!verified.value) continue;
     // The source verifier has settled, so the trusted live task statement is
     // read again now: this FINAL semantic authorization is the last read
     // before the requested receipt is created, and text that drifted while the
