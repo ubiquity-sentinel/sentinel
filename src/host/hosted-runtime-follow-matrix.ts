@@ -31,15 +31,19 @@ export const FOLLOW_REPAIR_REF = "refs/heads/sentinel-state/repair";
 export const FOLLOW_MATRIX_WAVE_DEADLINE_MS = 6 * 60 * 60_000;
 
 const REPAIR_RESERVATION = /^reservations\/[0-9a-f]{64}\.json$/;
+const MAX_RESERVATION_BASE64_CHARS = 1_500_000;
+// The index accumulates historical producers across supervisor runs.
+const MAX_MAINTENANCE_INDEX_BASE64_CHARS = 64_000_000;
 
 async function readBlob(
   api: HostedRuntimeFollowApi,
   identity: string,
+  maxBase64Chars: number,
 ): Promise<unknown> {
   const blob = record(await api.get(`/git/blobs/${identity}`));
   if (
     blob.sha !== identity || blob.encoding !== "base64" ||
-    typeof blob.content !== "string" || blob.content.length > 1_500_000
+    typeof blob.content !== "string" || blob.content.length > maxBase64Chars
   ) throw new FollowError("invalid_state_record");
   try {
     const bytes = Uint8Array.from(
@@ -97,7 +101,11 @@ async function readMaintenanceIndex(api: HostedRuntimeFollowApi) {
   ) throw new FollowError("invalid_maintenance_index");
   let value: unknown;
   try {
-    value = await readBlob(api, sha(manifest.sha));
+    value = await readBlob(
+      api,
+      sha(manifest.sha),
+      MAX_MAINTENANCE_INDEX_BASE64_CHARS,
+    );
   } catch {
     throw new FollowError("invalid_maintenance_index");
   }
@@ -150,7 +158,9 @@ export async function matrixWaveOpen(
     const rows = await Promise.all(
       blobs.slice(offset, offset + 16).map(async (blob) => {
         try {
-          return parseBudgetReservationV1(await readBlob(api, blob));
+          return parseBudgetReservationV1(
+            await readBlob(api, blob, MAX_RESERVATION_BASE64_CHARS),
+          );
         } catch {
           throw new FollowError("matrix_wave_unreadable");
         }
