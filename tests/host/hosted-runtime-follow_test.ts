@@ -20,6 +20,7 @@ import {
   FollowError,
   HostedRuntimeFollowApi,
 } from "../../src/host/hosted-runtime-follow-api.ts";
+import { sha256Hex } from "../../src/state/state-records.ts";
 
 Deno.test("follow selects the ancestry-maximal green SHA despite reversed CI ordering", async () => {
   const api = new FollowFake();
@@ -593,6 +594,69 @@ Deno.test("follow fails closed on unreadable maintenance-index refs (#287)", asy
       assert.equal(api.launcher, L);
     });
   }
+});
+
+Deno.test("follow advances with a maintenance index above 1,500,000 base64 characters", async () => {
+  const small = new FollowFake();
+  const large = new FollowFake();
+  const id = "c".repeat(64);
+  const runId = 41319256619;
+  const producerCount = 3_500;
+  const index = matrixWaveIndex(executionIntent(runId), [id], producerCount);
+  const historicalProducers = Array.from(
+    { length: producerCount - 1 },
+    (_, offset) => {
+      const sequence = producerCount - offset - 1;
+      return {
+        head: sequence.toString(16).padStart(40, "0"),
+        sequence,
+        execution: executionIntent(runId - offset - 1, {
+          createdAt: large.now - FOLLOW_MATRIX_WAVE_DEADLINE_MS - offset - 1,
+        }),
+        proofFingerprint: "a".repeat(64),
+      };
+    },
+  );
+  small.matrixIndex = index;
+  large.matrixIndex = {
+    ...index,
+    producers: [...index.producers, ...historicalProducers],
+  };
+  assert.ok(btoa(JSON.stringify(large.matrixIndex)).length > 1_500_000);
+  for (const api of [small, large]) {
+    api.repairReservations.set(
+      id,
+      matrixWaveReservation(id, api.now - 60_000, "submitted"),
+    );
+  }
+
+  const expected = await small.follow();
+  assert.equal(expected.journal.decision, "advanced");
+  assert.deepEqual(await large.follow(), expected);
+  assert.equal(large.mutations, 1);
+  assert.equal(large.launcher, OLDER);
+});
+
+Deno.test("follow refuses a reservation blob above 1,500,000 base64 characters", async () => {
+  const api = new FollowFake();
+  const id = "c".repeat(64);
+  api.matrixIndex = matrixWaveIndex(executionIntent(41319256619), [id]);
+  const reservation = matrixWaveReservation(id, api.now - 60_000, "submitted");
+  api.repairReservations.set(id, reservation);
+  const blobSha = (await sha256Hex(id)).slice(0, 40);
+  // Whitespace keeps the reservation valid JSON while crossing the size limit.
+  const content = btoa(JSON.stringify(reservation).padEnd(1_125_001));
+  assert.ok(content.length > 1_500_000);
+  api.intercept = (_request, url) =>
+    url.pathname.endsWith(`/git/blobs/${blobSha}`)
+      ? response({ sha: blobSha, encoding: "base64", content })
+      : undefined;
+
+  const result = await api.follow();
+  assert.equal(result.journal.decision, "deferred");
+  assert.equal(result.journal.reason, "matrix_wave_unreadable");
+  assert.equal(api.mutations, 0);
+  assert.equal(api.launcher, L);
 });
 
 Deno.test("follow holds while the installed runtime's matrix wave is unsettled and proceeds once it settles", async () => {
