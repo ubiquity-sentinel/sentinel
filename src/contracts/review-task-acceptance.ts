@@ -51,15 +51,19 @@ export type ReviewTaskStatementCheckV1 =
   | { ok: true; statement: ReviewTaskStatementV1 }
   | { ok: false; detail: string };
 
-/** True only for text without NUL/other C0 controls (tab and LF allowed). */
+/** Allow tab and LF in bounded text, and paired CRLF in source issue text. */
 export function isBoundedTaskText(
   value: unknown,
   maxLength: number,
+  lineEndings: "lf" | "lf-or-crlf" = "lf",
 ): value is string {
   if (typeof value !== "string" || value.length > maxLength) return false;
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
     if (code === 0x09 || code === 0x0a) continue;
+    if (
+      code === 0x0d && lineEndings === "lf-or-crlf" && value[index + 1] === "\n"
+    ) continue;
     if (code <= 0x1f || code === 0x7f) return false;
   }
   return true;
@@ -87,12 +91,13 @@ export async function checkReviewTaskStatement(
   }
   const title = record.title;
   if (
-    !isBoundedTaskText(title, MAX_REVIEW_TASK_TITLE) || title.length === 0
+    !isBoundedTaskText(title, MAX_REVIEW_TASK_TITLE, "lf-or-crlf") ||
+    title.length === 0
   ) {
     return { ok: false, detail: REVIEW_TASK_SHAPE_DETAIL };
   }
   const body = record.body;
-  if (!isBoundedTaskText(body, MAX_REVIEW_TASK_BODY)) {
+  if (!isBoundedTaskText(body, MAX_REVIEW_TASK_BODY, "lf-or-crlf")) {
     return { ok: false, detail: REVIEW_TASK_SHAPE_DETAIL };
   }
   const digest = record.digest;

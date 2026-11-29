@@ -7,11 +7,41 @@ import { reservation, SHA1, T0 } from "../state/helpers.ts";
 import {
   issueRecord,
   makeMemoryRig,
+  makeRig,
   RelationsFakeGithub,
   seededSnapshot,
 } from "./loop-rig.ts";
 import { freshIssue } from "../host/matrix-runtime-fixtures.ts";
 import { r80Available, withR80Parsers } from "../host/r80-contracts.ts";
+
+Deno.test("issue body admission: CRLF reaches implementation with the exact source text", async () => {
+  const github = new RelationsFakeGithub({ baseSha: SHA1 });
+  const issue = issueRecord(1, {
+    body: "First line\r\nSecond line\r\n",
+    relations: { openBlockers: [], subIssueCount: 0 },
+  });
+  github.latest.set(1, issue);
+  const rig = await makeRig("issue-crlf", {
+    githubPort: github,
+    summaries: false,
+    configOverrides: { adapter: { kind: "github" } },
+    recordWaitCauses: true,
+    model: { portError: true },
+  });
+  try {
+    const record = freshIssue(1, SHA1);
+    await rig.store.writeRepair(seededSnapshot([record]), null);
+    await rig.run();
+    const state = await rig.snapshot();
+    assert.notEqual(state.work[0].wait?.cause?.code, "bad_statement");
+    assert.equal(rig.model.requests.length, 1);
+    assert.equal(rig.model.requests[0].issue?.body, issue.body);
+    assert.equal(state.reservations.length, 1);
+    assert.equal(state.reservations[0].taskId, record.id);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
 
 Deno.test("issue body admission: ordinary loop retains an oversized statement and its existing charge", async (t) => {
   const github = new RelationsFakeGithub({ baseSha: SHA1 });
