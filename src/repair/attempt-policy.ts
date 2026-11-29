@@ -110,6 +110,10 @@ export const ATTEMPT_DETAIL_UNAPPLIED_PATCH =
  */
 export const ATTEMPT_DETAIL_LOST_CELL =
   "model run ended without a trusted receipt: conflict resolution cell lost before upload" as const;
+export const ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE =
+  "source issue read is unavailable" as const;
+export const SOURCE_READ_RETRIES_EXHAUSTED =
+  `${ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE}; automatic retries exhausted` as const;
 export const ATTEMPT_DETAIL_UNCERTAIN =
   "implementation outcome uncertain; awaiting authoritative disposition" as const;
 /**
@@ -684,7 +688,7 @@ export async function attemptMemorySettlementMutationV1(input: {
       detail: input.detail,
       controllerSha,
       atMs: input.now,
-    });
+    }, ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE);
     // Only a JUDGED outcome is recorded as an input fingerprint (#334): a
     // session that completed and whose result was evaluated. An incomplete,
     // interrupted, looped, transient or unknown run proves nothing about its

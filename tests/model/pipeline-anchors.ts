@@ -20,6 +20,21 @@ export const A = {
     "src/host/matrix-ingest.ts",
     `"matrix cell produced no trusted receipt";`,
   ),
+  sourceReadRefusal: anchor(
+    "p.sourceReadRefusal",
+    "src/host/matrix-cell.ts",
+    'return refuse("not_started", ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE);',
+  ),
+  sourceReadBackoff: anchor(
+    "p.sourceReadBackoff",
+    "ops/hosted-autonomy-retries.ts",
+    'if (sourceRead === "backoff") continue;',
+  ),
+  sourceReadExhausted: anchor(
+    "p.sourceReadExhausted",
+    "ops/hosted-autonomy-retries.ts",
+    "detail: SOURCE_READ_EXHAUSTED_DETAIL,",
+  ),
   preserve: anchor(
     "p.preserve",
     "src/repair/loop-work.ts",

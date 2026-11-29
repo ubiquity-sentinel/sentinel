@@ -52,7 +52,7 @@ const ORIGIN = "a".repeat(64);
 const HOLD_UNTIL = T0 + BASE_REVIEW_HOLD_MS;
 const ignoreR80 = !await r80Available();
 
-async function fixture() {
+async function fixture(expectedHoldUntil = HOLD_UNTIL) {
   const github = new RelationsFakeGithub({ baseSha: SHA2 });
   const rig = makeMemoryRig(github);
   const issue = issueRecord(1141, {
@@ -141,7 +141,7 @@ async function fixture() {
       );
       assert.equal(current.intent?.kind, "issue_closure");
       // A further round keeps the hold's original bound.
-      assert.equal(current.wait?.until, HOLD_UNTIL);
+      assert.equal(current.wait?.until, expectedHoldUntil);
       assert.equal(
         state.reservations.find((row) => row.id === input.admission)?.outcome,
         "reserved",
@@ -430,7 +430,7 @@ Deno.test("base satisfaction: a hold whose review keeps deferring parks at its b
   // The ambiguous implementation charge is kept, never refunded or reused.
   assert.deepEqual(parked.reservations, [f.original]);
   assert.equal(parked.work[0].intent?.requestId, ORIGIN);
-  assert.equal(baseReviewOrigin(parked.work[0], parked), null);
+  assert.equal(baseReviewOrigin(parked.work[0], parked), ORIGIN);
   assert.equal(f.counts().runs, 0);
   assert.equal(f.rig.model.requests.length, 0);
 });
@@ -685,4 +685,101 @@ Deno.test("base satisfaction: a historical not-established park stays parked unl
   const unavailable = (await g.rig.snapshot()).work[0];
   assert.equal(unavailable.blocker?.message, BASE_REVIEW_NOT_ESTABLISHED);
   assert.equal(await rearms(unavailable, commentSurface(g.result)), 0);
+});
+
+Deno.test("base satisfaction: a timed-out hold resumes only its charged base review after backoff, bounded across passes", async () => {
+  const backoff = 6 * 60 * 60_000;
+  for (const recovers of [true, false]) {
+    const f = await fixture(HOLD_UNTIL + backoff + BASE_REVIEW_HOLD_MS);
+    f.setBlocked(true);
+    f.rig.clock.advance(BASE_REVIEW_HOLD_MS);
+    await f.rig.run();
+    for (let retry = 1; retry <= 3; retry++) {
+      const parked = await f.rig.snapshot();
+      assert.equal(parked.work[0].nextStep, "blocked");
+      assert.equal(parked.work[0].blocker?.message, BASE_REVIEW_HOLD_EXPIRED);
+      assert.deepEqual(parked.reservations, [f.original]);
+      f.rig.clock.advance(backoff - 1);
+      await f.rig.run();
+      assert.deepEqual(await f.rig.snapshot(), parked);
+      f.rig.clock.advance(1);
+      await f.rig.run();
+      const resumed = await f.rig.snapshot();
+      assert.equal(
+        resumed.work[0].nextStep,
+        "work",
+        "expired park must re-arm",
+      );
+      assert.equal(resumed.work[0].blocker, null);
+      assert.equal(baseReviewOrigin(resumed.work[0], resumed), ORIGIN);
+      assert.equal(
+        rankEligibleWork(resumed, f.rig.configs, f.rig.clock.now())
+          .skipped[f.record.id],
+        "waiting",
+      );
+      assert.deepEqual(resumed.reservations, [f.original]);
+      if (recovers) {
+        f.setBlocked(false);
+        await f.rig.run();
+        assert.equal(f.counts().runs, 1);
+        const reviewed = await f.rig.snapshot();
+        assert.equal(
+          reviewed.reservations.find((row) =>
+            row.id === f.counts().admissions[0]
+          )?.outcome,
+          "submitted",
+        );
+        await f.rig.run();
+        assert.equal((await f.rig.snapshot()).work[0].nextStep, "done");
+        break;
+      }
+      f.rig.clock.advance(BASE_REVIEW_HOLD_MS);
+      await f.rig.run();
+    }
+    if (!recovers) {
+      const exhausted = await f.rig.snapshot();
+      assert.equal(exhausted.work[0].nextStep, "blocked");
+      assert.match(
+        exhausted.work[0].blocker!.message,
+        /base review hold retries exhausted.*3/,
+      );
+      f.rig.clock.advance(10 * BASE_REVIEW_HOLD_MS);
+      await f.rig.run();
+      assert.deepEqual(await f.rig.snapshot(), exhausted);
+      assert.equal(f.counts().runs, 0);
+    }
+    assert.equal(f.rig.model.requests.length, 0);
+  }
+});
+
+Deno.test("base satisfaction: an ambiguous native retry cannot spend a second start in its window", async () => {
+  const delay = 6 * 60 * 60_000;
+  const f = await fixture(HOLD_UNTIL + delay + BASE_REVIEW_HOLD_MS);
+  f.setBlocked(true);
+  f.rig.clock.advance(BASE_REVIEW_HOLD_MS);
+  await f.rig.run();
+  f.rig.clock.advance(delay);
+  await f.rig.run();
+  f.setBlocked(false);
+  f.setAmbiguous(true);
+  await f.rig.run();
+  const started = await f.rig.snapshot();
+  assert.equal(f.counts().runs, 1);
+  assert.equal(started.work[0].intent?.requestId, f.counts().admissions[0]);
+  assert.deepEqual(started.reservations.map((r) => r.outcome), [
+    "ambiguous",
+    "ambiguous",
+  ]);
+  await f.rig.run();
+  const parked = await f.rig.snapshot();
+  assert.equal(parked.work[0].blocker?.message, BASE_REVIEW_HOLD_EXPIRED);
+  assert.deepEqual(parked.reservations, started.reservations);
+  f.rig.clock.advance(delay);
+  await f.rig.run();
+  const resumed = await f.rig.snapshot();
+  assert.equal(resumed.work[0].nextStep, "work");
+  assert.equal(resumed.work[0].intent?.requestId, f.counts().admissions[0]);
+  assert.equal(resumed.work[0].intent?.failure?.attempts, 3);
+  assert.equal(f.counts().runs, 1);
+  assert.deepEqual(resumed.reservations, started.reservations);
 });

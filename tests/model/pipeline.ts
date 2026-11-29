@@ -33,9 +33,11 @@
  * ranking bounds: J2.
  */
 import {
+  REPEAT_FAILURE_PARK_THRESHOLD,
   REPEAT_FAILURE_TRANSIENT_SPAN_MS,
   repeatFailureDue,
 } from "../../ops/hosted-autonomy-repeat-failure.ts";
+import { sourceReadRetryDelay } from "../../ops/hosted-autonomy-source-read-retry.ts";
 import type { GitHubCheckV1 } from "../../src/contracts/ports.ts";
 import {
   attributeFailedChecks,
@@ -108,6 +110,8 @@ export interface PStateV1 {
   /** Last abstract failure signature and its consecutive occurrences. */
   lastFailure?: string | null;
   sameFailures?: number;
+  /** Source-read settlements over the task, independent of intervening outcomes. */
+  sourceFailures?: number;
   /** Consecutive failures of the current refresh intent (0..2). */
   refreshFail: number;
   /** Mechanical refreshes a spent reviewed head was carried through. */
@@ -374,6 +378,24 @@ export function successors(
   };
   const p = state.phase;
   if (p.startsWith("blocked:")) {
+    if (p === "blocked:cell.source_read_unavailable") {
+      const delay = sourceReadRetryDelay(state.sourceFailures ?? 1);
+      if (delay === null) {
+        add(
+          park(state, "cell.source_read_exhausted"),
+          "source_read_retries_exhausted",
+          "sys",
+          { anchor: A.sourceReadExhausted },
+        );
+        return edges;
+      }
+      if (!state.aged) {
+        add({ ...state, aged: true }, `source_read_backoff_${delay}ms`, "sys", {
+          anchor: A.sourceReadBackoff,
+        });
+        return edges;
+      }
+    }
     const link = readmit.get(p.slice("blocked:".length));
     const readmission = link?.unspent ?? link?.spent;
     if (readmission !== undefined && readmission !== null) {
@@ -416,6 +438,22 @@ export function successors(
         },
       );
       add(park(state, "impl.protected_path"), "cell_protected_path", "coop");
+      // Every failed source read emits one static refusal, regardless of
+      // the port error. It still interrupts any other identical-failure streak.
+      add(
+        park({
+          ...state,
+          lastFailure: "cell.source_read_unavailable",
+          sameFailures: 1,
+          sourceFailures: Math.min(
+            (state.sourceFailures ?? 0) + 1,
+            REPEAT_FAILURE_PARK_THRESHOLD,
+          ),
+        }, "cell.source_read_unavailable"),
+        "cell_source_read_unavailable",
+        "adv",
+        { anchor: A.sourceReadRefusal },
+      );
       for (
         const failure of [
           "impl.no_receipt",
@@ -425,7 +463,6 @@ export function successors(
           "impl.uncertain",
           "impl.loop_stop",
           "impl.artifact_only",
-          "cell.source_read_unavailable",
           "cell.state_unavailable",
           "cell.bundle_failed",
         ]

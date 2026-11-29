@@ -12,8 +12,10 @@ import {
   ATTEMPT_DETAIL_LOOP_STOP,
   ATTEMPT_DETAIL_NO_TRUSTED_RECEIPT,
   ATTEMPT_DETAIL_PROVIDER_THROTTLED,
+  ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
   ATTEMPT_DETAIL_UNCERTAIN,
 } from "../../src/repair/attempt-policy.ts";
+import { SOURCE_READ_EXHAUSTED_DETAIL } from "../../ops/hosted-autonomy-source-read-retry.ts";
 import {
   CI_FIX_EXHAUSTED_PREFIX,
   CI_PRE_REVIEW_PENDING_PREFIX,
@@ -274,12 +276,31 @@ export const PARK_CLASSES: ParkClassV1[] = [
   // ---------------------------------------------- matrix cell refusals
   // Every `failed`/`not_started` matrix cell is settled by the ingester with
   // the cell's own refusal detail as the blocker (`matrix-ingest.ts`).
+  {
+    id: "cell.source_read_unavailable",
+    message: ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
+    kind: "other",
+    writer: W(
+      POLICY,
+      `"${ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE}"`,
+      "w.cell.source_read_unavailable",
+    ),
+    trigger: "pipeline",
+    variants: [FRESH],
+  },
+  {
+    id: "cell.source_read_exhausted",
+    message: SOURCE_READ_EXHAUSTED_DETAIL,
+    kind: "other",
+    writer: W(
+      "ops/hosted-autonomy-retries.ts",
+      "detail: SOURCE_READ_EXHAUSTED_DETAIL,",
+      "w.cell.source_read_exhausted",
+    ),
+    trigger: "pipeline",
+    variants: [FRESH],
+  },
   ...[
-    [
-      "cell.source_read_unavailable",
-      "source issue read is unavailable",
-      "pipeline",
-    ],
     ["cell.source_changed", "source issue changed after planning", "human"],
     [
       "cell.native_dependencies",

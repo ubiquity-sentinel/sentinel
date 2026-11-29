@@ -16,7 +16,11 @@ import {
   type RunBoundsV1,
   settleFailedImplementation,
 } from "../repair/loop.ts";
-import { ATTEMPT_DETAIL_INTERRUPTED_BOUND } from "../repair/attempt-policy.ts";
+import {
+  ATTEMPT_DETAIL_INTERRUPTED_BOUND,
+  ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
+  SOURCE_READ_RETRIES_EXHAUSTED,
+} from "../repair/attempt-policy.ts";
 import { sessionBoundExhausted } from "../repair/loop-implementation-result.ts";
 import type { StepResultV1 } from "../repair/loop-types.ts";
 import type { MatrixBundleImporterV1 } from "./matrix-git.ts";
@@ -323,13 +327,18 @@ export async function ingestMatrixResults(
       entries.push({ cellId: cell.cellId, ...accountedNoChange });
       continue;
     }
-    // A failed cell retains its implementation intent for ordinary retry
-    // reconciliation. Re-reading its exact settled artifact must not count the
-    // same model failure again in attempt memory.
+    // These results keep their implementation intent for retry reconciliation.
+    // Re-reading the settled artifact must not count the same failure again.
+    const savedBlocker = record.blocker?.message;
+    const sourceReadAlreadyAccounted = result.status === "not_started" &&
+      result.detail === ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE &&
+      (savedBlocker === result.detail ||
+        savedBlocker?.startsWith(SOURCE_READ_RETRIES_EXHAUSTED));
     if (
-      result.status === "failed" && reservation.outcome === "ambiguous" &&
-      reservation.settledAt !== null && record.nextStep === "blocked" &&
-      record.blocker?.message === result.detail
+      (sourceReadAlreadyAccounted ||
+        (result.status === "failed" && savedBlocker === result.detail)) &&
+      reservation.outcome === "ambiguous" && reservation.settledAt !== null &&
+      record.nextStep === "blocked"
     ) {
       entries.push({
         cellId: cell.cellId,

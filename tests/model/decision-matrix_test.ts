@@ -36,6 +36,7 @@ import { baseRefreshIntentKey } from "../../src/repair/keys.ts";
 import { loadRepairContext } from "../../src/repair/loop-state.ts";
 import { isPassportWorkTrial } from "../../src/repair/passport-work-trial.ts";
 import { queueRig } from "../repair/delivery-queue-rig.ts";
+import { baseReviewTimeoutVerdict } from "./base-review-timeout.ts";
 import { brokenAnchors } from "./anchors.ts";
 import { PARK_CLASSES } from "./census-classes.ts";
 import { explore, linkCensus, nonTerminating } from "./explore.ts";
@@ -360,4 +361,62 @@ Deno.test("decision matrix: identical failures park while changing signatures re
     ),
     "the changed-signature cycle is still modeled",
   );
+});
+
+Deno.test("decision matrix: source-read refusals consume the two backoffs and reach the visible exhausted park", async () => {
+  const run = await checker();
+  const backoffs = new Map<number, Set<string>>();
+  for (const [id, state] of run.graph.states) {
+    if (state.phase !== "blocked:cell.source_read_unavailable" || state.aged) {
+      continue;
+    }
+    const edges = run.graph.edges.get(id)!;
+    const count = state.sourceFailures!;
+    const events = backoffs.get(count) ?? new Set();
+    for (const edge of edges) {
+      events.add(edge.event);
+      if (count === 3) {
+        assert.equal(edge.to.phase, "blocked:cell.source_read_exhausted");
+      }
+    }
+    backoffs.set(count, events);
+  }
+  assert.deepEqual(
+    backoffs,
+    new Map([
+      [1, new Set(["source_read_backoff_300000ms"])],
+      [2, new Set(["source_read_backoff_600000ms"])],
+      [3, new Set(["source_read_retries_exhausted"])],
+    ]),
+  );
+  assert.ok(
+    run.visibleParks.some((park) =>
+      park.classId === "cell.source_read_exhausted"
+    ),
+  );
+});
+
+Deno.test("decision matrix: only the charged base-review origin can re-arm three expired hold windows", async () => {
+  const verdict = await baseReviewTimeoutVerdict();
+  const expired = "base review did not complete within its hold bound";
+  const exhausted =
+    "base review hold retries exhausted (3); owner action required";
+  assert.deepEqual(
+    verdict.windows,
+    [1, 2, 3, 4].map((attempts) => ({
+      attempts,
+      boundMs: 24 * HOUR,
+      heldAtExpiry: true,
+      expiredBeforeBound: false,
+      expiredAtBound: true,
+      park: attempts === 4 ? exhausted : expired,
+      dueBeforeBackoff: false,
+      dueAtBackoff: attempts < 4,
+      preservesOrigin: true,
+    })),
+  );
+  assert.equal(verdict.exhausted, exhausted);
+  assert.equal(verdict.exhaustedDue, false);
+  assert.equal(verdict.originWithoutCharge, null);
+  assert.equal(verdict.originWithWrongTask, null);
 });
