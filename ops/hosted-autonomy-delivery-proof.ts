@@ -39,6 +39,7 @@ import { QUEUE_PROOF_ACTIVATED } from "../src/github/queue-runtime-policy.ts";
 import { queueDeliveryProvenanceRef } from "../src/github/queue-delivery-provenance.ts";
 import { isVerifiedDeliveryProof } from "./hosted-autonomy-queue-proof.ts";
 import { verifiedTrainDelivery } from "./hosted-autonomy-train-landing.ts";
+import { settleHostedPrivateGateLanding } from "./hosted-autonomy-private-gate.ts";
 
 export interface HostedDeliveryProof extends QueueBinding {
   readonly kind: "queue" | "direct" | "legacy";
@@ -47,10 +48,12 @@ export interface HostedDeliveryProof extends QueueBinding {
   readonly receipt: ReviewReceiptV1;
   readonly evidenceRef: EvidenceRefV1 | null;
 }
-type ProofContext = Pick<
-  HostedAutonomyPassContextV1,
-  "deps" | "snapshot" | "observedHead"
->;
+type ProofContext =
+  & Pick<
+    HostedAutonomyPassContextV1,
+    "deps" | "snapshot" | "observedHead"
+  >
+  & Partial<Pick<HostedAutonomyPassContextV1, "actions">>;
 type Task = ReviewTaskStatementV1 | null | "unavailable";
 const minted = new WeakMap<
   object,
@@ -200,6 +203,20 @@ export async function resolveHostedDelivery(
     (expectedRevision !== null && pull.mergeCommitSha !== expectedRevision)
   ) return null;
   const task = await readTrustedTask(scope.surface, record);
+  if (scope.surface?.privateGate !== undefined) {
+    if (authorizingReceipt(context.snapshot, record, task) === null) {
+      return null;
+    }
+    const landing = await settleHostedPrivateGateLanding(scope, record, pull);
+    if (landing !== "gated") {
+      const detail = landing === "without_receipt"
+        ? "landed_without_gate_receipt"
+        : `private_gate_landing_${landing}`;
+      const action = `delivery:${record.id}:${detail}`;
+      if (!context.actions?.includes(action)) context.actions?.push(action);
+    }
+    if (landing === "off_tip" || landing === "unavailable") return null;
+  }
   if (isGatewayVpsRepository(record.repository)) {
     if (pull.number !== record.target.pr) return null;
     const custody = context.deps.queueCustody;

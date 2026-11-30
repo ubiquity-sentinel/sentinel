@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHostedSourceReads } from "../../ops/hosted-autonomy-source-reads.ts";
 import { checkRunWire, checksPageWire, issueWire } from "../github/helpers.ts";
 import { createHostedAutonomyGitHub } from "../../ops/hosted-autonomy-github.ts";
+import { runHostedClosurePass } from "../../ops/hosted-autonomy-closure-pass.ts";
 import { runHostedDeliveryPass } from "../../ops/hosted-autonomy-delivery-pass.ts";
 import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
 import {
@@ -57,6 +58,7 @@ async function runDelivery(
   rig: RigV1,
   surface: HostedAutonomyGitHubV1,
   extra: Partial<HostedAutonomyDepsV1> = {},
+  runPass = runHostedDeliveryPass,
 ) {
   const repair = await rig.state.readRepair();
   const release = await rig.state.readRelease();
@@ -82,7 +84,7 @@ async function runDelivery(
     foreignMerged: new Map(),
     dedicatedReservations: new Set(),
   };
-  await runHostedDeliveryPass(context);
+  await runPass(context);
   return context;
 }
 
@@ -175,7 +177,7 @@ async function enrolledFixture(
     },
     head: HEAD,
     tip: BASE,
-    landingTree: SHA2,
+    landingTree: SHA2 as typeof SHA2 | null,
     checks: [] as readonly GitHubCheckV1[],
     verify: passed as (
       subject: PrivateGateSubjectV1,
@@ -496,6 +498,58 @@ Deno.test("the launcher returns a verified red private gate to runtime despite n
     assert.equal(fixture.rig.merges, 0);
   } finally {
     await fixture.cleanup();
+  }
+});
+
+Deno.test("launcher closure preserves an enrolled off-tip park without tested-tree proof", async (t) => {
+  for (
+    const [label, landedTree] of [
+      ["different tree", SHA3],
+      ["unreadable tree", null],
+      ["exact tree", SHA2],
+    ] as const
+  ) {
+    await t.step(label, async () => {
+      const record = foreignRecord({
+        nextStep: "blocked",
+        blocker: {
+          kind: "other",
+          since: T0,
+          message: "the merge landed off its reviewed base: fixture",
+        },
+      });
+      const fixture = await enrolledFixture(
+        "private-gate-closure-proof",
+        record,
+      );
+      try {
+        fixture.fixtures.pull = landedPull();
+        fixture.fixtures.landingTree = landedTree;
+        const context = await runDelivery(
+          fixture.rig,
+          {
+            ...fixture.surface,
+            hasAllChecksGreen: () => Promise.resolve(true),
+          },
+          {},
+          runHostedClosurePass,
+        );
+        const current = await fixture.readWork();
+        if (label === "exact tree") {
+          assert.equal(current.nextStep, "done");
+          assert.deepEqual(fixture.rig.closed, [FOREIGN_TASK.issueNumber]);
+          assert.equal(context.foreignMerged.size, 1);
+        } else {
+          assert.equal(current.nextStep, "blocked");
+          assert.deepEqual(current.blocker, record.blocker);
+          assert.deepEqual(fixture.rig.closed, []);
+          assert.equal(context.foreignMerged.size, 0);
+        }
+        assert.deepEqual(fixture.landings, []);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   }
 });
 
