@@ -394,10 +394,61 @@ Deno.test("private gate retries an unsent intent on the same ref only from a lat
     { passId: "interrupted", at: STARTED_AT, runId: null },
     { passId: "later", at: STARTED_AT + REVIEW_BOUND_MS, runId: RUN_1.id },
   ]);
+});
+
+Deno.test("private gate retries a lost acknowledged run after an empty complete listing settles", async () => {
+  const rig = new Fixture();
+  const sending = rig.pass("sent");
+  await sending.evaluate(SUBJECT, "advance");
+  const ref = rig.request().ref;
   rig.runs.delete(ref);
-  rig.now += REVIEW_BOUND_MS;
-  await rig.pass("acknowledged-but-not-listed").evaluate(SUBJECT, "advance");
+  rig.now += REVIEW_BOUND_MS - 1;
+  await rig.pass("early").evaluate(SUBJECT, "advance");
+  rig.now++;
+  await sending.evaluate(SUBJECT, "advance");
+  rig.incompleteList = true;
+  await rig.pass("partial").evaluate(SUBJECT, "advance");
+  assert.deepEqual(rig.sends, [ref]);
+  rig.incompleteList = false;
+  rig.nextRun = RUN_2;
+  await rig.pass("complete-empty").evaluate(SUBJECT, "advance");
   assert.deepEqual(rig.sends, [ref, ref]);
+  assert.deepEqual(rig.state().sends.map(({ runId }) => runId), [
+    RUN_1.id,
+    RUN_2.id,
+  ]);
+});
+
+Deno.test("private gate adopts the first visible valid run without discarding an unseen acknowledgement", async () => {
+  const rig = new Fixture();
+  rig.nextRun = RUN_2;
+  await rig.pass("sent").evaluate(SUBJECT, "advance");
+  const ref = rig.request().ref;
+  rig.runs.set(ref, [RUN_1]);
+  rig.verdicts.set(RUN_1.id, "passed");
+  const observed = await rig.pass("list").evaluate(SUBJECT, "advance");
+  assert.equal(observed.kind, "passed");
+  assert.deepEqual(rig.state().canonical, RUN_1);
+  assert.equal(rig.state().sends[0].runId, RUN_2.id);
+  assert.deepEqual(rig.sends, [ref]);
+});
+
+Deno.test("private gate holds if a complete listing omits its observed canonical run", async () => {
+  const rig = new Fixture();
+  await rig.pass("sent").evaluate(SUBJECT, "advance");
+  await rig.pass("observe").evaluate(SUBJECT, "advance");
+  assert.deepEqual(rig.state().canonical, RUN_1);
+  const ref = rig.request().ref;
+  rig.now += REVIEW_BOUND_MS;
+  for (const listed of [[], [RUN_2]]) {
+    rig.runs.set(ref, listed);
+    assert.deepEqual(await rig.pass("missing").evaluate(SUBJECT, "advance"), {
+      kind: "waiting",
+      reason: "private gate run listing contradicts saved state",
+    });
+  }
+  assert.deepEqual(rig.sends, [ref]);
+  assert.deepEqual(rig.state().canonical, RUN_1);
 });
 
 Deno.test("private gate records the acknowledgement even when a native observation wins the first CAS", async () => {

@@ -296,14 +296,29 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
       jobs: [{ id: 55, name: "validate", runnerId: 7, conclusion: "success" }],
       url: privateGateRunUrl(initial.request, run),
     } as const;
-    const received = {
+    const acknowledged = {
       ...admitted,
       sends: [{ passId: "pass-1", at: 20, runId: run.id }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, admitted), acknowledged),
+      APPLIED,
+    );
+    const retry = {
+      ...acknowledged,
+      sends: [...acknowledged.sends, { passId: "pass-2", at: 30, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, acknowledged), retry),
+      APPLIED,
+    );
+    const received = {
+      ...retry,
       canonical: run,
       receipt,
     };
     assert.deepEqual(
-      await store.write(await revision(store, admitted), received),
+      await store.write(await revision(store, retry), received),
       APPLIED,
     );
     const expected = await revision(store, received);
@@ -314,7 +329,17 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
     assert.equal(
       (await store.write(expected, {
         ...received,
-        sends: admitted.sends,
+        sends: [
+          { ...received.sends[0], runId: null },
+          received.sends[1],
+        ],
+      })).ok,
+      false,
+    );
+    assert.equal(
+      (await store.write(expected, {
+        ...received,
+        sends: [...received.sends, { passId: "pass-3", at: 40, runId: null }],
       })).ok,
       false,
     );

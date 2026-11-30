@@ -472,12 +472,10 @@ function orderRuns(
   const known = new Map(listed.map((run) => [run.id, run]));
   if (
     known.size !== listed.length ||
-    new Set(listed.map((run) => run.runNumber)).size !== listed.length ||
-    state.sends.some((send) =>
-      send.runId !== null && !known.has(send.runId) &&
-      !state.duplicates.includes(send.runId)
-    )
+    new Set(listed.map((run) => run.runNumber)).size !== listed.length
   ) return null;
+  // A dispatch acknowledgement records cost attribution. Only an observed
+  // canonical run can make absence from a complete listing contradictory.
   if (state.canonical !== null) {
     const prior = known.get(state.canonical.id);
     if (
