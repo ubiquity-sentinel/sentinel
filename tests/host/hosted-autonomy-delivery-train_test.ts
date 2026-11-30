@@ -1024,6 +1024,8 @@ Deno.test("train: a deadline mid-train stops with every intent persisted and no 
     assert.deepEqual(ledger.landings.map((l) => l.pullRequest), [500, 501]);
 
     now += 60_000;
+    // The persisted merging phase already records green CI on this train SHA.
+    world.ci = (sha) => sha === ledger.train?.sha ? null : true;
     const second = await once();
     const text2 = JSON.stringify(second.actions);
     assert.deepEqual(world.merges, [500, 501, 502, 503, 504], text2);
@@ -1042,20 +1044,14 @@ Deno.test("train: a deadline mid-train stops with every intent persisted and no 
   }
 });
 
-Deno.test("train: an expected job must exist before a fresh or resumed train can merge", async () => {
-  let now = T0 + 5_000_000;
-  let missing = true;
-  const clock = { now: () => now };
+Deno.test("train: initial CI requires the expected jobs on the published train commit", async () => {
+  let coveredTrain: string | null = null;
   const checks = createHostedAutonomyGitHub("fixture-token", FOREIGN_REPO);
   const { world, once, cleanup } = await trainPass(
     "train-expected-job",
     FIVE.slice(0, 2),
     {
-      clock,
       prepare: (w) => {
-        w.onMerge = (count) => {
-          if (count === 1) now += HOSTED_AUTONOMY_PASS_DEADLINE_MS;
-        };
         const surface = w.surface;
         w.surface = (fallback) => ({
           ...surface(fallback),
@@ -1065,6 +1061,12 @@ Deno.test("train: an expected job must exist before a fresh or resumed train can
       },
     },
   );
+  const fullChecks = new Set([
+    world.base,
+    world.initialTip,
+    ...world.members.map((m) => m.head),
+  ]);
+  const readShas: string[] = [];
   const fetch = globalThis.fetch;
   globalThis.fetch = (input) => {
     const sha = /\/commits\/([0-9a-f]{40})\/check-runs\?/.exec(String(input))
@@ -1072,6 +1074,7 @@ Deno.test("train: an expected job must exist before a fresh or resumed train can
     if (sha === undefined) {
       return Promise.resolve(new Response(null, { status: 404 }));
     }
+    readShas.push(sha);
     const run = (id: number, name: string, conclusion: string) => ({
       id,
       name,
@@ -1082,136 +1085,42 @@ Deno.test("train: an expected job must exist before a fresh or resumed train can
       app: { slug: "github-actions" },
     });
     const runs = [run(1, "validate", "success")];
-    if (
-      sha === world.base || sha === world.initialTip ||
-      world.members.some((member) => member.head === sha) ||
-      (!missing && sha !== world.tip())
-    ) runs.push(run(2, "verify-artifact", "neutral"));
+    if (fullChecks.has(sha) || sha === coveredTrain) {
+      runs.push(run(2, "verify-artifact", "neutral"));
+    }
     return Promise.resolve(
       Response.json({ total_count: runs.length, check_runs: runs }),
     );
   };
   try {
     await once();
-    assert.deepEqual(world.merges, [], "initial train requires coverage");
-    const waiting = await world.ledger();
-    assert.equal(waiting.train?.phase, "published");
-    assert.equal(await checks.hasAllChecksGreen(waiting.train!.sha), true);
+    assert.deepEqual(world.merges, []);
+    const { train } = await world.ledger();
+    assert.ok(train);
+    assert.equal(train.phase, "published");
+    assert.equal(train.tip, world.initialTip);
+    assert.deepEqual(await world.trainRefs(), [`${train.sha}\t${train.ref}`]);
+    const firstTrainRead = readShas.indexOf(train.sha);
+    assert.notEqual(firstTrainRead, -1);
+    assert.equal(readShas[firstTrainRead + 1], train.tip);
+    assert.equal(await checks.hasAllChecksGreen(train.sha), true);
+    assert.equal(await checks.hasAllChecksGreen(train.sha, train.tip), false);
 
-    missing = false;
-    await once();
-    assert.deepEqual(world.merges, [500], "neutral expected job counts");
-    const before = await world.ledger();
-    assert.equal(before.train?.phase, "merging");
-    assert.equal(before.train?.pendingMerge, null);
-
-    missing = true;
-    await once();
-    assert.deepEqual(world.merges, [500], "resumed train requires coverage");
-    assert.deepEqual(await world.ledger(), before, "landed prefix is retained");
-
-    missing = false;
+    coveredTrain = train.sha;
     await once();
     assert.deepEqual(world.merges, [500, 501]);
+    const finished = await world.ledger();
     assert.deepEqual(
-      (await world.ledger()).landings.map((l) => l.pullRequest),
-      [500, 501],
+      finished.landings.map((l) => [l.operationId, l.pullRequest]),
+      [[train.operationId, 500], [train.operationId, 501]],
     );
+    assert.equal(finished.train, null);
+    assert.deepEqual(await world.trainRefs(), []);
   } finally {
     globalThis.fetch = fetch;
     await cleanup();
   }
 });
-
-for (const outcome of ["ci_red", "ci_unavailable", "base_moved"] as const) {
-  Deno.test(`train: a resumed non-green train reconciles its landing and dissolves for ${outcome}`, async () => {
-    let now = T0 + 5_000_000;
-    let observedTip: string | null = null;
-    let blockedSha: string | null = null;
-    const clock = { now: () => now };
-    const { world, once, cleanup } = await trainPass(
-      `train-resume-${outcome}`,
-      FIVE.slice(0, 3),
-      {
-        clock,
-        prepare: (w) => {
-          const write = w.journal.write.bind(w.journal);
-          let loseLanding = true;
-          w.journal.write = (input) => {
-            if (loseLanding && input.ledger.landings.length > 0) {
-              loseLanding = false;
-              return Promise.resolve(null);
-            }
-            return write(input);
-          };
-          const surface = w.surface;
-          w.surface = (fallback) => {
-            const original = surface(fallback);
-            return {
-              ...original,
-              readBaseTip: (branch) =>
-                observedTip === null
-                  ? original.readBaseTip(branch)
-                  : Promise.resolve(observedTip),
-              failedChecks: (sha, conclusions, options) =>
-                sha === blockedSha && outcome === "ci_red"
-                  ? Promise.resolve(["verify-artifact"])
-                  : original.failedChecks!(sha, conclusions, options),
-            };
-          };
-          w.ci = (sha) =>
-            sha === blockedSha ? outcome === "ci_red" ? false : null : true;
-        },
-      },
-    );
-    try {
-      await once();
-      assert.deepEqual(world.merges, [500]);
-      const before = await world.ledger();
-      assert.equal(before.train?.phase, "merging");
-      assert.equal(before.train?.pendingMerge, 0);
-      assert.deepEqual(before.landings, []);
-      blockedSha = before.train!.sha;
-      const landedTip = world.tip();
-      if (outcome === "ci_unavailable") now += DELIVERY_TRAIN_CI_WAIT_MS + 1;
-      if (outcome === "base_moved") {
-        const tree = await git(world.bare, "rev-parse", `${landedTip}^{tree}`);
-        observedTip = await git(
-          world.bare,
-          "commit-tree",
-          tree,
-          "-p",
-          landedTip,
-          "-m",
-          "external change",
-        );
-      }
-
-      const { actions } = await once();
-      const after = await world.ledger();
-      assert.deepEqual(world.merges, [500], JSON.stringify(actions));
-      assert.deepEqual(after.landings.map((l) => [l.pullRequest, l.revision]), [
-        [500, landedTip],
-      ]);
-      assert.equal(after.train, null, JSON.stringify(actions));
-      assert.ok(
-        actions.includes(
-          `train:${before.train!.operationId}:dissolved:${outcome}`,
-        ),
-      );
-      assert.deepEqual(await world.trainRefs(), []);
-      const check = outcome === "ci_red" ? "verify-artifact" : "ci_unavailable";
-      assert.deepEqual(
-        after.drops.map((d) => [d.recordId, d.tip, d.check]),
-        outcome === "base_moved"
-          ? []
-          : world.members.slice(1).map((m) => [m.id, landedTip, check]),
-      );
-    } finally {
-      await cleanup();
-    }
-  });
-}
 
 Deno.test("train: unavailable or pending train CI is not red; the train waits, holds its repository and lands once green", async () => {
   let verdict: boolean | null | "pending" = null;

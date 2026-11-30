@@ -10,22 +10,12 @@
  */
 import { resolveHostedDelivery } from "./hosted-autonomy-delivery-proof.ts";
 import { hostedDeliveryKey } from "./hosted-autonomy-policy.ts";
-import {
-  trainCiVerdict,
-  type TrainCiVerdictV1,
-  trainMemberGate,
-} from "./hosted-autonomy-train-members.ts";
+import { trainMemberGate } from "./hosted-autonomy-train-members.ts";
 import { DELIVERY_TRAIN_MAX_LANDINGS } from "./hosted-autonomy-train-types.ts";
 import type { HostedAutonomyRecordV1 } from "./hosted-autonomy-types.ts";
 import type { Outcome, TrainRun } from "./hosted-autonomy-train-run.ts";
 
-export async function mergeTrain(
-  run: TrainRun,
-  onUnreadyCi?: (
-    verdict: Exclude<TrainCiVerdictV1, { kind: "green" }>,
-    expectedTip: string,
-  ) => Promise<Outcome>,
-): Promise<Outcome> {
+export async function mergeTrain(run: TrainRun): Promise<Outcome> {
   // Every member's gate is re-read before the first merge, so a train
   // seldom stops between members (a stop leaves the merged prefix).
   if (
@@ -86,14 +76,6 @@ export async function mergeTrain(
         if (landed !== "landed") return landed;
         continue;
       }
-    }
-    // Recheck the exact synthetic commit and its original base on resume,
-    // after bookkeeping any already-applied merge and before a fresh one.
-    if (onUnreadyCi !== undefined) {
-      const verdict = await trainCiVerdict(run.surface, train.sha, train.tip);
-      if (run.late()) return "deferred";
-      if (verdict.kind !== "green") return await onUnreadyCi(verdict, landedOn);
-      onUnreadyCi = undefined;
     }
     const gate = await trainMemberGate(
       run.context,
