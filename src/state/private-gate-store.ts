@@ -23,6 +23,7 @@ import {
   type PrivateGateStateV1,
   type PrivateGateStoreV1,
 } from "../contracts/private-gate.ts";
+import { matchesPrivateGateLanding } from "./private-gate-landing.ts";
 import {
   DenoGitRunner,
   type GitStateStoreOptions,
@@ -648,12 +649,13 @@ async function isStoredState(
   if (canonical === null) {
     return row.duplicates.length === 0 && row.receipt === null &&
       row.commentId === null && row.adopted === undefined &&
-      row.unproven === undefined;
+      row.unproven === undefined && row.landing === undefined;
   }
   if (row.unproven !== undefined) {
     const settled = record(row.unproven);
     return row.receipt === null && row.commentId === null &&
-      settled !== null && isGateTime(settled.at) && settled.at >= previous &&
+      row.landing === undefined && settled !== null && isGateTime(settled.at) &&
+      settled.at >= previous &&
       PRIVATE_GATE_UNPROVEN_REASONS.some((reason) =>
         reason === settled.reason
       ) &&
@@ -668,7 +670,12 @@ async function isStoredState(
         row.receipt,
         row.request as PrivateGateRequestV1,
         canonical,
-      ) && record(row.receipt)?.feedback === undefined);
+      ) && record(row.receipt)?.feedback === undefined) &&
+    (row.landing === undefined ||
+      matchesPrivateGateLanding(
+        row as unknown as PrivateGateStateV1,
+        row.landing,
+      ));
 }
 
 function allowsTransition(
@@ -684,6 +691,8 @@ function allowsTransition(
   if (
     !sameGateValue(after.request, before.request) ||
     after.adopted !== before.adopted ||
+    (before.landing !== undefined &&
+      !sameGateValue(before.landing, after.landing)) ||
     (before.unproven !== undefined &&
       (!sameGateValue(after.unproven, before.unproven) ||
         !sameGateValue(after.canonical, before.canonical))) ||

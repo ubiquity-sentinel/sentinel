@@ -39,7 +39,9 @@ export async function verifyPrivateGateForNativeMerge(
 ): Promise<
   "checks_pending" | "checks_failed" | "review_required" | "conflict" | null
 > {
-  if (proof === undefined || task === null || task === "unavailable") {
+  if (
+    proof?.reference === undefined || task === null || task === "unavailable"
+  ) {
     return "checks_pending";
   }
   const evaluated = await evaluatePrivateGate(
@@ -61,6 +63,12 @@ export async function verifyPrivateGateForNativeMerge(
     evaluated.kind !== "passed" ||
     evaluated.receipt.request.binding.tree !== proof.tree
   ) return evaluated.kind === "failed" ? "checks_failed" : "checks_pending";
+  const authorization = proof.reference;
+  if (
+    evaluated.receipt.request.key !== authorization.requestKey ||
+    evaluated.receipt.run.id !== authorization.runId ||
+    evaluated.receipt.run.attempt !== authorization.attempt
+  ) return "checks_pending";
   // The native merge has already proved base ancestry, so the exact target
   // merge tree must equal the current candidate commit's immutable tree.
   const expected = await reads.tree(request.expectedHead);

@@ -44,6 +44,7 @@ type ReadTarget = (
 export async function verifyPrivateGateLanding(
   readTarget: ReadTarget,
   receipt: PrivateGateReceiptV1,
+  expectedLanding?: GitSha,
 ): Promise<boolean> {
   const { target, base, head, baseRef, headRef, pullNumber, tree } =
     receipt.request.binding;
@@ -58,17 +59,34 @@ export async function verifyPrivateGateLanding(
     merger.login !== `${SENTINEL_APP_SLUG}[bot]` || pullHead.sha !== head ||
     pullHead.ref !== headRef || pullBase.ref !== baseRef ||
     !sameGateRepository(pullHead.repo, target) ||
-    !sameGateRepository(pullBase.repo, target) || !isGitSha(mergeSha)
+    !sameGateRepository(pullBase.repo, target) || !isGitSha(mergeSha) ||
+    (expectedLanding !== undefined && mergeSha !== expectedLanding)
   ) return false;
   const commit = gateMinutesObject(
     await scope.json(`/git/commits/${mergeSha}`),
   );
   const parents = commit.parents;
   return commit.sha === mergeSha && Array.isArray(parents) &&
-    (parents.length === 1 || parents.length === 2) &&
+    parents.length === 2 &&
     gateMinutesObject(parents[0]).sha === base &&
-    (parents.length === 1 || gateMinutesObject(parents[1]).sha === head) &&
+    gateMinutesObject(parents[1]).sha === head &&
     gateMinutesObject(commit.tree).sha === tree;
+}
+
+export async function verifyLandingWithoutGateReceipt(
+  readTarget: ReadTarget,
+  target: PrivateGateRepositoryV1,
+  work: WorkRecordV1,
+): Promise<boolean> {
+  if (work.target.pr === null) return false;
+  const scope = await readTarget(target);
+  const pull = gateMinutesObject(await scope.json(`/pulls/${work.target.pr}`));
+  const head = gateMinutesObject(pull.head);
+  const base = gateMinutesObject(pull.base);
+  return pull.number === work.target.pr && pull.merged === true &&
+    isGitSha(pull.merge_commit_sha) && head.sha === work.target.head &&
+    head.ref === work.target.branch && sameGateRepository(head.repo, target) &&
+    sameGateRepository(base.repo, target);
 }
 
 export interface PrivateGateFinalizeMinutesV1 {
@@ -79,13 +97,21 @@ export interface PrivateGateFinalizeMinutesV1 {
     targetId: number,
     workId: string,
   ): Promise<PortResultV1<readonly PrivateGateStateV1[]>>;
-  verifyLanding(receipt: PrivateGateReceiptV1): Promise<boolean>;
+  verifyLanding(
+    receipt: PrivateGateReceiptV1,
+    mergeSha: GitSha,
+  ): Promise<boolean>;
+  verifyUncreditedLanding?(
+    target: PrivateGateRepositoryV1,
+    work: WorkRecordV1,
+  ): Promise<boolean>;
 }
 
 interface FinalizedGateMinutesInput
   extends Omit<PrivateGateCycleMinutesInputV1, "open"> {
   incompleteDeliveries: boolean;
   incompleteRequests: boolean;
+  landedWithoutReceipt?: number;
 }
 
 function receiptMatches(
@@ -110,7 +136,7 @@ export async function readFinalizedPrivateGateMinutes(
 ): Promise<FinalizedGateMinutesInput> {
   const delivered: PrivateGateCycleMinutesInputV1["delivered"][number][] = [];
   const observedRequests: PrivateGateStateV1[] = [];
-  const result = {
+  const result: FinalizedGateMinutesInput = {
     delivered,
     observedRequests,
     incompleteDeliveries: false,
@@ -158,15 +184,25 @@ export async function readFinalizedPrivateGateMinutes(
     }
     observedRequests.push(...history.value);
     if (!closing) continue;
-    const receipts = history.value.flatMap(({ receipt, commentId }) =>
-      commentId !== null && receiptMatches(receipt, work, target)
-        ? [receipt]
+    const receipts = history.value.flatMap(({ receipt, commentId, landing }) =>
+      landing !== undefined && commentId !== null &&
+        receiptMatches(receipt, work, target) &&
+        landing.reference.requestKey === receipt.request.key &&
+        landing.reference.runId === receipt.run.id &&
+        landing.reference.attempt === receipt.run.attempt &&
+        landing.workId === work.id && landing.pullNumber === work.target.pr &&
+        landing.base === work.target.base &&
+        landing.head === work.target.head &&
+        landing.tree === receipt.request.binding.tree
+        ? [{ receipt, mergeSha: landing.mergeSha }]
         : []
     );
     let verified = false;
     let unavailable = false;
-    for (const receipt of receipts) {
-      const landed = await input.verifyLanding(receipt).catch(() => null);
+    for (const { receipt, mergeSha } of receipts) {
+      const landed = await input.verifyLanding(receipt, mergeSha).catch(() =>
+        null
+      );
       unavailable ||= landed === null;
       if (landed !== true) continue;
       delivered.push({
@@ -175,6 +211,16 @@ export async function readFinalizedPrivateGateMinutes(
       });
       verified = true;
       break;
+    }
+    if (
+      !verified && input.verifyUncreditedLanding !== undefined && !unavailable
+    ) {
+      const uncredited = await input.verifyUncreditedLanding(target, work)
+        .catch(() => null);
+      if (uncredited === true) {
+        result.landedWithoutReceipt = (result.landedWithoutReceipt ?? 0) + 1;
+      }
+      unavailable ||= uncredited === null;
     }
     result.incompleteDeliveries ||= !verified && unavailable;
   }

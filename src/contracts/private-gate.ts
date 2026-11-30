@@ -147,9 +147,26 @@ export type PrivateGateVerificationV1 =
   | Exclude<PrivateGateDecisionV1, { kind: "changed_ci" | "parked" }>
   | { kind: "unproven"; reason: PrivateGateUnprovenReasonV1 };
 
+export interface PrivateGateMergeReceiptReferenceV1 {
+  requestKey: string;
+  runId: number;
+  attempt: number;
+}
+
+export interface PrivateGateLandingV1 {
+  reference: PrivateGateMergeReceiptReferenceV1;
+  workId: string;
+  pullNumber: number;
+  base: GitSha;
+  head: GitSha;
+  mergeSha: GitSha;
+  tree: GitSha;
+}
+
 export interface PrivateGateMergeProofV1 {
   workId: string;
   tree: GitSha;
+  reference?: PrivateGateMergeReceiptReferenceV1;
 }
 
 export interface PrivateGateDeliveryPortV1 {
@@ -158,6 +175,8 @@ export interface PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ): Promise<PrivateGateDecisionV1>;
+  /** Records a landing after its immutable parents and tree were observed. */
+  recordLanding?(landing: PrivateGateLandingV1): Promise<PortResultV1<void>>;
 }
 
 export interface PrivateGateSendV1 {
@@ -174,6 +193,7 @@ export interface PrivateGateStateV1 {
   canonical: PrivateGateRunV1 | null;
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1 | null;
+  landing?: PrivateGateLandingV1;
   commentId: number | null;
   /** A fully verified run whose deterministic ref survived its journal. */
   adopted?: true;

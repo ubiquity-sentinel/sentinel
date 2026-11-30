@@ -11,6 +11,10 @@
 
 import { asWorkItemId } from "../contracts/brands.ts";
 import type { GitSha, WorkItemId } from "../contracts/brands.ts";
+import type {
+  PrivateGateMergeReceiptReferenceV1,
+  PrivateGateReceiptV1,
+} from "../contracts/private-gate.ts";
 import {
   type RepositoryIdentityV1,
   stableIdentityValue,
@@ -108,6 +112,46 @@ export function mergeIntentKey(
   head: GitSha,
 ): string {
   return `merge:${pullRequestNumber}:${head}`;
+}
+
+/** V1 readers treat the enrolled receipt suffix as opaque operation-key text. */
+export function privateGateMergeIntentKey(
+  pull: number,
+  head: GitSha,
+  reference: PrivateGateMergeReceiptReferenceV1,
+): string {
+  return `${
+    mergeIntentKey(pull, head)
+  }:gate:${reference.requestKey}:${reference.runId}:${reference.attempt}`;
+}
+
+export function privateGateReceiptReference(
+  receipt: PrivateGateReceiptV1,
+): PrivateGateMergeReceiptReferenceV1 {
+  return {
+    requestKey: receipt.request.key,
+    runId: receipt.run.id,
+    attempt: receipt.run.attempt,
+  };
+}
+
+export function privateGateMergeIntentReference(
+  key: string,
+  pull: number,
+  head: GitSha,
+): PrivateGateMergeReceiptReferenceV1 | null {
+  const prefix = `${mergeIntentKey(pull, head)}:gate:`;
+  if (!key.startsWith(prefix)) return null;
+  const fields = /^([a-f0-9]{64}):([1-9]\d*):([1-9]\d*)$/.exec(
+    key.slice(prefix.length),
+  );
+  if (fields === null) return null;
+  const [, requestKey, rawRun, rawAttempt] = fields;
+  const runId = Number(rawRun);
+  const attempt = Number(rawAttempt);
+  return Number.isSafeInteger(runId) && Number.isSafeInteger(attempt)
+    ? { requestKey, runId, attempt }
+    : null;
 }
 
 /**

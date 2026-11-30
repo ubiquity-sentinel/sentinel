@@ -319,13 +319,21 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     // read only for a squash policy. The reviewed head is still the merge
     // input under the expected-head guard; only the resulting default-branch
     // commit shape differs.
-    const shape = await mergeShapeV1(
-      this.repository,
-      this.deliveryPolicies,
-      () => this.client.readRepositoryMergeSettings(),
-      pull.value.title,
-      closingIssue,
-    );
+    const shape = this.privateGate !== undefined
+      ? await this.client.readRepositoryMergeSettings().then((settings) =>
+        !settings.ok
+          ? settings
+          : settings.value.allowMergeCommit
+          ? portOk({ method: "merge" as const })
+          : portError("invalid", "private gate requires enabled merge commits")
+      )
+      : await mergeShapeV1(
+        this.repository,
+        this.deliveryPolicies,
+        () => this.client.readRepositoryMergeSettings(),
+        pull.value.title,
+        closingIssue,
+      );
     if (!shape.ok) return shape;
     if (this.privateGate !== undefined) {
       const refused = await verifyPrivateGateForNativeMerge(
@@ -460,6 +468,9 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         tree: (sha) => this.client.readCommitTree(sha),
         ...(enrolled && expectedTree === undefined
           ? { requireTree: true }
+          : {}),
+        ...(enrolled && expectedTree !== undefined
+          ? { requireMergeParents: true }
           : {}),
       },
       mergeSha,

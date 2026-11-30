@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { asGitSha } from "../../src/contracts/brands.ts";
 import {
   type PrivateGateBindingV1,
   privateGateKey,
@@ -351,6 +352,115 @@ Deno.test("private gate journal isolates corrupt rows and reads only the selecte
       await store.write(await revision(store, initial), next),
       APPLIED,
     );
+  });
+});
+
+Deno.test("private gate journal binds an immutable landing to its exact passed receipt", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    const { request } = initial;
+    const run = { id: 81, runNumber: 11, attempt: 1 };
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const pending = {
+      ...initial,
+      sends: [{ passId: "send", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), pending),
+      APPLIED,
+    );
+    const proof = {
+      ...pending,
+      canonical: run,
+      receipt: {
+        version: 1,
+        request,
+        run,
+        outcome: "passed",
+        jobs: [{
+          id: 55,
+          name: "validate",
+          runnerId: 7,
+          conclusion: "success",
+        }],
+        url: privateGateRunUrl(request, run),
+      },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, pending), proof),
+      APPLIED,
+    );
+    const expected = await revision(store, proof);
+    const {
+      base,
+      head,
+      tree,
+      workId,
+      pullNumber,
+      target,
+      gate,
+      workflowPath,
+      workflowBlob,
+      event,
+    } = request.binding;
+    const landing = {
+      reference: {
+        requestKey: request.key,
+        runId: run.id,
+        attempt: run.attempt,
+      },
+      workId,
+      pullNumber,
+      base,
+      head,
+      tree,
+      mergeSha: asGitSha("a".repeat(40)),
+    };
+    for (
+      const invalid of [
+        { ...landing, tree: head },
+        { ...landing, base: head },
+        { ...landing, workId: "different-issue" },
+        { ...landing, reference: { ...landing.reference, attempt: 2 } },
+      ]
+    ) {
+      assert.equal(
+        (await store.write(expected, { ...proof, landing: invalid })).ok,
+        false,
+      );
+    }
+
+    const { recordPrivateGateLanding } = await import(
+      "../../src/state/private-gate-landing.ts"
+    );
+    const enrollment = {
+      target,
+      gate,
+      workflowPath,
+      workflowBlob,
+      event,
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    };
+    assert.deepEqual(
+      await recordPrivateGateLanding(store, enrollment, landing),
+      { ok: true, value: undefined },
+    );
+    const applied = await revision(makeStore(), { ...proof, landing });
+    assert.deepEqual(
+      await recordPrivateGateLanding(makeStore(), enrollment, landing),
+      { ok: true, value: undefined },
+    );
+    assert.equal(await revision(makeStore(), { ...proof, landing }), applied);
+    assert.equal(
+      (await recordPrivateGateLanding(makeStore(), enrollment, {
+        ...landing,
+        mergeSha: asGitSha("b".repeat(40)),
+      })).ok,
+      false,
+    );
+    assert.equal((await store.write(applied, proof)).ok, false);
   });
 });
 

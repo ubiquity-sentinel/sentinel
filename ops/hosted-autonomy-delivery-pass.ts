@@ -90,6 +90,7 @@ import {
   authorizePrivateGateMerge,
   privateGateMergeIntent,
   privateGateOwnerHandoff,
+  settleHostedPrivateGateLanding,
 } from "./hosted-autonomy-private-gate.ts";
 
 export async function runHostedDeliveryPass(
@@ -432,6 +433,20 @@ async function deliveryPass(
     let revision: string | null = null;
     let foreignProof: HostedDeliveryProof | null = null;
     if (!self && pull.merged) {
+      if (scope.surface.privateGate !== undefined) {
+        const landing = await settleHostedPrivateGateLanding(
+          scope,
+          record,
+          pull,
+        );
+        if (landing === "unavailable" || landing === "off_tip") {
+          actions.push(`delivery:${record.id}:private_gate_landing_${landing}`);
+          continue;
+        }
+        if (landing === "without_receipt") {
+          actions.push(`delivery:${record.id}:landed_without_gate_receipt`);
+        }
+      }
       foreignProof = await resolveHostedDelivery(
         context,
         record,
@@ -539,7 +554,7 @@ async function deliveryPass(
         let ready: HostedAutonomyRecordV1;
         try {
           ready = gate.kind === "authorized"
-            ? privateGateMergeIntent(record, receipt, now)
+            ? privateGateMergeIntent(record, receipt, gate.reference, now)
             : gate.kind === "owner"
             ? privateGateOwnerHandoff(record, gate.paths, now)
             : advanceToDelivery(record, now);

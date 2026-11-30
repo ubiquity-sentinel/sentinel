@@ -36,6 +36,7 @@ import { classifyGitHubRateLimit } from "../github/rate-limit.ts";
 import { parseIssueWire, parsePullWire } from "../github/wire.ts";
 import { issueAuthorAdmitted } from "../repair/issue-admission.ts";
 import type { GitRunnerV1 } from "../state/mod.ts";
+import { recordPrivateGateLanding } from "../state/private-gate-landing.ts";
 import { GitPrivateGateStore } from "../state/private-gate-store.ts";
 import { SENTINEL_APP_ID, SENTINEL_APP_SLUG } from "./hosted-app-grant.ts";
 import { isLocalRepairIssue } from "./local-github.ts";
@@ -134,7 +135,7 @@ export function createPrivateGateHostV1(
       return held("private gate credential unavailable");
     }
     const remainingMs = () => input.deadline - input.clock.now();
-    store ??= new GitPrivateGateStore({
+    const journal = store ??= new GitPrivateGateStore({
       scratchDir: `${input.scratch}/private-gate`,
       remoteUrl: `https://github.com/${input.profile.repository}.git`,
       runner: input.stateRunner,
@@ -239,7 +240,7 @@ export function createPrivateGateHostV1(
     };
     const coordinator = createPrivateGateController({
       enrollment,
-      store,
+      store: journal,
       git: {
         prepare: async (...args) => (await loadGateGit()).prepare(...args),
         stage: async (...args) => (await loadGateGit()).stage(...args),
@@ -260,6 +261,8 @@ export function createPrivateGateHostV1(
             subject,
             input.mode === "verify" ? "verify" : mode,
           ),
+        recordLanding: (landing) =>
+          recordPrivateGateLanding(journal, enrollment, landing),
       },
       readChecks: async (head) => {
         const read = await client.readChecks(head, undefined, {

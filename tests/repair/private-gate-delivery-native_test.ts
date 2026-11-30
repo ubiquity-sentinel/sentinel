@@ -74,7 +74,11 @@ const request = mergeRequest({
     taskAcceptance: acceptance,
   }),
 });
-const proof = { workId: "sample-issue", tree: SHA4 };
+const proof = {
+  workId: "sample-issue",
+  tree: SHA4,
+  reference: { requestKey: "b".repeat(64), runId: 4, attempt: 1 },
+};
 
 function gateReceipt(subject: PrivateGateSubjectV1): PrivateGateReceiptV1 {
   return {
@@ -360,11 +364,35 @@ Deno.test("private gate native entrypoint re-verifies and lands only its tested 
   const putIndex = transport.requests.findIndex((read) =>
     read.method === "PUT"
   );
+  assert.equal(
+    JSON.parse(transport.requests[putIndex].body!).merge_method,
+    "merge",
+  );
   assert.ok(
     transport.requests[putIndex - 1]?.url.endsWith(
       BASE_REF_PATH.replace(ORIGINAL, `/repos/${REPO.owner}/${REPO.name}`),
     ),
   );
+});
+
+Deno.test("an enrolled native merge refuses a different authorized run on the same tree", async () => {
+  const { port, transport } = nativePort();
+  const output = await port.mergePullRequest(request, undefined, undefined, {
+    ...proof,
+    reference: { requestKey: "b".repeat(64), runId: 91, attempt: 1 },
+  });
+  assert.equal(blockedReason(output), "checks_pending");
+  assert.equal(putCount(transport), 0);
+});
+
+Deno.test("an enrolled native merge refuses an unbound tree proof for an open pull", async () => {
+  const { port, transport } = nativePort();
+  const output = await port.mergePullRequest(request, undefined, undefined, {
+    workId: proof.workId,
+    tree: proof.tree,
+  });
+  assert.equal(blockedReason(output), "checks_pending");
+  assert.equal(putCount(transport), 0);
 });
 
 Deno.test("private gate native entrypoint refuses moved base and stale gate tree", async () => {

@@ -56,6 +56,7 @@ export interface MergeLandingReadsV1 {
   readonly parents: (sha: GitSha) => Promise<PortResultV1<GitSha[] | null>>;
   readonly tree?: (sha: GitSha) => Promise<PortResultV1<GitSha | null>>;
   readonly requireTree?: true;
+  readonly requireMergeParents?: true;
 }
 
 /**
@@ -86,7 +87,11 @@ export async function mergeLanding(
   const pairMatches = mergedExactlyOnBase(listed, base, head);
   if (pairMatches && reads.requireTree !== true) return { kind: "exact" };
   const offTip = { kind: "off_tip" as const, parents: listed };
-  if (!pairMatches && (listed.length !== 1 || listed[0] !== base)) {
+  if (
+    !pairMatches &&
+    (reads.requireMergeParents === true || listed.length !== 1 ||
+      listed[0] !== base)
+  ) {
     return offTip;
   }
   if (reads.tree === undefined) {

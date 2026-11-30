@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { parseMatrixModelRequestV1 } from "../../src/contracts/matrix-model.ts";
-import { portOk } from "../../src/contracts/ports.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import type {
   PrivateGateDecisionV1,
+  PrivateGateDeliveryPortV1,
+  PrivateGateLandingV1,
   PrivateGateMergeProofV1,
   PrivateGateReceiptV1,
   PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
-import { mergeIntentKey } from "../../src/repair/keys.ts";
+import {
+  mergeIntentKey,
+  privateGateMergeIntentReference,
+} from "../../src/repair/keys.ts";
 import { buildPrompt } from "../../src/repair/model-port-prompt.ts";
 import { completedReceipt } from "./loop-review-fixtures.ts";
 import { REPO, SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
@@ -68,6 +73,8 @@ function enroll(
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ) => PrivateGateDecisionV1,
+  recordLanding: NonNullable<PrivateGateDeliveryPortV1["recordLanding"]> = () =>
+    Promise.resolve(portOk(undefined)),
 ) {
   const calls: { mode: "advance" | "verify"; subject: PrivateGateSubjectV1 }[] =
     [];
@@ -81,8 +88,13 @@ function enroll(
             calls.push({ subject, mode });
             return Promise.resolve(response(subject, mode));
           },
+          recordLanding,
         }
         : undefined,
+  });
+  Object.assign(rig.github, {
+    readCommitParents: () => Promise.resolve(portOk([SHA1, SHA3])),
+    readCommitTree: () => Promise.resolve(portOk(SHA4)),
   });
   return { calls, setConnected: (value: boolean) => connected = value };
 }
@@ -189,7 +201,11 @@ Deno.test("private gate resumes the launcher's V1 merge intent and delivers with
       "advance",
       "verify",
     ]);
-    assert.deepEqual(proof, { workId: record.id, tree: SHA4 });
+    assert.deepEqual(proof, {
+      workId: record.id,
+      tree: SHA4,
+      reference: { requestKey: "b".repeat(64), runId: 4, attempt: 1 },
+    });
     const subject = enrollment.calls[0]!.subject;
     assert.deepEqual(enrollment.calls[1]!.subject, subject);
     assert.equal(subject.taskDigest, review.taskAcceptance?.taskDigest);
@@ -199,6 +215,48 @@ Deno.test("private gate resumes the launcher's V1 merge intent and delivers with
     assert.equal(rig.github.candidatePullRequests.get(7)?.state, "merged");
     assert.equal((await rig.snapshot()).releaseRequests.length, 1);
     assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("a lost gate landing CAS retains the bound intent and resumes without a second merge", async () => {
+  const { rig } = await ciFirstRig("gate-landing-cas", {
+    ...ready,
+    checks: noCi(),
+  });
+  const landed: PrivateGateLandingV1[] = [];
+  enroll(
+    rig,
+    (subject) => ({ kind: "passed", receipt: receipt(subject, "passed") }),
+    (proof) => {
+      landed.push(proof);
+      return Promise.resolve(
+        landed.length === 1
+          ? portError("conflict", "fixture CAS lost")
+          : portOk(undefined),
+      );
+    },
+  );
+  try {
+    await rig.entry();
+    const waiting = taskRecord(await rig.snapshot());
+    assert.equal(waiting.intent?.kind, "merge");
+    assert.deepEqual(
+      privateGateMergeIntentReference(waiting.intent!.key, 7, SHA3),
+      {
+        requestKey: "b".repeat(64),
+        runId: 4,
+        attempt: 1,
+      },
+    );
+    assert.equal((await rig.snapshot()).releaseRequests.length, 0);
+    rig.clock.advance(CHECK_POLL_MS);
+    await rig.entry();
+    assert.equal(landed.length, 2);
+    assert.deepEqual(landed[0], landed[1]);
+    assert.equal(rig.github.calls.filter((call) => call === "merge").length, 1);
+    assert.equal((await rig.snapshot()).releaseRequests.length, 1);
   } finally {
     await rig.ctx.cleanup();
   }

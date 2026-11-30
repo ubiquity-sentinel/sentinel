@@ -15,6 +15,7 @@ import type { GitStateStoreOptions } from "../src/state/state-git.ts";
 import {
   emitFinalizedPrivateGateMinutes,
   PRIVATE_GATE_START_HEAD_ENV,
+  verifyLandingWithoutGateReceipt,
   verifyPrivateGateLanding,
 } from "./private-gate-minutes-finalize.ts";
 
@@ -59,6 +60,9 @@ export async function emitHostedPrivateGateMinutes(input: {
     enrollments,
     state: input.state,
     listForRepair: (targetId, workId) => store.listForRepair(targetId, workId),
-    verifyLanding: (receipt) => verifyPrivateGateLanding(target.open, receipt),
+    verifyLanding: (receipt, mergeSha) =>
+      verifyPrivateGateLanding(target.open, receipt, mergeSha),
+    verifyUncreditedLanding: (repository, work) =>
+      verifyLandingWithoutGateReceipt(target.open, repository, work),
   });
 }

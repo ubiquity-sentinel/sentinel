@@ -447,7 +447,24 @@ function repairSnapshot(
 }
 
 Deno.test("private gate finalizer counts only newly completed, authenticated App landings", async () => {
-  const passed = state("repair-a", "3", 95, "passed", [96]);
+  const landed = "d".repeat(40) as GitSha;
+  const pinned = (row: PrivateGateStateV1): PrivateGateStateV1 => ({
+    ...row,
+    landing: {
+      reference: {
+        requestKey: row.request.key,
+        runId: row.receipt!.run.id,
+        attempt: row.receipt!.run.attempt,
+      },
+      workId: row.request.binding.workId,
+      pullNumber: row.request.binding.pullNumber,
+      base: row.request.binding.base,
+      head: row.request.binding.head,
+      tree: row.request.binding.tree,
+      mergeSha: landed,
+    },
+  });
+  const passed = pinned(state("repair-a", "3", 95, "passed", [96]));
   const earlier = state("repair-a", "2", 93, "failed");
   const doneEarlier = state("repair-b", "4", 97, "passed");
   const human = state("repair-c", "5", 99, "passed");
@@ -456,8 +473,9 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     ...state("repair-unposted", "9", 104, "passed"),
     commentId: null,
   };
-  const ambiguous = state("repair-e", "7", 102, "passed");
+  const ambiguous = pinned(state("repair-e", "7", 102, "passed"));
   const unknown = state("repair-f", "8", 103, "passed");
+  const untagged = state("repair-untagged", "a", 105, "passed");
   const start = "1".repeat(40) as GitSha;
   const end = "2".repeat(40) as GitSha;
   const readIds: string[] = [];
@@ -468,6 +486,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     repairedWork(ambiguous, "delivery"),
     repairedWork(unposted, "delivery"),
     repairedWork(unknown, "delivery"),
+    repairedWork(untagged, "delivery"),
   ]);
   const now = repairSnapshot(8, [
     repairedWork(passed, "done"),
@@ -477,6 +496,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     repairedWork(ambiguous, "done"),
     repairedWork(unposted, "done"),
     repairedWork(unknown, "done"),
+    repairedWork(untagged, "done"),
   ]);
   const enrollment = {
     target: TARGET,
@@ -512,18 +532,22 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
       if (workId === unknown.request.binding.workId) {
         return Promise.resolve(portError("unavailable", "restricted"));
       }
-      const row = [human, pending, ambiguous, unposted].find((item) =>
+      const row = [human, pending, ambiguous, unposted, untagged].find((item) =>
         item.request.binding.workId === workId
       );
       assert.ok(row);
       return Promise.resolve(portOk([row]));
     },
-    verifyLanding: (receipt) => {
+    verifyLanding: (receipt, mergeSha) => {
       assert.notEqual(receipt, unposted.receipt);
+      assert.notEqual(receipt, untagged.receipt);
+      assert.equal(mergeSha, landed);
       return receipt.run.id === ambiguous.canonical?.id
         ? Promise.reject(new Error("restricted"))
         : Promise.resolve(receipt === passed.receipt);
     },
+    verifyUncreditedLanding: (_target, row) =>
+      Promise.resolve(row.id === untagged.request.binding.workId),
   });
   assert.deepEqual(readIds, [
     "repair-a",
@@ -532,9 +556,11 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     "repair-e",
     "repair-unposted",
     "repair-f",
+    "repair-untagged",
   ]);
   assert.equal(result.incompleteDeliveries, true);
   assert.equal(result.incompleteRequests, true);
+  assert.equal(result.landedWithoutReceipt, 1);
   assert.deepEqual(result.delivered.map(({ receipt }) => receipt), [
     passed.receipt,
   ]);
@@ -547,6 +573,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     pending,
     ambiguous,
     unposted,
+    untagged,
   ]);
 });
 
@@ -589,7 +616,7 @@ Deno.test("private gate landing binds the App, PR refs and exact landed commit",
   assert.equal(await check(pull, commit), true);
   assert.equal(
     await check(pull, { ...commit, parents: [commit.parents[0]] }),
-    true,
+    false,
   );
   assert.equal(await check({ ...pull, merged: false }, commit), false);
   assert.equal(

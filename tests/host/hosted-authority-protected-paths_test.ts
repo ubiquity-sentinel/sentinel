@@ -204,7 +204,9 @@ const PRIVATE_GATE_AUTHORITY_PATHS = [
   "src/host/private-gate-host.ts",
   "src/host/private-gate-token.ts",
   "src/repair/private-gate-delivery.ts",
+  "src/repair/private-gate-landing.ts",
   "src/repair/private-gate-target-checks.ts",
+  "src/state/private-gate-landing.ts",
   "src/state/private-gate-store.ts",
 ];
 

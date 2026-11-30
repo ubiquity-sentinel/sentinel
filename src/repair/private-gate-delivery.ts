@@ -4,6 +4,7 @@ import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type {
   PrivateGateDeliveryPortV1,
   PrivateGateMergeProofV1,
+  PrivateGateMergeReceiptReferenceV1,
   PrivateGateReceiptV1,
   PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
@@ -38,7 +39,11 @@ import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
 import { checkExistingPrCustody } from "./loop-existing-pr.ts";
 import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
 import { standingReviewAttempt } from "./loop-review-records.ts";
-import { reviewOperationKey, reviewReceiptId } from "./keys.ts";
+import {
+  privateGateReceiptReference,
+  reviewOperationKey,
+  reviewReceiptId,
+} from "./keys.ts";
 import { persistWork } from "./loop-state.ts";
 import { readReviewTaskStatement } from "./loop-task-context.ts";
 import type {
@@ -202,7 +207,9 @@ type GateAdmission =
   | { kind: "changed_ci"; paths: readonly string[] }
   | {
     kind: "passed";
-    proof: PrivateGateMergeProofV1;
+    proof: PrivateGateMergeProofV1 & {
+      reference: PrivateGateMergeReceiptReferenceV1;
+    };
     beforeWrite(): Promise<StepResultV1 | null>;
   };
 
@@ -358,9 +365,10 @@ export async function gateReviewedDelivery(
       const ahead = deliveryOrder();
       if (ahead !== null) return step(ahead);
       const { workId, tree } = decision.receipt.request.binding;
+      const reference = privateGateReceiptReference(decision.receipt);
       return {
         kind: "passed",
-        proof: { workId, tree },
+        proof: { workId, tree, reference },
         beforeWrite: async () => {
           const current = await readPrivateGateSubject(
             deps,
@@ -381,7 +389,10 @@ export async function gateReviewedDelivery(
           );
           if (
             verified.kind !== "passed" ||
-            verified.receipt.request.binding.tree !== tree
+            verified.receipt.request.binding.tree !== tree ||
+            verified.receipt.request.key !== reference.requestKey ||
+            verified.receipt.run.id !== reference.runId ||
+            verified.receipt.run.attempt !== reference.attempt
           ) {
             return {
               kind: "deferred",

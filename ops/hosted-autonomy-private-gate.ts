@@ -1,4 +1,8 @@
-import type { PrivateGateSubjectV1 } from "../src/contracts/private-gate.ts";
+import { isGitSha } from "../src/contracts/brands.ts";
+import type {
+  PrivateGateMergeReceiptReferenceV1,
+  PrivateGateSubjectV1,
+} from "../src/contracts/private-gate.ts";
 import {
   checkReviewTaskStatement,
   type ReviewReceiptV1,
@@ -8,7 +12,12 @@ import {
   isLocalRepairIssue,
   issueAuthorAdmitted,
 } from "../src/repair/issue-admission.ts";
-import { mergeIntentKey } from "../src/repair/keys.ts";
+import {
+  mergeIntentKey,
+  privateGateMergeIntentKey,
+  privateGateMergeIntentReference,
+  privateGateReceiptReference,
+} from "../src/repair/keys.ts";
 import { currentMergeReviewReceipt } from "../src/repair/private-gate-delivery.ts";
 import {
   evaluatePrivateGate,
@@ -35,7 +44,10 @@ import {
   type HostedAutonomyScopeV1,
   hostedPassDeadlineReached,
 } from "./hosted-autonomy-scopes.ts";
-import type { HostedAutonomyRecordV1 } from "./hosted-autonomy-types.ts";
+import type {
+  HostedAutonomyPullV1,
+  HostedAutonomyRecordV1,
+} from "./hosted-autonomy-types.ts";
 
 interface GateAdmission {
   context: HostedAutonomyPassContextV1;
@@ -125,7 +137,8 @@ function privateGateMergeIntentMatches(
   const intent = record.intent;
   return intent?.kind === "merge" && pr !== null && head !== null &&
     base !== null && branch !== null &&
-    intent.key === mergeIntentKey(pr, head) &&
+    (intent.key === mergeIntentKey(pr, head) ||
+      privateGateMergeIntentReference(intent.key, pr, head) !== null) &&
     intent.pr === pr && intent.branch === branch &&
     intent.expectedHead === head &&
     intent.observedBase === base && intent.requestId === review.requestId &&
@@ -136,6 +149,7 @@ function privateGateMergeIntentMatches(
 export function privateGateMergeIntent(
   record: HostedAutonomyRecordV1,
   review: ReviewReceiptV1,
+  reference: PrivateGateMergeReceiptReferenceV1,
   now: number,
 ): HostedAutonomyRecordV1 {
   const { pr, head, base, branch } = record.target;
@@ -145,7 +159,7 @@ export function privateGateMergeIntent(
   ) throw new Error("private gate merge intent could not bind the candidate");
   return setIntent(advanceToDelivery(record, now), {
     kind: "merge",
-    key: mergeIntentKey(pr, head),
+    key: privateGateMergeIntentKey(pr, head, reference),
     startedAt: now,
     branch,
     pr,
@@ -160,7 +174,59 @@ type GateRead =
   | { kind: "refused"; reason: string }
   | { kind: "runtime"; reason: string }
   | { kind: "owner"; reason: string; paths: readonly string[] }
-  | { kind: "authorized" };
+  | { kind: "authorized"; reference: PrivateGateMergeReceiptReferenceV1 };
+
+/** Verify an already-merged enrolled pull before the launcher can book it. */
+export async function settleHostedPrivateGateLanding(
+  scope: HostedAutonomyScopeV1,
+  record: HostedAutonomyRecordV1,
+  pull: HostedAutonomyPullV1,
+): Promise<"gated" | "without_receipt" | "off_tip" | "unavailable"> {
+  const surface = scope.surface;
+  const gate = surface?.privateGate;
+  const { pr, base, head } = record.target;
+  const mergeSha = pull.mergeCommitSha;
+  if (
+    surface === null || gate === undefined || pr === null ||
+    pull.number !== pr || pull.headSha !== head ||
+    !isGitSha(base) || !isGitSha(head) || !isGitSha(mergeSha) ||
+    pull.baseRef !== scope.baseBranch || !pull.revisionOnBaseBranch
+  ) return "unavailable";
+  const ref = record.intent?.kind === "merge"
+    ? privateGateMergeIntentReference(record.intent.key, pr, head)
+    : null;
+  const parents = pull.parents;
+  const twoParents = parents.length === 2 && parents[0] === base &&
+    parents[1] === head;
+  if (
+    !twoParents && (ref !== null || parents.length !== 1 || parents[0] !== base)
+  ) {
+    return "off_tip";
+  }
+  try {
+    const [tree, headTree] = await Promise.all([
+      surface.readCommitTree?.(mergeSha),
+      surface.readCommitTree?.(head),
+    ]);
+    if (!isGitSha(tree) || !isGitSha(headTree)) return "unavailable";
+    if (tree !== headTree) return "off_tip";
+    if (ref === null || pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR) {
+      return "without_receipt";
+    }
+    const settled = await gate.recordLanding?.({
+      reference: ref,
+      workId: record.id,
+      pullNumber: pr,
+      base,
+      head,
+      mergeSha,
+      tree,
+    });
+    return settled?.ok ? "gated" : "unavailable";
+  } catch {
+    return "unavailable";
+  }
+}
 
 export function privateGateOwnerHandoff(
   record: HostedAutonomyRecordV1,
@@ -254,7 +320,10 @@ export async function authorizePrivateGateMerge(
     if (verified.kind === "failed") {
       return { kind: "runtime", reason: "private_gate_failed" };
     }
-    return { kind: "authorized" };
+    return {
+      kind: "authorized",
+      reference: privateGateReceiptReference(verified.receipt),
+    };
   } catch {
     return { kind: "refused", reason: "private_gate_unavailable" };
   }

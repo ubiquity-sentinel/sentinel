@@ -18,12 +18,15 @@ import {
   type PrivateGateBindingV1,
   type PrivateGateDecisionV1,
   privateGateKey,
+  type PrivateGateLandingV1,
   privateGateRef,
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { carriedMergeMarker } from "../../src/repair/carried-review.ts";
 import {
   mergeIntentKey,
+  privateGateMergeIntentKey,
+  privateGateReceiptReference,
   reviewOperationKey,
   reviewReceiptId,
 } from "../../src/repair/keys.ts";
@@ -171,6 +174,7 @@ async function enrolledFixture(
     },
     head: HEAD,
     tip: BASE,
+    landingTree: SHA2,
     checks: [] as readonly GitHubCheckV1[],
     verify: passed as (
       subject: PrivateGateSubjectV1,
@@ -197,9 +201,12 @@ async function enrolledFixture(
     issueFacts: () => fixtures.issue,
   });
   const calls: PrivateGateSubjectV1[] = [];
+  const landings: PrivateGateLandingV1[] = [];
   const surface: HostedAutonomyGitHubV1 = {
     ...github,
     readPull: () => Promise.resolve(fixtures.pull),
+    readCommitTree: (sha) =>
+      Promise.resolve(sha === MERGE ? fixtures.landingTree : SHA2),
     hasAllChecksGreen: () => {
       throw new Error("the enrolled path must use verified gate evidence");
     },
@@ -208,6 +215,10 @@ async function enrolledFixture(
       return Promise.resolve(fixtures.checks);
     },
     privateGate: {
+      recordLanding: (landing) => {
+        landings.push(landing);
+        return Promise.resolve(portOk(undefined));
+      },
       evaluate: async (subject, mode) => {
         assert.equal(mode, "verify", "maintenance must never dispatch");
         calls.push(subject);
@@ -225,6 +236,7 @@ async function enrolledFixture(
     rig,
     surface,
     calls,
+    landings,
     readWork,
     run: () => runDelivery(rig, surface),
     cleanup: () => Deno.remove(rig.tmp, { recursive: true }),
@@ -349,6 +361,23 @@ Deno.test("enrolled launcher persists the owner handoff with the exact changed C
   }
 });
 
+Deno.test("enrolled launcher only reports an untagged landing after exact tree proof", async () => {
+  const fixture = await enrolledFixture("private-gate-landing-tree");
+  try {
+    fixture.fixtures.pull = landedPull();
+    fixture.fixtures.landingTree = SHA3;
+    const mismatched = await fixture.run();
+    assert.match(mismatched.actions.join("\n"), /private_gate_landing_off_tip/);
+    assert.equal(mismatched.foreignMerged.size, 0);
+    fixture.fixtures.landingTree = SHA2;
+    const exact = await fixture.run();
+    assert.match(exact.actions.join("\n"), /landed_without_gate_receipt/);
+    assert.equal(exact.foreignMerged.size, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 Deno.test("enrolled launcher re-reads PR, branch, base and issue before merge intent CAS", async (t) => {
   const fixture = await enrolledFixture("private-gate-drift");
   const initial = { ...fixture.fixtures };
@@ -445,9 +474,12 @@ Deno.test("enrolled launcher hands one durable intent to runtime with missing or
         );
         const row = await fixture.readWork();
         const review = foreignReceipt();
+        const gate = await passed(fixture.calls[0]);
+        assert.equal(gate.kind, "passed");
+        const reference = privateGateReceiptReference(gate.receipt);
         assert.deepEqual(row.intent, {
           kind: "merge",
-          key: mergeIntentKey(FOREIGN_PR, HEAD),
+          key: privateGateMergeIntentKey(FOREIGN_PR, HEAD, reference),
           startedAt: NOW,
           branch: row.target.branch,
           pr: FOREIGN_PR,
@@ -472,6 +504,8 @@ Deno.test("enrolled launcher hands one durable intent to runtime with missing or
         assert.equal(fixture.rig.merges, 0);
         fixture.fixtures.pull = landedPull();
         const landed = await fixture.run();
+        assert.equal(fixture.landings.length, 1);
+        assert.deepEqual(fixture.landings[0].reference, reference);
         assert.equal(
           landed.foreignMerged.get(
             hostedDeliveryKey(FOREIGN_REPO, FOREIGN_PR, HEAD, BASE),
@@ -687,6 +721,7 @@ Deno.test("private gate launcher hands its exact stored intent to ordinary repai
   );
   const modes: string[] = [];
   const gate: NonNullable<HostedAutonomyGitHubV1["privateGate"]> = {
+    recordLanding: () => Promise.resolve(portOk(undefined)),
     evaluate: (subject, mode) => {
       modes.push(mode);
       assert.equal(subject.head, SHA3);
@@ -696,6 +731,10 @@ Deno.test("private gate launcher hands its exact stored intent to ordinary repai
       return passed(subject);
     },
   };
+  Object.assign(runtime.rig.github, {
+    readCommitParents: () => Promise.resolve(portOk([SHA1, SHA3])),
+    readCommitTree: () => Promise.resolve(portOk(SHA2)),
+  });
   const storage = runtime.rig.store;
   const clock = runtime.rig.clock;
   try {

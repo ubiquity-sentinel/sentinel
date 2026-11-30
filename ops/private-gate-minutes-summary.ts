@@ -197,8 +197,11 @@ export async function readPrivateGateCycleMinutes(
 
 export function renderPrivateGateMinutesSummary(
   summary: PrivateGateCycleMinutesV1,
-  coverage: { incompleteDeliveries?: boolean; incompleteRequests?: boolean } =
-    {},
+  coverage: {
+    incompleteDeliveries?: boolean;
+    incompleteRequests?: boolean;
+    landedWithoutReceipt?: number;
+  } = {},
 ): string {
   const {
     deliveredRepairs,
@@ -222,6 +225,14 @@ export function renderPrivateGateMinutesSummary(
     "",
     "Estimates round each completed job and apply its runner weight.",
     "Duplicate totals cover the gate history of repairs updated this cycle.",
+    ...(coverage.landedWithoutReceipt === undefined ? [] : [
+      `Landed without a verified gate receipt: ${
+        lowerBound(
+          coverage.landedWithoutReceipt,
+          coverage.incompleteDeliveries ?? false,
+        )
+      }.`,
+    ]),
     "",
     "| Gate-delivered repairs | Minutes for those repairs | Minutes per delivered repair | Duplicate dispatch runs observed | Minutes for those duplicates |",
     "| ---: | ---: | ---: | ---: | ---: |",
@@ -240,6 +251,7 @@ export async function emitPrivateGateMinutesSummary(
     stepSummaryPath?: string | null;
     incompleteDeliveries?: boolean;
     incompleteRequests?: boolean;
+    landedWithoutReceipt?: number;
     appendFile?: (path: string, text: string) => Promise<void>;
   },
 ): Promise<void> {
