@@ -30,15 +30,21 @@ export function privateGateTargetCheckState(
     .filter((check) =>
       check.backup === undefined && check.neverStarted !== true
     );
-  const actions = native.filter((check) => check.app === ACTIONS_APP_SLUG);
-  const other = new Map<string | undefined, GitHubCheckV1[]>();
+  const separate: GitHubCheckV1[] = [];
+  const other = new Map<string, GitHubCheckV1[]>();
   for (const check of native) {
-    if (check.app === ACTIONS_APP_SLUG) continue;
-    const group = other.get(check.app) ?? [];
+    if (check.app === ACTIONS_APP_SLUG || check.origin?.producer === null) {
+      separate.push(check);
+      continue;
+    }
+    const producer = check.origin === undefined
+      ? `legacy:${check.app ?? ""}`
+      : `${check.origin.kind}:${check.origin.producer}`;
+    const group = other.get(producer) ?? [];
     group.push(check);
-    other.set(check.app, group);
+    other.set(producer, group);
   }
-  const reported = [...actions, ...[...other.values()].flatMap(latestChecks)];
+  const reported = [...separate, ...[...other.values()].flatMap(latestChecks)];
   const failed = reported.filter((check) =>
     check.status === "completed" && !isGreenConclusion(check.conclusion)
   );

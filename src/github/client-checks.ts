@@ -128,6 +128,25 @@ function headStatuses(
   );
 }
 
+function withCheckOrigin(
+  check: GitHubCheckV1,
+  raw: unknown,
+  kind: NonNullable<GitHubCheckV1["origin"]>["kind"],
+): GitHubCheckV1 {
+  // The parent wire parser already proved that this observation is an object.
+  const row = raw as Record<string, unknown>;
+  const source = kind === "check_run" ? row.app : row.creator;
+  const id = typeof source === "object" && source !== null
+    ? (source as Record<string, unknown>).id
+    : undefined;
+  const producer = typeof id === "number" && Number.isSafeInteger(id) && id > 0
+    ? `id:${id}`
+    : check.app !== undefined && check.app !== "unknown"
+    ? `app:${check.app}`
+    : null;
+  return { ...check, origin: { kind, producer } };
+}
+
 export abstract class GitHubClientChecks extends GitHubClientIssues {
   /** Never-started verdicts of completed Actions jobs (`never-started-job.ts`). */
   private readonly jobVerdicts = new Map<string, boolean>();
@@ -286,7 +305,11 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
           "checks collection does not match the requested head",
         );
       }
-      checks.push(parsed.value);
+      checks.push(
+        options?.includeAllRuns === true
+          ? withCheckOrigin(parsed.value, item, "check_run")
+          : parsed.value,
+      );
       items.push(item);
     }
     // Fingerprints need only native conclusions, like the GraphQL rollup.
@@ -327,7 +350,11 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
       if (!wanted(item, "context")) continue;
       const parsed = parseWith(item, (v) => parseCommitStatusWire(v, "$", sha));
       if (!parsed.ok) return parsed;
-      statuses.push(parsed.value);
+      statuses.push(
+        options?.includeAllRuns === true
+          ? withCheckOrigin(parsed.value, item, "commit_status")
+          : parsed.value,
+      );
     }
     // The bound counts every observation read, advisory statuses included.
     if (checks.length + statuses.length > this.maxItems) {
@@ -355,7 +382,7 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
     // A name-filtered read (the base attribution of given head failures)
     // judges no other check run of the commit: its statuses are as recorded.
     checks.push(
-      ...(names === undefined
+      ...(names === undefined && options?.includeAllRuns !== true
         ? headStatuses(checks, statuses, this.options.clock.now())
         : statuses),
     );

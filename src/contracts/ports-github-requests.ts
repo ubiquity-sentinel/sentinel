@@ -147,6 +147,8 @@ export interface GitHubCheckV1 {
    * stand-in can be the evidence that CI ran. Never persisted.
    */
   app?: string;
+  /** Exact producer namespace on an enrolled all-runs read. Never persisted. */
+  origin?: { kind: "check_run" | "commit_status"; producer: string | null };
 }
 
 /** The backup CI receipt a stand-in check carries (never persisted). */
