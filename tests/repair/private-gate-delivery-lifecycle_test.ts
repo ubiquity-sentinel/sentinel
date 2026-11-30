@@ -472,6 +472,36 @@ Deno.test("private gate refreshes a moved base before requesting another gate", 
   }
 });
 
+Deno.test("an enrolled red head refreshes a moved base without cycling through correction", async () => {
+  const { rig, refreshes } = await ciFirstRig("gate-red-head-moved-base", {
+    ...ready,
+    baseTip: SHA2,
+    checks: {
+      [SHA1]: [check("validate", SHA1, "success")],
+      [SHA3]: [check("validate", SHA3, "failure")],
+    },
+    refreshTo: { [SHA3]: SHA4 },
+  });
+  const enrollment = enroll(
+    rig,
+    () => ({ kind: "waiting", reason: "pending" }),
+  );
+  try {
+    const result = await rig.entry();
+    assert.equal(result.status, "idle", JSON.stringify(result));
+    assert.equal(refreshes.length, 1);
+    assert.equal(refreshes[0]?.expectedBase, SHA2);
+    const updated = taskRecord(await rig.snapshot());
+    assert.equal(updated.target.base, SHA2);
+    assert.equal(updated.target.head, SHA4);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(rig.model.requests.length, 0);
+    assert.equal(enrollment.calls.length, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 Deno.test("private gate rolls forward the same published head and accounting after a V1 wait", async () => {
   const { rig, writes } = await ciFirstRig("gate-v1-wait", {
     ...ready,

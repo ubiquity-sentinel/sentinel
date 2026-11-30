@@ -540,9 +540,12 @@ export async function refreshMovedBaseBeforeMerge(
     record,
     async (observedBase) => {
       const spent = reviewRoundsSpentOut(context, record);
+      // Enrolled correction authorizes only a live binding. Refresh moved
+      // bases here before sending a head back to correction.
       if (
-        !spent ||
-        legacyFinalRoundOpen(context.snapshot, record, legacyCutoff(context))
+        deps.github.privateGate === undefined &&
+        (!spent ||
+          legacyFinalRoundOpen(context.snapshot, record, legacyCutoff(context)))
       ) {
         const corrected = await correctFailedHeadBeforeRefresh(
           deps,
