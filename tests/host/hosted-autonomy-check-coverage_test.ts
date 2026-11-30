@@ -42,9 +42,20 @@ import type {
 import { reservation, SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
 import {
   authorizingReceipt,
+  BASE as SELF_BASE,
   blockedRecord,
+  checkRun,
+  HEAD as SELF_HEAD,
+  pullFacts,
+  SELF_REPO,
+  TARGET,
 } from "./hosted-autonomy-fixtures.ts";
-import { makeRig, repairSnapshot } from "./hosted-autonomy-rig.ts";
+import {
+  makeRig,
+  readRequests,
+  repairSnapshot,
+  run,
+} from "./hosted-autonomy-rig.ts";
 import { releaseAt } from "./hosted-autonomy-preservation-fixtures.ts";
 import { LIVE_GAP, liveGapWire } from "../repair/ci-coverage-fixtures.ts";
 
@@ -90,6 +101,46 @@ function page(runs: Record<string, unknown>[]): Record<string, unknown> {
 }
 
 const surface = () => createHostedAutonomyGitHub("fixture-token", AI);
+
+Deno.test("launcher delivery waits for the self target's test-local aggregate", async () => {
+  const { rig, github } = await makeRig("cover-self-delivery", {
+    pull: pullFacts({ state: "open", merged: false, mergeCommitSha: null }),
+    afterMerge: pullFacts(),
+  });
+  const self = createHostedAutonomyGitHub("fixture-token", SELF_REPO);
+  github.hasSuccessfulCheck = self.hasSuccessfulCheck;
+  const visible = [checkRun("quality"), checkRun("test-shards (repair)")];
+  const requested: string[] = [];
+  try {
+    const waiting = await withListings(
+      { [SELF_HEAD]: page(visible) },
+      () => run(rig, github),
+      requested,
+    );
+    assert.equal(rig.merges, 0);
+    assert.ok(
+      waiting.actions.includes(`delivery:${TARGET}:checks_pending`),
+      JSON.stringify(waiting.actions),
+    );
+    assert.equal(rig.writes, 0);
+
+    const delivered = await withListings(
+      { [SELF_HEAD]: page([...visible, checkRun("test-local")]) },
+      () => run(rig, github),
+      requested,
+    );
+    assert.equal(rig.merges, 1);
+    assert.equal(delivered.status, "applied", JSON.stringify(delivered));
+    assert.equal((await readRequests(rig))[0]?.source.head, SELF_HEAD);
+    assert.ok(requested.some((url) => url.includes(`/commits/${SELF_HEAD}/`)));
+    assert.equal(
+      requested.some((url) => url.includes(`/commits/${SELF_BASE}/`)),
+      false,
+    );
+  } finally {
+    await Deno.remove(rig.tmp, { recursive: true });
+  }
+});
 
 Deno.test("launcher green read: the live verify-artifact gap is not green against T; the complete head is", async () => {
   const requested: string[] = [];

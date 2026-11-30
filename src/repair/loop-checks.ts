@@ -62,8 +62,8 @@ const SELF_AGGREGATE_CHECK = "test-local";
  *
  * It judges only the checks that exist: GitHub creates a `needs:` job's
  * check run only once its dependencies finish. The CI-first review gate and
- * the carried delivery steps therefore also require coverage of the base the
- * head is tested against (`absentExpectedChecks`) before a "proceed" counts.
+ * merge admission also require coverage of the base the head is tested against
+ * (`absentExpectedChecks`) before a "proceed" counts.
  *
  * `requireSuccess` (2026-11-17, a head that changes a CI-executable path,
  * `ci-success-rule.ts`): such a head waits unless its GitHub Actions success
@@ -205,22 +205,20 @@ export async function absentExpectedChecks(
 }
 
 /**
- * Delivery-phase CI gate. Returns null when checks are green (or absent) and
- * the merge may proceed; otherwise returns the step result (deferred wait for
- * in-progress checks, terminal block for failed checks). Never blocks the
- * turn: in-progress checks persist a bounded `ci_pending` wait.
+ * Delivery-phase CI gate. Every recorded gating check must be green.
+ * At merge admission every expected job must also exist. Incomplete
+ * coverage and in-progress checks persist a bounded `ci_pending` wait.
  *
- * `failed: "attribute"` is the pre-merge gate of a reviewed candidate: failed
- * checks are attributed against the reviewed base instead of blocking at once
- * (a candidate-caused failure opens a correction round while rounds remain, a
- * red base defers). Every other caller keeps the terminal block.
+ * At merge admission, failed checks are attributed against the reviewed base.
+ * A candidate-caused failure opens a correction round while rounds remain, and
+ * a red base defers. Delivery and closure bookkeeping keep the terminal block.
  */
 export async function gateDeliveryOnChecks(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,
   now: number,
-  failed: "block" | "attribute" = "block",
+  stage: "merge" | "delivery" = "delivery",
 ): Promise<StepResultV1 | null> {
   const head = record.target.head;
   if (head === null) {
@@ -251,11 +249,15 @@ export async function gateDeliveryOnChecks(
     record.repository,
   );
   if (decision === "proceed") {
-    // Every selected (deduped) CI check completed green: the CI gate passes
-    // and the merge authorization proceeds. Deploy observations stay evidence.
-    return null;
+    if (stage === "delivery") return null;
+    const absent = await absentExpectedChecks(
+      deps,
+      record,
+      observed.value.checks,
+    );
+    if (absent?.length === 0) return null;
   }
-  if (decision === "wait") {
+  if (decision === "wait" || decision === "proceed") {
     const since =
       record.wait?.reason === "ci_pending" && record.wait.since < now
         ? record.wait.since
@@ -274,7 +276,7 @@ export async function gateDeliveryOnChecks(
       ),
     );
   }
-  if (failed === "attribute") {
+  if (stage === "merge") {
     return routeFailedDeliveryChecks(
       deps,
       context,

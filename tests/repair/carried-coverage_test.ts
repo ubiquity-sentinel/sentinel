@@ -29,6 +29,7 @@ import type { GitSha } from "../../src/contracts/brands.ts";
 import { type GitHubCheckV1, portError } from "../../src/contracts/ports.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import type { RepositoryIdentityV1 } from "../../src/contracts/shared.ts";
+import { createHostedAutonomyGitHub } from "../../ops/hosted-autonomy-github.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import { isPassportWorkTrial } from "../../src/repair/passport-work-trial.ts";
 import {
@@ -64,6 +65,7 @@ import {
   LIVE_L80,
   LIVE_TIP,
   liveGapChecks,
+  liveGapWire,
   routeLiveDevelopment,
   suiteCheck,
 } from "./ci-coverage-fixtures.ts";
@@ -261,7 +263,7 @@ Deno.test(
 );
 
 Deno.test(
-  "carried coverage: the launcher refuses a carried-merge marker written in the gap (R80 reads no base)",
+  "carried coverage: the launcher waits for expected CI jobs on the refreshed head",
   historicalDeliveryScenario(async (graph) => {
     const rig = await spentRig(undefined, graph);
     // R80's carried step judges H1's existing runs alone, so in the gap it
@@ -276,7 +278,39 @@ Deno.test(
     assert.ok(isCarriedMergeMarker(record.wait), JSON.stringify(record.wait));
     // GitHub reports T's own four runs, as it did throughout.
     rig.github.checksByHead.set(SHA2, liveGapChecks("tip", SHA2, T0));
-    const actions = await rig.launcher();
+    const { hasAllChecksGreen } = createHostedAutonomyGitHub(
+      "fixture-token",
+      record.repository,
+    );
+    const launcherSurface = rig.github.launcherSurface.bind(rig.github);
+    rig.github.launcherSurface = () => ({
+      ...launcherSurface(),
+      hasAllChecksGreen,
+    });
+    const coverageReads: string[] = [];
+    async function launcher(coverage: "gap" | "complete") {
+      const fetch = globalThis.fetch;
+      globalThis.fetch = ((input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const head = /\/commits\/([0-9a-f]{40})\/check-runs/.exec(url)?.[1];
+        if (head !== SHA2 && head !== H1) {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        const runs = head === SHA2
+          ? liveGapWire("tip", SHA2)
+          : liveGapWire(coverage, H1);
+        coverageReads.push(head);
+        return Promise.resolve(
+          Response.json({ total_count: runs.length, check_runs: runs }),
+        );
+      }) as typeof globalThis.fetch;
+      try {
+        return await rig.launcher();
+      } finally {
+        globalThis.fetch = fetch;
+      }
+    }
+    const actions = await launcher("gap");
     assert.equal(
       rig.github.launcherMerges.length,
       0,
@@ -286,13 +320,14 @@ Deno.test(
       actions.includes(`delivery:${record.id}:checks_pending`),
       JSON.stringify(actions),
     );
+    assert.deepEqual(coverageReads, [H1, SHA2]);
     // Once verify-artifact exists the same marker merges H1 at exactly T.
     rig.github.checksByHead.set(H1, liveGapChecks("complete", H1, T0));
     rig.clock.advance(60_000);
     await runOnce(rig);
     [record] = (await rig.snapshot()).work;
     assert.ok(isCarriedMergeMarker(record.wait));
-    await rig.launcher();
+    await launcher("complete");
     assert.equal(rig.github.launcherMerges.length, 1);
     assert.equal(rig.github.launcherMerges[0].head, H1);
     assert.equal(rig.github.launcherMerges[0].onto, SHA2);

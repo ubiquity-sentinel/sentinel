@@ -28,6 +28,7 @@ import { portOk } from "../../src/contracts/ports.ts";
 import type { GitSha } from "../../src/contracts/brands.ts";
 import type { PreparedWorkflowBlobV1 } from "../../src/github/review-snapshot.ts";
 import { createPrivateCiEffectResolver } from "../../ops/hosted-autonomy-github-jobs.ts";
+import { createHostedAutonomyGitHub } from "../../ops/hosted-autonomy-github.ts";
 import { createMetricsCollectorV1 } from "../../src/contracts/throughput-metrics-collector.ts";
 import { HOSTED_AUTONOMY_PASS_DEADLINE_MS } from "../../ops/hosted-autonomy-continuation.ts";
 import { makeRig, repairSnapshot, run } from "./hosted-autonomy-rig.ts";
@@ -1023,6 +1024,8 @@ Deno.test("train: a deadline mid-train stops with every intent persisted and no 
     assert.deepEqual(ledger.landings.map((l) => l.pullRequest), [500, 501]);
 
     now += 60_000;
+    // The persisted merging phase already records green CI on this train SHA.
+    world.ci = (sha) => sha === ledger.train?.sha ? null : true;
     const second = await once();
     const text2 = JSON.stringify(second.actions);
     assert.deepEqual(world.merges, [500, 501, 502, 503, 504], text2);
@@ -1037,6 +1040,84 @@ Deno.test("train: a deadline mid-train stops with every intent persisted and no 
     const after = await steps(rig);
     for (const m of world.members) assert.equal(after.get(m.id), "done", text2);
   } finally {
+    await cleanup();
+  }
+});
+
+Deno.test("train: initial CI requires the expected jobs on the published train commit", async () => {
+  let coveredTrain: string | null = null;
+  const checks = createHostedAutonomyGitHub("fixture-token", FOREIGN_REPO);
+  const { world, once, cleanup } = await trainPass(
+    "train-expected-job",
+    FIVE.slice(0, 2),
+    {
+      prepare: (w) => {
+        const surface = w.surface;
+        w.surface = (fallback) => ({
+          ...surface(fallback),
+          hasAllChecksGreen: checks.hasAllChecksGreen,
+          failedChecks: checks.failedChecks,
+        });
+      },
+    },
+  );
+  const fullChecks = new Set([
+    world.base,
+    world.initialTip,
+    ...world.members.map((m) => m.head),
+  ]);
+  const readShas: string[] = [];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (input) => {
+    const sha = /\/commits\/([0-9a-f]{40})\/check-runs\?/.exec(String(input))
+      ?.[1];
+    if (sha === undefined) {
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
+    readShas.push(sha);
+    const run = (id: number, name: string, conclusion: string) => ({
+      id,
+      name,
+      conclusion,
+      head_sha: sha,
+      check_suite: { id: 42 },
+      status: "completed",
+      app: { slug: "github-actions" },
+    });
+    const runs = [run(1, "validate", "success")];
+    if (fullChecks.has(sha) || sha === coveredTrain) {
+      runs.push(run(2, "verify-artifact", "neutral"));
+    }
+    return Promise.resolve(
+      Response.json({ total_count: runs.length, check_runs: runs }),
+    );
+  };
+  try {
+    await once();
+    assert.deepEqual(world.merges, []);
+    const { train } = await world.ledger();
+    assert.ok(train);
+    assert.equal(train.phase, "published");
+    assert.equal(train.tip, world.initialTip);
+    assert.deepEqual(await world.trainRefs(), [`${train.sha}\t${train.ref}`]);
+    const firstTrainRead = readShas.indexOf(train.sha);
+    assert.notEqual(firstTrainRead, -1);
+    assert.equal(readShas[firstTrainRead + 1], train.tip);
+    assert.equal(await checks.hasAllChecksGreen(train.sha), true);
+    assert.equal(await checks.hasAllChecksGreen(train.sha, train.tip), false);
+
+    coveredTrain = train.sha;
+    await once();
+    assert.deepEqual(world.merges, [500, 501]);
+    const finished = await world.ledger();
+    assert.deepEqual(
+      finished.landings.map((l) => [l.operationId, l.pullRequest]),
+      [[train.operationId, 500], [train.operationId, 501]],
+    );
+    assert.equal(finished.train, null);
+    assert.deepEqual(await world.trainRefs(), []);
+  } finally {
+    globalThis.fetch = fetch;
     await cleanup();
   }
 });

@@ -4,14 +4,19 @@ import {
   type RepairStateSnapshotV1,
 } from "../contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import { loadSnapshot, persistTransition } from "./loop-state.ts";
+import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
+import { reviewCheckoutBusyProofRef } from "../github/reviewer-policy.ts";
+import { candidateBranch, reviewOperationKey } from "./keys.ts";
+import { cooldownProofRef, runBoundsProofRef } from "./loop-bounds.ts";
+import { sameRepositoryIdentity } from "./loop-records.ts";
+import { loadSnapshot, persistTransition, persistWork } from "./loop-state.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
   RunBoundsV1,
   StepResultV1,
 } from "./loop-types.ts";
-import { markBlocked } from "./transitions.ts";
+import { clearIntent, countReviewRound, markBlocked } from "./transitions.ts";
 
 export async function settleAndBlock(
   deps: RepairCycleDepsV1,
@@ -52,6 +57,50 @@ export async function persistAfterSettlement(
     return { kind: "state_error", detail: "repair state unavailable" };
   }
   return persistTransition(deps, fresh, mutate);
+}
+
+/** Finish an ordinary review refund whose charge was already settled. */
+export async function reconcileRefundedReviewIntent(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+): Promise<StepResultV1 | null> {
+  const intent = record.intent;
+  if (intent?.kind !== "review_request" || intent.requestId === null) {
+    return null;
+  }
+  const charge = findReservationV1(context.snapshot, intent.requestId);
+  if (charge?.outcome !== "confirmed_not_submitted") return null;
+
+  const { pr, head, base } = record.target;
+  const branch = hasTakeoverCustody(record)
+    ? record.target.branch
+    : candidateBranch(record.id);
+  if (
+    pr === null || head === null || branch === null || intent.pr !== pr ||
+    intent.branch !== branch || intent.expectedHead !== head ||
+    intent.observedBase !== base || intent.resultId !== null ||
+    charge.purpose !== "review_request" || charge.taskId !== record.id ||
+    !sameRepositoryIdentity(charge.repository, record.repository) ||
+    charge.head !== head ||
+    charge.attempt !== record.counters.reviewRounds + 1 ||
+    intent.key !== reviewOperationKey(pr, head, charge.attempt) ||
+    (charge.proofRef !== runBoundsProofRef(charge.id) &&
+      charge.proofRef !== cooldownProofRef(charge.id) &&
+      charge.proofRef !== reviewCheckoutBusyProofRef(charge.id))
+  ) {
+    return {
+      kind: "deferred",
+      detail: "refunded review intent identity unproved",
+    };
+  }
+
+  // Observe only the already-settled charge. The compare-and-swap clears this
+  // exact intent and advances its ordinal together, once across restarts.
+  const now = deps.clock.now();
+  const cleared = countReviewRound(clearIntent(record, now), now);
+  const saved = await persistWork(deps, context, cleared);
+  return saved.kind === "progress" ? { ...saved, yield: true } : saved;
 }
 
 /**

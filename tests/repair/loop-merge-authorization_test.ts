@@ -24,6 +24,55 @@ import { completedReceipt, deliveryRecord } from "./loop-review-fixtures.ts";
 import { exactOpenPr, positiveLifecycle } from "./loop-candidate-fixtures.ts";
 import { REPO_2 } from "../budget/helpers.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
+import { check, ciFirstRig, taskRecord } from "./ci-first-rig.ts";
+import type { SuitedCheckV1 } from "./helpers.ts";
+
+Deno.test("delivery waits for every expected CI job before calling merge", async () => {
+  const visible = check("validate", SHA3, "success");
+  const baseChecks: SuitedCheckV1[] = [
+    { ...check("validate", SHA1, "success"), suite: 41 },
+    { ...check("verify-artifact", SHA1, "success"), suite: 41 },
+  ];
+  const { rig, record, checkReads, setChecks, writes } = await ciFirstRig(
+    "delivery-expected-ci",
+    {
+      nextStep: "delivery",
+      reviewed: true,
+      reviewRounds: 1,
+      checks: { [SHA1]: baseChecks, [SHA3]: [visible] },
+    },
+  );
+  try {
+    const before = await rig.snapshot();
+    const first = await rig.entry();
+    assert.equal(first.status, "idle", JSON.stringify(first));
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.ok(
+      checkReads.includes(SHA1),
+      "the reviewed base's suites were read",
+    );
+    assert.equal(rig.github.candidatePullRequests.get(7)?.state, "open");
+    const waiting = taskRecord(await rig.snapshot());
+    assert.equal(waiting.nextStep, "delivery");
+    assert.equal(waiting.wait?.reason, "ci_pending");
+    assert.equal(waiting.intent, null);
+    assert.ok(writes.every((snapshot) => taskRecord(snapshot).intent === null));
+
+    setChecks(SHA3, [visible, check("verify-artifact", SHA3, "success")]);
+    rig.clock.advance(CHECK_POLL_MS);
+    const next = await rig.entry();
+    assert.equal(next.status, "idle", JSON.stringify(next));
+    assert.equal(rig.github.calls.filter((call) => call === "merge").length, 1);
+    assert.equal(rig.github.candidatePullRequests.get(7)?.state, "merged");
+    const after = await rig.snapshot();
+    assert.deepEqual(taskRecord(after).target, record.target);
+    assert.deepEqual(after.reviews, before.reviews);
+    assert.deepEqual(after.reservations, before.reservations);
+    assert.equal(rig.github.reviewRequestIdentities.length, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
 
 Deno.test("pending CI observation rearms from the fresh clock and preserves wait history", async () => {
   const taskId = asWorkItemId("issue-ci-rearm");
