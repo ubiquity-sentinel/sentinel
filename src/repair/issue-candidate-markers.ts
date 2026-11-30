@@ -8,10 +8,20 @@ const PENDING = PREFIX + "preserving/";
 const MODE = PREFIX + "candidate";
 const ATTEMPT = PREFIX + "attempt/";
 const CORRECTION = PREFIX + "correction/";
+const V2 = "artifact:issue-review-first/v2/";
+const MODE_V2 = V2 + "candidate";
+const ATTEMPT_V2 = V2 + "attempt/";
+const CORRECTION_V2 = V2 + "correction/";
+
+function hasV2Mode(record: WorkRecordV1): boolean {
+  return record.evidence.some((e) =>
+    e.kind === "review_receipt" && e.ref === MODE_V2
+  );
+}
 
 export function isIssueCandidateMode(record: WorkRecordV1): boolean {
   return record.evidence.some((e) =>
-    e.kind === "review_receipt" && e.ref === MODE
+    e.kind === "review_receipt" && (e.ref === MODE || e.ref === MODE_V2)
   );
 }
 
@@ -79,7 +89,7 @@ export function holdIssueCandidate(
         "/",
       ),
     ]
-    : [MODE, REVIEW_FIRST_MIGRATED_REF];
+    : [hasV2Mode(record) ? MODE_V2 : MODE, REVIEW_FIRST_MIGRATED_REF];
   const prior = preserving ? clearIssueCandidateMode(record) : record;
   const evidence = prior.evidence.filter((e) =>
     e.kind !== "review_receipt" ||
@@ -108,14 +118,16 @@ export function clearIssueCandidateMode(record: WorkRecordV1): WorkRecordV1 {
     ...record,
     evidence: record.evidence.filter((e) =>
       e.kind !== "review_receipt" ||
-      (e.ref !== MODE && !e.ref.startsWith(CORRECTION) &&
-        !e.ref.startsWith(ATTEMPT))
+      (e.ref !== MODE && e.ref !== MODE_V2 && !e.ref.startsWith(CORRECTION) &&
+        !e.ref.startsWith(CORRECTION_V2) &&
+        !e.ref.startsWith(ATTEMPT) && !e.ref.startsWith(ATTEMPT_V2))
     ),
   };
 }
 
 interface CandidateCorrectionAnchor {
   key: string;
+  attemptKey: string;
   head: GitSha;
   base: GitSha;
   feedbackDigest: string;
@@ -126,31 +138,42 @@ export function candidateCorrectionAnchor(
 ): CandidateCorrectionAnchor | null {
   if (!isIssueCandidateMode(record)) return null;
   const refs = record.evidence.filter((e) =>
-    e.kind === "review_receipt" && e.ref.startsWith(CORRECTION)
+    e.kind === "review_receipt" &&
+    (e.ref.startsWith(CORRECTION) || e.ref.startsWith(CORRECTION_V2))
   );
   if (refs.length !== 1) return null;
-  const parts = refs[0]!.ref.slice(CORRECTION.length).split("/");
+  const ref = refs[0]!.ref;
+  const modern = ref.startsWith(CORRECTION_V2);
+  const parts = ref.slice((modern ? CORRECTION_V2 : CORRECTION).length).split(
+    "/",
+  );
+  const attemptKey = modern ? parts.shift() : parts[0];
   const [key, base, head, feedbackDigest] = parts;
   if (
-    parts.length !== 4 || !isSha256Hex(key) || !isGitSha(base) ||
+    parts.length !== 4 || !isSha256Hex(attemptKey) || !isSha256Hex(key) ||
+    !isGitSha(base) ||
     !isGitSha(head) || !isSha256Hex(feedbackDigest) ||
     record.target.base !== base || record.target.head !== head
   ) return null;
-  return { key, head, base, feedbackDigest };
+  return { key, attemptKey, head, base, feedbackDigest };
 }
 
 export function markCandidateCorrection(
   record: WorkRecordV1,
-  input: CandidateCorrectionAnchor,
+  input: Omit<CandidateCorrectionAnchor, "attemptKey"> & {
+    attemptKey?: string;
+  },
   now: number,
 ): WorkRecordV1 {
   const held = holdIssueCandidate(record, now);
   const evidence = held.evidence.filter((e) =>
-    e.kind !== "review_receipt" || !e.ref.startsWith(CORRECTION)
+    e.kind !== "review_receipt" ||
+    (!e.ref.startsWith(CORRECTION) && !e.ref.startsWith(CORRECTION_V2))
   );
   evidence.push({
     kind: "review_receipt",
-    ref: CORRECTION +
+    ref:
+      (input.attemptKey ? CORRECTION_V2 + input.attemptKey + "/" : CORRECTION) +
       [input.key, input.base, input.head, input.feedbackDigest].join("/"),
   });
   return { ...held, evidence };
@@ -164,48 +187,61 @@ export function clearCandidateCorrection(
   return {
     ...held,
     evidence: held.evidence.filter((e) =>
-      e.kind !== "review_receipt" || !e.ref.startsWith(CORRECTION)
+      e.kind !== "review_receipt" ||
+      (!e.ref.startsWith(CORRECTION) && !e.ref.startsWith(CORRECTION_V2))
     ),
   };
 }
 
 export function candidateReviewAttempt(
   record: WorkRecordV1,
-): { key: string; round: number; highestRound: number } | null {
+):
+  | { key: string; attemptKey: string; round: number; highestRound: number }
+  | null {
   if (!isIssueCandidateMode(record)) return null;
   const refs = record.evidence.filter((e) =>
-    e.kind === "review_receipt" && e.ref.startsWith(ATTEMPT)
+    e.kind === "review_receipt" &&
+    (e.ref.startsWith(ATTEMPT) || e.ref.startsWith(ATTEMPT_V2))
   );
   if (refs.length !== 1) return null;
-  const match = /^([0-9a-f]{64})\/([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(
-    refs[0]!.ref.slice(ATTEMPT.length),
-  );
-  if (!match) return null;
-  const round = Number(match[2]);
-  const highestRound = Number(match[3]);
+  const ref = refs[0]!.ref;
+  const modern = ref.startsWith(ATTEMPT_V2);
+  const parts = ref.slice((modern ? ATTEMPT_V2 : ATTEMPT).length).split("/");
+  const attemptKey = modern ? parts.shift() : parts[0];
+  const [key, roundText, highText] = parts;
+  if (
+    parts.length !== 3 || !isSha256Hex(key) || !isSha256Hex(attemptKey) ||
+    !/^[1-9][0-9]*$/.test(roundText) || !/^[1-9][0-9]*$/.test(highText)
+  ) return null;
+  const round = Number(roundText), highestRound = Number(highText);
   return Number.isSafeInteger(round) && Number.isSafeInteger(highestRound) &&
       highestRound >= round
-    ? { key: match[1]!, round, highestRound }
+    ? { key, attemptKey, round, highestRound }
     : null;
 }
 
 export function markCandidateReviewAttempt(
   record: WorkRecordV1,
-  input: { key: string; round: number },
+  input: { key: string; attemptKey?: string; round: number },
   now: number,
 ): WorkRecordV1 {
   const held = holdIssueCandidate(record, now);
-  const evidence = held.evidence.filter((e) =>
-    e.kind !== "review_receipt" || !e.ref.startsWith(ATTEMPT)
+  const highestRound = Math.max(
+    input.round,
+    candidateReviewAttempt(held)?.highestRound ?? 0,
   );
-  evidence.push({
+  const modern = input.attemptKey !== undefined || hasV2Mode(held);
+  const evidence = held.evidence.filter((e) =>
+    e.kind !== "review_receipt" ||
+    (e.ref !== MODE && e.ref !== MODE_V2 && !e.ref.startsWith(ATTEMPT) &&
+      !e.ref.startsWith(ATTEMPT_V2))
+  );
+  const address = modern
+    ? ATTEMPT_V2 + (input.attemptKey ?? input.key) + "/"
+    : ATTEMPT;
+  evidence.push({ kind: "review_receipt", ref: modern ? MODE_V2 : MODE }, {
     kind: "review_receipt",
-    ref: ATTEMPT +
-      [
-        input.key,
-        input.round,
-        Math.max(input.round, candidateReviewAttempt(held)?.highestRound ?? 0),
-      ].join("/"),
+    ref: address + [input.key, input.round, highestRound].join("/"),
   });
   return { ...held, evidence };
 }

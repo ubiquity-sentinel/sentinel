@@ -1,5 +1,9 @@
 /** Immutable phases of one native review of a preserved issue candidate. */
 import { type GitSha, isWorkItemId, type WorkItemId } from "./brands.ts";
+import {
+  type HostedExecutionIntentV1,
+  parseHostedExecutionIntentV1,
+} from "./hosted-supervisor.ts";
 import { canonicalStringifySha256 } from "./canonical.ts";
 import type { PortResultV1 } from "./ports.ts";
 import type {
@@ -16,11 +20,11 @@ import {
   expectExactKeys,
   expectGitSha,
   expectNonEmptyString,
+  expectNullable,
   expectPositiveInt,
   expectRecord,
   expectSha256Hex,
   expectTimestamp,
-  expectVersion,
   fail,
   MaxText,
 } from "./validation.ts";
@@ -44,8 +48,17 @@ export interface IssueCandidateBindingV1 {
   controllerRevision: GitSha;
 }
 
+/** The first claim uses the input digest. Each replacement is addressed by its predecessor. */
+export interface IssueCandidateAttemptV2 {
+  key: string;
+  previousKey: string | null;
+  latestStartAt: number;
+  settleBy: number;
+}
+
 export interface IssueCandidateIntentV1 {
-  version: "v1";
+  version: "v1" | "v2";
+  attempt?: IssueCandidateAttemptV2;
   kind: "issue_candidate_review";
   phase: "intent";
   binding: IssueCandidateBindingV1;
@@ -59,6 +72,7 @@ type CandidateIdentity = Omit<IssueCandidateIntentV1, "phase">;
 
 export interface IssueCandidateRunningV1 extends CandidateIdentity {
   phase: "running";
+  ownerExecution?: HostedExecutionIntentV1;
   execution: ReviewJournalExecutionV1;
 }
 
@@ -73,17 +87,42 @@ export interface IssueCandidateReadyV1 extends CandidateIdentity {
 /** Created only after an authenticated exact-head COMMENT is read back. */
 export interface IssueCandidateBoundV1 extends CandidateIdentity {
   phase: "bound";
+  previousBindingDigest?: string;
   readyDigest: string;
   pullRequestNumber: number;
   reviewId: number;
   boundAt: number;
 }
 
+/** A terminal attempt cannot subsequently publish a ready result or start a native turn. */
+export interface IssueCandidateDeadV2 extends CandidateIdentity {
+  phase: "dead";
+  deadAt: number;
+  runningDigest: string | null;
+  reason: "settle_deadline_expired";
+}
+
+export async function issueCandidateAttemptKey(
+  row: CandidateIdentity,
+): Promise<string> {
+  return row.attempt?.key ?? await issueCandidateKey(row.binding);
+}
+
+export function nextIssueCandidateAttemptKey(
+  previousKey: string,
+): Promise<string> {
+  return canonicalStringifySha256({
+    kind: "issue_candidate_review_retry",
+    previousKey: expectSha256Hex(previousKey, "$.previousKey"),
+  });
+}
+
 export type IssueCandidateReviewRowV1 =
   | IssueCandidateIntentV1
   | IssueCandidateRunningV1
   | IssueCandidateReadyV1
-  | IssueCandidateBoundV1;
+  | IssueCandidateBoundV1
+  | IssueCandidateDeadV2;
 export type IssueCandidatePhaseV1 = IssueCandidateReviewRowV1["phase"];
 
 /** The address includes the concrete Git tree even where a caller already knows the commit. */
@@ -134,6 +173,7 @@ const PHASE_FIELDS = {
   intent: [],
   running: ["execution"],
   ready: ["execution", "result", "resultDigest", "completedAt"],
+  dead: ["reason", "deadAt", "runningDigest"],
   bound: ["readyDigest", "pullRequestNumber", "reviewId", "boundAt"],
 } as const;
 
@@ -143,7 +183,7 @@ export function parseIssueCandidateReviewRowV1(
   const obj = expectRecord(input, "$");
   const phase = expectEnum(
     obj.phase,
-    ["intent", "running", "ready", "bound"],
+    ["intent", "running", "ready", "bound", "dead"],
     "$.phase",
   );
   expectExactKeys(obj, [
@@ -155,10 +195,18 @@ export function parseIssueCandidateReviewRowV1(
     "requestId",
     "round",
     "requestedAt",
+    ...(obj.version === "v2" ? ["attempt"] : []),
+    ...(phase === "bound" && Object.hasOwn(obj, "previousBindingDigest")
+      ? ["previousBindingDigest"]
+      : []),
+    ...(phase === "running" && obj.version === "v2" &&
+        Object.hasOwn(obj, "ownerExecution")
+      ? ["ownerExecution"]
+      : []),
     ...PHASE_FIELDS[phase],
   ], "$");
   const identity: CandidateIdentity = {
-    version: expectVersion(obj.version, "$.version"),
+    version: expectEnum(obj.version, ["v1", "v2"], "$.version"),
     kind: expectEnum(obj.kind, ["issue_candidate_review"], "$.kind"),
     binding: parseIssueCandidateBindingV1(obj.binding),
     reservationId: expectSha256Hex(obj.reservationId, "$.reservationId"),
@@ -170,6 +218,38 @@ export function parseIssueCandidateReviewRowV1(
     round: expectPositiveInt(obj.round, "$.round"),
     requestedAt: expectTimestamp(obj.requestedAt, "$.requestedAt"),
   };
+  if (identity.version === "v2") {
+    const attempt = expectRecord(obj.attempt, "$.attempt");
+    expectExactKeys(attempt, [
+      "key",
+      "previousKey",
+      "latestStartAt",
+      "settleBy",
+    ], "$.attempt");
+    const key = expectSha256Hex(attempt.key, "$.attempt.key");
+    const latestStartAt = expectTimestamp(
+      attempt.latestStartAt,
+      "$.attempt.latestStartAt",
+    );
+    const settleBy = expectTimestamp(attempt.settleBy, "$.attempt.settleBy");
+    const previousKey = expectNullable(
+      attempt.previousKey,
+      "$.attempt.previousKey",
+      expectSha256Hex,
+    );
+    if (
+      identity.requestId !== "issue-review:" + key ||
+      latestStartAt < identity.requestedAt || settleBy < latestStartAt ||
+      previousKey === key
+    ) {
+      fail(
+        "$.attempt",
+        "invalid_lifecycle",
+        "invalid review attempt identity or deadline",
+      );
+    }
+    identity.attempt = { key, previousKey, latestStartAt, settleBy };
+  }
   if (!/^issue-review:[0-9a-f]{64}$/.test(identity.requestId)) {
     fail(
       "$.requestId",
@@ -178,6 +258,30 @@ export function parseIssueCandidateReviewRowV1(
     );
   }
   if (phase === "intent") return { ...identity, phase };
+  if (phase === "dead") {
+    const deadAt = expectTimestamp(obj.deadAt, "$.deadAt");
+    if (
+      identity.version !== "v2" || !identity.attempt ||
+      deadAt < identity.attempt.settleBy
+    ) {
+      fail(
+        "$.deadAt",
+        "invalid_lifecycle",
+        "review attempt has no expired recorded settlement deadline",
+      );
+    }
+    return {
+      ...identity,
+      phase,
+      deadAt,
+      reason: expectEnum(obj.reason, ["settle_deadline_expired"], "$.reason"),
+      runningDigest: expectNullable(
+        obj.runningDigest,
+        "$.runningDigest",
+        expectSha256Hex,
+      ),
+    };
+  }
   if (phase === "bound") {
     const boundAt = expectTimestamp(obj.boundAt, "$.boundAt");
     if (boundAt < identity.requestedAt) {
@@ -187,6 +291,14 @@ export function parseIssueCandidateReviewRowV1(
       ...identity,
       phase,
       boundAt,
+      ...(Object.hasOwn(obj, "previousBindingDigest")
+        ? {
+          previousBindingDigest: expectSha256Hex(
+            obj.previousBindingDigest,
+            "$.previousBindingDigest",
+          ),
+        }
+        : {}),
       pullRequestNumber: expectPositiveInt(
         obj.pullRequestNumber,
         "$.pullRequestNumber",
@@ -198,7 +310,27 @@ export function parseIssueCandidateReviewRowV1(
   if (phase === "running") {
     const execution = parseExecution(obj.execution, "$.execution");
     requireNativeExecution(execution, identity);
-    return { ...identity, phase, execution };
+    const owner = Object.hasOwn(obj, "ownerExecution")
+      ? parseHostedExecutionIntentV1(obj.ownerExecution, "$.ownerExecution")
+      : undefined;
+    if (
+      owner &&
+      (owner.id !== execution.ownerRunId ||
+        owner.revision !== identity.binding.controllerRevision ||
+        owner.purpose !== "ordinary")
+    ) {
+      fail(
+        "$.ownerExecution",
+        "invalid_lifecycle",
+        "native repair owner identity mismatch",
+      );
+    }
+    return {
+      ...identity,
+      phase,
+      execution,
+      ...(owner ? { ownerExecution: owner } : {}),
+    };
   }
   const execution = parseReadyExecution(obj.execution, "$.execution");
   requireNativeExecution(execution, identity);
@@ -268,7 +400,12 @@ export interface IssueCandidateReviewStoreV1 {
     repository: RepositoryIdentityV1,
     key: string,
     phase: IssueCandidatePhaseV1,
+    pullRequestNumber?: number,
   ): Promise<PortResultV1<IssueCandidateReviewRowV1 | null>>;
+  readBindings?(
+    repository: RepositoryIdentityV1,
+    key: string,
+  ): Promise<PortResultV1<IssueCandidateBoundV1[]>>;
   append(
     row: IssueCandidateReviewRowV1,
   ): Promise<PortResultV1<"applied" | "duplicate" | "conflict" | "ambiguous">>;
@@ -281,6 +418,11 @@ export interface IssueCandidateReviewPortV1 {
   ): Promise<PortResultV1<"submitted" | "pending">>;
   nextCompletion?(): Promise<void> | null;
   owns?(requestId: string): boolean;
+  /** A negative local lookup alone cannot prove an owner on another runner has ended. */
+  ownerStatus?(
+    running: IssueCandidateRunningV1,
+    deadline: number,
+  ): Promise<PortResultV1<"live" | "ended">>;
   /** Persist a terminal result retained by the original owner; never starts a review. */
   recover?(
     input: { running: IssueCandidateRunningV1; deadline: number },

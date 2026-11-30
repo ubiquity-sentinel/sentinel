@@ -99,6 +99,10 @@ export interface GitHubPort {
    * there is no hardcoded connector default.
    */
   readonly reviewerIdentity: string;
+  /** Authoritative existence read used to distinguish a deleted source from a scoped-out issue. */
+  readUnfilteredIssue?(
+    issueNumber: number,
+  ): Promise<PortResultV1<GitHubIssueV1 | null>>;
   readIssue(issueNumber: number): Promise<PortResultV1<GitHubIssueV1 | null>>;
   listOpenIssues(
     options?: GitHubIssueListOptionsV1,
@@ -190,6 +194,11 @@ export interface GitHubPort {
    * (#331) is proven on exactly [reviewed base] by its tree equal to the
    * reviewed head's tree; absent, a single-parent merge is never booked.
    */
+  readCommitAncestry?(
+    ancestor: GitSha,
+    descendant: GitSha,
+    deadline: number,
+  ): Promise<PortResultV1<boolean>>;
   readCommitTree?(sha: GitSha): Promise<PortResultV1<GitSha | null>>;
   /**
    * Optional trusted deterministic candidate-base integration capability.

@@ -17,6 +17,8 @@ import type {
 
 /** Trusted immutable snapshot capability (satisfied by `GitReviewSnapshot`). */
 export interface GitReviewSnapshotCaptureV1 {
+  /** Keep the captured checkout available until the review session takes ownership. */
+  acquirePreparation?(digest: string): (() => void) | null;
   capture(
     input: { base: GitSha; head: GitSha },
   ): Promise<PortResultV1<ReviewSnapshotV1>>;

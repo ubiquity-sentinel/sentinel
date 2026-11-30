@@ -30,7 +30,12 @@ import { sameRepository } from "./state-transition.ts";
 export const ISSUE_CANDIDATE_REVIEW_REF =
   "refs/heads/sentinel-state/issue-candidate-review";
 
-const PHASES = ["intent", "running", "ready", "bound"] as const;
+const PHASES: readonly IssueCandidatePhaseV1[] = [
+  "intent",
+  "running",
+  "ready",
+  "bound",
+];
 const KEY = /^[a-f0-9]{64}$/;
 type Rows = Map<IssueCandidatePhaseV1, IssueCandidateReviewRowV1>;
 type Append = Awaited<ReturnType<IssueCandidateReviewStoreV1["append"]>>;
