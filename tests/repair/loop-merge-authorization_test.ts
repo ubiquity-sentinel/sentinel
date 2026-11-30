@@ -822,3 +822,20 @@ Deno.test("review first: native completion without task acceptance cannot publis
     await rig.ctx.cleanup();
   }
 });
+
+Deno.test("review first: a legacy head without an operation ref or a PR cannot publish", async () => {
+  const rig = await reviewFirstRig("legacy-unpreserved-before-publication", {
+    legacyUnpreserved: true,
+  });
+  try {
+    await rig.runPass();
+    assert.equal(rig.starts.length, 0);
+    assert.equal(rig.github.pushes.length, 0);
+    assert.equal(rig.github.candidatePullRequests.size, 0);
+    const snapshot = await rig.snapshot();
+    assert.equal(chargedReviews(snapshot).length, 0);
+    assert.equal(snapshot.work[0].target.head, rig.head);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});

@@ -25,6 +25,7 @@ import {
   clearIssueCandidateMode,
   isIssueCandidateHeld,
   isIssueCandidateMode,
+  issueReviewFirstEnabled,
   REVIEW_FIRST_MIGRATED_REF,
 } from "./issue-candidate-markers.ts";
 import {
@@ -213,7 +214,20 @@ export async function guardCandidatePublication(
   record: WorkRecordV1,
   config: RepositoryConfigV1,
 ): Promise<StepResultV1 | null> {
-  if (!isIssueCandidateMode(record)) return null;
+  if (!isIssueCandidateMode(record)) {
+    // A legacy row may observe its already-open PR while it is being migrated.
+    // Neither a missing V1 descriptor nor an unclaimed old intent authorizes
+    // a new branch update or PR creation in a review-first runtime.
+    const writing = record.target.pr === null ||
+      record.intent?.kind === "push" ||
+      record.intent?.kind === "pull_request";
+    return writing && record.source.kind === "issue" &&
+        issueReviewFirstEnabled(deps)
+      ? candidateReviewDeferred(
+        "issue publication requires a reviewed candidate in custody",
+      )
+      : null;
+  }
   const proof = await candidatePublicationProof(deps, context, record);
   if ("kind" in proof) return proof;
   if (record.target.pr !== null) {

@@ -117,6 +117,8 @@ interface ReviewFirstOptions {
   losePreservationAcknowledgement?: boolean;
   moveBaseBeforePublication?: boolean;
   startFromTask?: boolean;
+  /** Old work may have a raw candidate SHA but no durable descriptor or PR. */
+  legacyUnpreserved?: boolean;
   waitForNativeCompletion?: Promise<void>;
 }
 
@@ -532,7 +534,9 @@ export async function reviewFirstRig(
     const candidate = { operationKey, ref, base, head };
     const fromTask = options.startFromTask === true;
     const priorRounds = options.priorReviewRounds ?? 0;
-    if (!fromTask) github.candidateRefs.set(ref, head);
+    if (!fromTask && !options.legacyUnpreserved) {
+      github.candidateRefs.set(ref, head);
+    }
     const record = workRecord(TASK_ID, {
       source: { kind: "issue", id: String(ISSUE_NUMBER), revision: SHA1 },
       related: { incidentId: null, issueNumber: ISSUE_NUMBER },
@@ -544,7 +548,7 @@ export async function reviewFirstRig(
         checkpoint: null,
         head: fromTask ? null : head,
         pr: null,
-        ...(fromTask ? {} : {
+        ...(fromTask || options.legacyUnpreserved ? {} : {
           candidateState: { publishedHead: null, preserved: candidate },
         }),
       },
