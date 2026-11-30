@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHostedSourceReads } from "../../ops/hosted-autonomy-source-reads.ts";
+import { issueWire } from "../github/helpers.ts";
 import { runHostedDeliveryPass } from "../../ops/hosted-autonomy-delivery-pass.ts";
 import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
 import {
@@ -165,6 +167,7 @@ async function enrolledFixture(
       author: OWNER_ISSUE_USER.login,
       authorId: OWNER_ISSUE_USER.id,
       state: "open" as "open" | "closed",
+      labels: [] as string[],
     },
     head: HEAD,
     tip: BASE,
@@ -349,6 +352,12 @@ Deno.test("enrolled launcher re-reads PR, branch, base and issue before merge in
         ["edited task", {
           issue: { ...initial.issue, body: "Updated after review." },
         }, "task_acceptance_refused"],
+        ["late issue opt-out", {
+          issue: { ...initial.issue, labels: ["Sentinel:Skip"] },
+        }, "issue_not_admitted"],
+        ["late issue labels missing", {
+          issue: { ...initial.issue, labels: undefined },
+        }, "issue_labels_unavailable"],
         [
           "closed issue",
           { issue: { ...initial.issue, state: "closed" } },
@@ -374,6 +383,27 @@ Deno.test("enrolled launcher re-reads PR, branch, base and issue before merge in
     }
   } finally {
     await fixture.cleanup();
+  }
+});
+
+Deno.test("only enrolled issue reads require native-shaped label evidence", async () => {
+  let wire = issueWire({ labels: [{ name: "Sentinel:Skip" }] });
+  const reads = createHostedSourceReads((method, path) => {
+    assert.equal(method, "GET");
+    assert.equal(path, "/repos/example-org/example-product/issues/7");
+    return Promise.resolve(wire);
+  }, "example-org/example-product");
+  assert.equal(
+    Object.hasOwn((await reads.readIssueFacts(7))!, "labels"),
+    false,
+  );
+  assert.deepEqual((await reads.readIssueFacts(7, true))?.labels, [
+    "Sentinel:Skip",
+  ]);
+  for (const labels of [undefined, null, [{ name: "" }], ["Sentinel:Skip"]]) {
+    wire = issueWire({ labels });
+    assert(await reads.readIssueFacts(7));
+    assert.equal(await reads.readIssueFacts(7, true), null);
   }
 });
 
@@ -633,6 +663,7 @@ Deno.test("private gate launcher hands its exact stored intent to ordinary repai
         ...FOREIGN_TASK,
         author: OWNER_ISSUE_USER.login,
         authorId: OWNER_ISSUE_USER.id,
+        labels: [],
       }),
     },
   );

@@ -18,7 +18,10 @@ import {
   privateGateTargetCheckState,
 } from "../repair/private-gate-target-checks.ts";
 import type { PrivateGateMergeProofV1 } from "../contracts/private-gate.ts";
-import { issueAuthorAdmitted } from "../repair/issue-admission.ts";
+import {
+  isLocalRepairIssue,
+  issueAuthorAdmitted,
+} from "../repair/issue-admission.ts";
 
 export async function verifyPrivateGateForNativeMerge(
   repository: RepositoryIdentityV1,
@@ -86,7 +89,8 @@ export async function verifyPrivateGateForNativeMerge(
   if (
     issue === null || issue.state !== "open" ||
     issue.number !== task.issueNumber ||
-    !issueAuthorAdmitted(issue) || await reviewTaskStatementDigest({
+    !issueAuthorAdmitted(issue) || !isLocalRepairIssue(issue) ||
+    await reviewTaskStatementDigest({
         issueNumber: issue.number,
         title: issue.title,
         body: issue.body,

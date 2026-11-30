@@ -51,3 +51,19 @@ export function issueAuthorKind(issue: IssueAuthorFactsV1): IssueAuthorKindV1 {
 export function issueAuthorAdmitted(issue: IssueAuthorFactsV1): boolean {
   return issueAuthorKind(issue) !== "other";
 }
+
+const LOCAL_SKIP_MARKER = "<!-- sentinel:skip -->";
+const LOCAL_SKIP_LABEL = "sentinel:skip";
+
+/** The skip label or a standalone first-line skip marker excludes the issue. */
+export function isLocalRepairIssue(issue: {
+  body: string;
+  labels?: readonly string[];
+}): boolean {
+  if (issue.labels?.some((label) => label.toLowerCase() === LOCAL_SKIP_LABEL)) {
+    return false;
+  }
+  if (!issue.body.startsWith(LOCAL_SKIP_MARKER)) return true;
+  const rest = issue.body.slice(LOCAL_SKIP_MARKER.length);
+  return !(rest === "" || rest.startsWith("\n") || rest.startsWith("\r\n"));
+}

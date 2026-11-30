@@ -6,6 +6,7 @@
  * A pull request, or any malformed field, is null.
  */
 import { issueAuthorFacts } from "../src/github/wire-issue-author.ts";
+import { parseIssueLabels } from "../src/github/wire.ts";
 
 export interface HostedIssueFactsV1 {
   number: number;
@@ -14,10 +15,12 @@ export interface HostedIssueFactsV1 {
   state: "open" | "closed";
   author: string | null;
   authorId?: number;
+  labels?: readonly string[];
 }
 
 export function parseHostedIssueFacts(
   issue: unknown,
+  requireLabels = false,
 ): HostedIssueFactsV1 | null {
   if (issue === null || typeof issue !== "object" || Array.isArray(issue)) {
     return null;
@@ -35,6 +38,14 @@ export function parseHostedIssueFacts(
     obj["pull_request"] !== undefined
   ) return null;
   const { authorId } = issueAuthorFacts(obj);
+  let labels: readonly string[] | undefined;
+  if (requireLabels) {
+    try {
+      labels = parseIssueLabels(obj["labels"], "$hostedIssue.labels");
+    } catch {
+      return null;
+    }
+  }
   return {
     number: obj["number"],
     title: obj["title"],
@@ -42,5 +53,6 @@ export function parseHostedIssueFacts(
     state,
     author: typeof login === "string" ? login : null,
     ...(authorId === undefined ? {} : { authorId }),
+    ...(labels === undefined ? {} : { labels }),
   };
 }

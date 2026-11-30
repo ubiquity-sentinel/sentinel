@@ -122,6 +122,7 @@ function nativePort(options: {
   liveRuns?: unknown[];
   liveStatuses?: unknown[];
   editedIssueBody?: string;
+  optedOutIssue?: boolean;
 } = {}) {
   const latest = options.liveRuns ?? [];
   const service = new FakeReviewService();
@@ -160,11 +161,14 @@ function nativePort(options: {
         "GET",
         `/issues/${ISSUE}`,
         200,
-        issueWire(
-          options.editedIssueBody === undefined
+        issueWire({
+          ...(options.editedIssueBody === undefined
             ? {}
-            : { body: options.editedIssueBody },
-        ),
+            : { body: options.editedIssueBody }),
+          ...(options.optedOutIssue
+            ? { labels: [{ name: "Sentinel:Skip" }] }
+            : {}),
+        }),
       ),
       repeat: true,
     },
@@ -309,6 +313,19 @@ Deno.test("private gate native entrypoint refuses a task edit during gate verifi
   const { port, transport, calls } = nativePort({
     editedIssueBody: "updated task",
   });
+  const merged = await port.mergePullRequest(
+    request,
+    undefined,
+    undefined,
+    proof,
+  );
+  assert.equal(blockedReason(merged), "review_required");
+  assert.equal(calls.length, 1);
+  assert.equal(putCount(transport), 0);
+});
+
+Deno.test("private gate native entrypoint refuses a late issue opt-out", async () => {
+  const { port, transport, calls } = nativePort({ optedOutIssue: true });
   const merged = await port.mergePullRequest(
     request,
     undefined,

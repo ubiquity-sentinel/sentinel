@@ -4,7 +4,10 @@ import {
   type ReviewReceiptV1,
   reviewTaskStatementDigest,
 } from "../src/contracts/review-receipt.ts";
-import { issueAuthorAdmitted } from "../src/repair/issue-admission.ts";
+import {
+  isLocalRepairIssue,
+  issueAuthorAdmitted,
+} from "../src/repair/issue-admission.ts";
 import { mergeIntentKey } from "../src/repair/keys.ts";
 import { currentMergeReviewReceipt } from "../src/repair/private-gate-delivery.ts";
 import {
@@ -53,13 +56,16 @@ async function readSubject(
   ) {
     return { kind: "refused", reason: "issue_not_open" };
   }
-  const issue = await surface.readIssueFacts?.(issueNumber) ?? null;
+  const issue = await surface.readIssueFacts?.(issueNumber, true) ?? null;
   if (
     issue === null || issue.number !== issueNumber || issue.state !== "open"
   ) {
     return { kind: "refused", reason: "issue_not_open" };
   }
-  if (!issueAuthorAdmitted(issue)) {
+  if (issue.labels === undefined) {
+    return { kind: "refused", reason: "issue_labels_unavailable" };
+  }
+  if (!issueAuthorAdmitted(issue) || !isLocalRepairIssue(issue)) {
     return { kind: "refused", reason: "issue_not_admitted" };
   }
   const text = { issueNumber, title: issue.title, body: issue.body };

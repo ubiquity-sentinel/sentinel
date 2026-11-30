@@ -337,6 +337,7 @@ export interface HostedAutonomyGitHubV1 {
    */
   readIssueFacts?(
     number: number,
+    requireLabels?: boolean,
   ): Promise<
     import("./hosted-autonomy-issue-facts.ts").HostedIssueFactsV1 | null
   >;

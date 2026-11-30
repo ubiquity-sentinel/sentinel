@@ -16,9 +16,11 @@ import { makeTrainWorld } from "./delivery-train-rig.ts";
 import {
   BASE,
   FOREIGN_REPO,
+  FOREIGN_TASK,
   foreignPullFacts,
   foreignReceipt,
   foreignRecord,
+  OWNER_ISSUE_USER,
 } from "./hosted-autonomy-fixtures.ts";
 import { makeRig, repairSnapshot, run } from "./hosted-autonomy-rig.ts";
 
@@ -164,6 +166,12 @@ Deno.test("malformed enrollment blocks launcher and carried delivery", async (t)
           author: "ubiquity-sentinel[bot]",
         }),
         baseTip: BASE,
+        issueFacts: () => ({
+          ...FOREIGN_TASK,
+          author: OWNER_ISSUE_USER.login,
+          authorId: OWNER_ISSUE_USER.id,
+          labels: [],
+        }),
       });
       try {
         const gate = gateHost("{").host.forTarget(

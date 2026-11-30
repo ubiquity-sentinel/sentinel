@@ -11,7 +11,6 @@ import { ReviewOwnerChannelClient } from "./review-owner-channel.ts";
 import {
   type Clock,
   type GitHubCooldownGateV1,
-  type GitHubIssueV1,
   type GitHubPort,
   portError,
   portOk,
@@ -44,6 +43,8 @@ import { GitReviewSnapshot } from "../github/review-snapshot.ts";
 import { CodexStructuredReviewer } from "../github/codex-reviewer.ts";
 import { GitHubCodexReviewTransport } from "../github/codex-review-transport.ts";
 import { CodexSubprocessSession } from "../repair/codex-transport.ts";
+import { isLocalRepairIssue } from "../repair/issue-admission.ts";
+export { isLocalRepairIssue } from "../repair/issue-admission.ts";
 import { composeGitHubHost } from "./github.ts";
 import {
   createCandidatePreserver,
@@ -749,16 +750,6 @@ export function composeLocalGitHub(
 }
 
 /**
- * Explicit local coding-task opt-OUT. Every open issue is repaired by default;
- * an issue is excluded only when its body's first line is exactly this
- * standalone marker, or when it carries the matching label (honoured wherever
- * the repository bot has not removed it yet).
- */
-const LOCAL_SKIP_MARKER = "<!-- sentinel:skip -->";
-
-const LOCAL_SKIP_LABEL = "sentinel:skip";
-
-/**
  * Scope the privately-owned concrete local port to the issues this deployment
  * may repair.
  *
@@ -798,20 +789,4 @@ export function scopeLocalRepairIssues(port: GitHubPort): GitHubPort {
     return portOk(null);
   };
   return port;
-}
-
-/**
- * Default admission with an explicit opt-out. The skip marker must be the whole
- * first line with no leading whitespace, quoting or fencing, followed by LF,
- * CRLF or the end of the body; the skip label is honoured according to
- * GitHub's own case-insensitive label identity. Anything else is in scope, and
- * the historical `<!-- sentinel:repair -->` marker changes nothing.
- */
-export function isLocalRepairIssue(issue: GitHubIssueV1): boolean {
-  if (issue.labels.some((label) => label.toLowerCase() === LOCAL_SKIP_LABEL)) {
-    return false;
-  }
-  if (!issue.body.startsWith(LOCAL_SKIP_MARKER)) return true;
-  const rest = issue.body.slice(LOCAL_SKIP_MARKER.length);
-  return !(rest === "" || rest.startsWith("\n") || rest.startsWith("\r\n"));
 }
