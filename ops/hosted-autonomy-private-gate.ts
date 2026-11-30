@@ -364,6 +364,7 @@ async function readPrivateGateMerge(
   beforeIntent: (
     current: Extract<SubjectRead, { kind: "current" }>,
   ) => Promise<string | null>,
+  ordinaryPrecheck?: () => Promise<string | null>,
 ): Promise<GateRead> {
   const { context, scope, record, review } = input;
   if (
@@ -397,6 +398,10 @@ async function readPrivateGateMerge(
       "verify",
       record.repository,
     );
+    if (verified.kind !== "changed_ci") {
+      const refusal = await ordinaryPrecheck?.();
+      if (refusal != null) return { kind: "refused", reason: refusal };
+    }
     if (verified.kind === "parked") {
       return { kind: "runtime", reason: "private_gate_attempts_exhausted" };
     }
@@ -505,10 +510,8 @@ export async function readLauncherMergeAuthorization(
   // Pin the binding through admission and verification. Losing the binding
   // cannot switch a private handoff into an ordinary launcher merge.
   const gate = scope.surface?.privateGate;
-  const admission = await preMergeGate(input, gate);
-  if (gate === undefined) return { kind: "ordinary", ...admission };
-  if (admission.refusal !== null) {
-    return { kind: "refused", reason: admission.refusal };
+  if (gate === undefined) {
+    return { kind: "ordinary", ...await preMergeGate(input, gate) };
   }
   return await readPrivateGateMerge(input, gate, async ({ subject }) => {
     const deadlineReached = () => hostedPassDeadlineReached(context);
@@ -524,5 +527,5 @@ export async function readLauncherMergeAuthorization(
     );
     if (deadlineReached()) return "private_gate_deadline";
     return ahead === null ? null : `private_gate_queue:${ahead.id}`;
-  });
+  }, async () => (await preMergeGate(input, gate)).refusal);
 }

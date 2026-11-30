@@ -553,6 +553,36 @@ Deno.test("launcher closure preserves an enrolled off-tip park without tested-tr
   }
 });
 
+Deno.test("enrolled launcher records the CI owner handoff before native CI precheck can refuse", async () => {
+  const fixture = await enrolledFixture("private-gate-ci-owner-before-native");
+  const path = ".github/ci-helper.ts";
+  let nativeReads = 0;
+  try {
+    fixture.fixtures.verify = () =>
+      Promise.resolve({ kind: "changed_ci", paths: [path] });
+    const context = await runDelivery(fixture.rig, {
+      ...fixture.surface,
+      listPullFiles: () => Promise.resolve([path]),
+      targetCiSuccessNames: () => {
+        nativeReads++;
+        return Promise.resolve(null);
+      },
+    });
+    const current = await fixture.readWork();
+    assert.deepEqual(
+      current.ownerLanding?.paths,
+      [path],
+      context.actions.join("\n"),
+    );
+    assert.equal(current.wait?.reason, "manual");
+    assert.equal(current.intent, null);
+    assert.equal(nativeReads, 0);
+    assert.equal(fixture.rig.merges, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 Deno.test("enrolled launcher only reports an untagged landing after exact tree proof", async () => {
   const fixture = await enrolledFixture("private-gate-landing-tree");
   try {
