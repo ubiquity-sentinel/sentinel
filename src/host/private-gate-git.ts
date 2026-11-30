@@ -309,7 +309,7 @@ export function createPrivateGateGitV1(
         (plan) => Promise.resolve(portOk(plan.request)),
       );
     },
-    stage(enrollment, request) {
+    stage(enrollment, request, beforeWrite) {
       return withPrepared(
         enrollment,
         request.binding,
@@ -353,6 +353,8 @@ export function createPrivateGateGitV1(
               ) !==
                 plan.defaultBranch
             ) return portError("auth_failed", "gate_repository_unproven");
+            const currentSubject = await beforeWrite();
+            if (!currentSubject.ok) return currentSubject;
             try {
               await plan.outbound.createRef(remote, plan.gateToken, ref);
             } catch {

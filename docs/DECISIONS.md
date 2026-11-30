@@ -8,6 +8,10 @@ The controller stages the exact PR merge tree as a parentless commit and records
 
 The enrolled merge requires current native review, the live admitted task, matching base, head and tree, and a verified gate receipt. A target check that ran and failed blocks delivery. The ordinary, launcher and carried paths recheck their authority before merge. Enrolled repairs stay out of delivery trains. A failed candidate returns through the existing CI correction path. The App maintains one gate comment per PR head. The separate state ref allows an older controller to resume ordinary native CI after rollback.
 
+### Admission before private gate writes
+
+The controller checks current admission immediately before it creates the staging ref and again before dispatch. GitHub performs target reads and gate repository writes in separate requests. A task edit, closed pull request or moved ref after the final check can cost one run on the old inputs. Its receipt remains bound to the original task, base, head and tested tree, so the changed subject requires its own authorization.
+
 ## Native issue review before delivery (2026-11-30)
 
 On 2026-11-28 the owner directed, “Sentinel should automatically run codex review as a pre delivery step”. This succeeds the October 16 CI-first decision for the first review of an issue candidate on both deployments. CI-first avoided paying for reviews of heads that failed CI and needed replacement. Reviewing first gives the owner a completed verdict when the PR opens, including when target CI cannot start.

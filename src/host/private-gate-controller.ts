@@ -169,7 +169,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
     const current = await validate(subject);
     if (!current.ok) return waiting(current.error.detail);
-    const staged = await git.stage(enrollment, value.request);
+    const staged = await git.stage(
+      enrollment,
+      value.request,
+      () => validate(subject),
+    );
     if (!staged.ok) return waiting(staged.error.detail);
 
     const at = clock.now();

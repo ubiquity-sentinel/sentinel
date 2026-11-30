@@ -181,6 +181,7 @@ export interface PrivateGateGitV1 {
   stage(
     enrollment: PrivateGateEnrollmentV1,
     request: PrivateGateRequestV1,
+    beforeWrite: PrivateGateWriteGuardV1,
   ): Promise<PortResultV1<void>>;
 }
 

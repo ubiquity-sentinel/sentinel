@@ -174,13 +174,15 @@ class Fixture {
         commit: COMMIT,
       });
     },
-    stage: (enrollment, request) => {
+    stage: async (enrollment, request, beforeWrite) => {
+      const valid = await beforeWrite();
+      if (!valid.ok) return valid;
       assert.deepEqual(enrollment, ENROLLMENT);
       assert.deepEqual(this.state(request.key).request, request);
       this.stageCalls++;
       this.staged.add(request.ref);
       if (this.stageInterrupted) throw new Error("fixture stage interruption");
-      return Promise.resolve(portOk(undefined));
+      return portOk(undefined);
     },
   };
 
@@ -504,7 +506,7 @@ Deno.test("private gate revalidates a closed pull, moved head/base and edited ta
   ) {
     await t.step(reason, async () => {
       const rig = new Fixture();
-      rig.driftOnValidation = { at: 2, reason };
+      rig.driftOnValidation = { at: 3, reason };
       const result = await rig.pass("drift").evaluate(SUBJECT, "advance");
       assert.deepEqual(result, { kind: "waiting", reason });
       assert.equal(rig.state().sends.length, 1);
