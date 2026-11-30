@@ -2,6 +2,7 @@ import { canonicalStringify } from "../contracts/canonical.ts";
 import {
   issueCandidateAttemptKey,
   type IssueCandidateReadyV1,
+  type IssueCandidateReviewCheckoutV1,
   type IssueCandidateReviewPortV1,
 } from "../contracts/issue-candidate-review.ts";
 import {
@@ -160,15 +161,57 @@ export class CandidateReviewLifecycle {
     private readonly acquireReviewCheckout?: CheckoutLease,
   ) {}
 
-  async submit(input: ReviewInput): Promise<Submission> {
-    const launched = await this.launch(input);
-    if (!launched.ok) return launched;
-    const { op, result } = launched.value;
-    return result === null ? portOk("pending") : await op.submission.promise;
+  acquireCheckout(): PortResultV1<IssueCandidateReviewCheckoutV1> {
+    const acquired = this.takeCheckout();
+    if (!acquired.ok) return acquired;
+    let held: (() => void) | null = acquired.value;
+    return portOk({
+      submit: async (input) => {
+        const release = held;
+        held = null;
+        if (release === null) {
+          return portError(
+            "invalid",
+            "candidate review checkout lease expired",
+          );
+        }
+        const launched = await this.launch(input, release);
+        if (!launched.ok) return launched;
+        const { op, result } = launched.value;
+        return result === null
+          ? portOk("pending")
+          : await op.submission.promise;
+      },
+      [Symbol.dispose]() {
+        const unused = held;
+        held = null;
+        unused?.();
+      },
+    });
+  }
+
+  private takeCheckout(): PortResultV1<() => void> {
+    if (this.draining) return portError("unavailable", STOPPED);
+    if (this.acquireReviewCheckout === undefined) {
+      return portError(
+        "unavailable",
+        "candidate review checkout authority unavailable",
+      );
+    }
+    try {
+      const release = this.acquireReviewCheckout();
+      return release === null
+        ? portError("unavailable", "review checkout is in use")
+        : portOk(release);
+    } catch {
+      return portError("unavailable", "candidate review checkout unavailable");
+    }
   }
 
   async run(input: ReviewInput): Promise<Ready> {
-    const launched = await this.launch(input);
+    const acquired = this.takeCheckout();
+    if (!acquired.ok) return acquired;
+    const launched = await this.launch(input, acquired.value);
     if (!launched.ok) return launched;
     const { result } = launched.value;
     return result === null
@@ -176,12 +219,13 @@ export class CandidateReviewLifecycle {
       : await result;
   }
 
-  private async launch(input: ReviewInput): Promise<
+  private async launch(input: ReviewInput, lease: () => void): Promise<
     PortResultV1<{
       op: CandidateReviewOperation;
       result: Promise<Ready> | null;
     }>
   > {
+    let release: (() => void) | null = lease;
     try {
       const key = await issueCandidateAttemptKey(input.intent);
       if (this.draining) return portError("unavailable", STOPPED);
@@ -205,16 +249,6 @@ export class CandidateReviewLifecycle {
           return portOk({ op: prior, result: null });
         }
       }
-      if (this.acquireReviewCheckout === undefined) {
-        return portError(
-          "unavailable",
-          "candidate review checkout authority unavailable",
-        );
-      }
-      const release = this.acquireReviewCheckout();
-      if (release === null) {
-        return portError("unavailable", "review checkout is in use");
-      }
       const op = new CandidateReviewOperation(
         requestId,
         identity,
@@ -222,6 +256,7 @@ export class CandidateReviewLifecycle {
         () => !this.draining,
       );
       this.operations.set(key, op);
+      release = null;
       const result = Promise.resolve().then(() => this.work(input, op)).catch(
         () => portError("unavailable", "candidate review evidence unavailable"),
       ).then((result) => {
@@ -242,6 +277,8 @@ export class CandidateReviewLifecycle {
         "unavailable",
         "candidate review submission unavailable",
       );
+    } finally {
+      release?.();
     }
   }
 

@@ -173,7 +173,7 @@ export function matrixTargetReview(fixture: ReviewFixture) {
     : github.preserveCandidate.bind(github);
   const review: IssueCandidateReviewPortV1 = {
     run: service.run.bind(service),
-    submit: service.submit.bind(service),
+    acquireCheckout: service.acquireCheckout.bind(service),
     owns: service.owns.bind(service),
     nextCompletion: service.nextCompletion.bind(service),
     restore: service.restore.bind(service),

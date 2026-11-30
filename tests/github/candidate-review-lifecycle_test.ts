@@ -229,6 +229,13 @@ async function fixture(
   };
 }
 
+async function submit(cell: Awaited<ReturnType<typeof fixture>>) {
+  const acquired = cell.service.acquireCheckout();
+  if (!acquired.ok) return acquired;
+  using checkout = acquired.value;
+  return await checkout.submit(cell.input);
+}
+
 Deno.test("candidate submits two simultaneous native reviews on distinct checkouts and defers a shared checkout", async () => {
   const lease = checkout();
   const left = await fixture("left", lease);
@@ -237,21 +244,19 @@ Deno.test("candidate submits two simultaneous native reviews on distinct checkou
   const completions: string[] = [];
   const unsubscribe = left.service.onCompletion((id) => completions.push(id));
   try {
-    assert.deepEqual(
-      await left.service.submit(left.input),
-      portOk("submitted"),
-    );
-    assert.deepEqual(
-      await right.service.submit(right.input),
-      portOk("submitted"),
-    );
+    const acquired = left.service.acquireCheckout();
+    assert.ok(acquired.ok);
+    const submitted = acquired.value.submit(left.input);
+    acquired.value[Symbol.dispose]();
+    assert.deepEqual(await submitted, portOk("submitted"));
+    assert.equal((await acquired.value.submit(left.input)).ok, false);
+    assert.deepEqual(await submit(right), portOk("submitted"));
     assert.equal(left.session.turnStarts(), 1);
     assert.equal(right.session.turnStarts(), 1);
     assert.ok(left.rows.has("running") && right.rows.has("running"));
     assert.ok(!left.rows.has("ready") && !right.rows.has("ready"));
     assert.ok(left.service.owns(left.input.intent.requestId));
-    assert.deepEqual(await left.service.submit(left.input), portOk("pending"));
-    assert.equal((await shared.service.submit(shared.input)).ok, false);
+    assert.equal((await submit(shared)).ok, false);
     assert.equal(left.captureCount(), 1);
     assert.equal(shared.captureCount(), 0);
     assert.equal(shared.session.opened, 0);
@@ -263,10 +268,9 @@ Deno.test("candidate submits two simultaneous native reviews on distinct checkou
     assert.equal(left.service.nextCompletion(), null);
     assert.ok(!left.service.owns(left.input.intent.requestId));
     assert.ok(right.service.owns(right.input.intent.requestId));
-    assert.deepEqual(
-      await shared.service.submit(shared.input),
-      portOk("submitted"),
-    );
+    assert.deepEqual(await submit(left), portOk("pending"));
+    assert.equal(left.session.turnStarts(), 1);
+    assert.deepEqual(await submit(shared), portOk("submitted"));
     for (const cell of [left, right, shared]) {
       cell.finishNative();
       const report = await cell.service.drain({
@@ -306,7 +310,7 @@ Deno.test("candidate submits two simultaneous native reviews on distinct checkou
 Deno.test("candidate drain closes admission while snapshot work is still owned", async () => {
   const release = Promise.withResolvers<void>();
   const cell = await fixture("preparing", checkout(), release.promise);
-  const submitted = cell.service.submit(cell.input);
+  const submitted = submit(cell);
   await cell.captureEntered;
   const drained = cell.service.drain({
     deadline: Date.now() + CLOSE_BOUND_MS,
@@ -323,7 +327,7 @@ Deno.test("candidate drain closes admission while snapshot work is still owned",
 
 Deno.test("candidate drain interrupts one owned turn and awaits its settled close", async () => {
   const cell = await fixture("interrupted");
-  assert.deepEqual(await cell.service.submit(cell.input), portOk("submitted"));
+  assert.deepEqual(await submit(cell), portOk("submitted"));
   const report = await cell.service.drain({
     deadline: Date.now() + CLOSE_BOUND_MS,
     interrupt: true,
@@ -334,12 +338,12 @@ Deno.test("candidate drain interrupts one owned turn and awaits its settled clos
   assert.equal(report.operations[0]?.processSettled, true);
   assert.equal(cell.session.closed, 1);
   assert.equal(cell.service.nextCompletion(), null);
-  assert.equal((await cell.service.submit(cell.input)).ok, false);
+  assert.equal((await submit(cell)).ok, false);
 });
 
 Deno.test("candidate drain reports a completed verdict whose ready save failed", async () => {
   const cell = await fixture("failed-ready-save", checkout(), undefined, true);
-  assert.deepEqual(await cell.service.submit(cell.input), portOk("submitted"));
+  assert.deepEqual(await submit(cell), portOk("submitted"));
   cell.finishNative();
   const report = await cell.service.drain({
     deadline: Date.now() + CLOSE_BOUND_MS,
@@ -351,4 +355,26 @@ Deno.test("candidate drain reports a completed verdict whose ready save failed",
   assert.equal(report.operations[0]?.durable, false);
   assert.equal(report.operations[0]?.outcome, "faulted");
   assert.equal(report.ok, false);
+});
+
+Deno.test("candidate checkout stays owned when native process settlement is unproved", async () => {
+  const lease = checkout();
+  const cell = await fixture("unsettled", lease);
+  const contender = await fixture("contender", lease);
+  cell.session.settled = false;
+  assert.deepEqual(await submit(cell), portOk("submitted"));
+  const completion = cell.service.nextCompletion();
+  assert.ok(completion);
+  cell.finishNative();
+  await completion;
+  const report = await cell.service.drain({
+    deadline: Date.now() + CLOSE_BOUND_MS,
+    interrupt: true,
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.operations[0]?.processSettled, false);
+  assert.equal(cell.session.closed, 1);
+  assert.ok(cell.service.owns(cell.input.intent.requestId));
+  assert.equal(contender.service.acquireCheckout().ok, false);
+  assert.equal(contender.session.turnStarts(), 0);
 });

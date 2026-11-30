@@ -276,6 +276,18 @@ export async function reviewFirstRig(
       readPullRequest: github.readPullRequest.bind(github),
     };
     let reviewCheckoutOwned = false;
+    const acquireReviewCheckout = () => {
+      if (reviewCheckoutOwned) return null;
+      reviewCheckoutOwned = true;
+      events.push("checkout:acquired");
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        reviewCheckoutOwned = false;
+        events.push("checkout:released");
+      };
+    };
     const service = new CandidateReviewService({
       repository: REPO,
       controllerRevision: SHA1,
@@ -287,15 +299,7 @@ export async function reviewFirstRig(
       client: candidateClient,
       snapshot: change,
       ...(completionGate === undefined ? {} : {
-        acquireReviewCheckout() {
-          if (reviewCheckoutOwned) return null;
-          reviewCheckoutOwned = true;
-          events.push("checkout:acquired");
-          return () => {
-            reviewCheckoutOwned = false;
-            events.push("checkout:released");
-          };
-        },
+        acquireReviewCheckout,
       }),
       reviewer: {
         async prepare(input) {
@@ -485,10 +489,17 @@ export async function reviewFirstRig(
     };
     const githubPort: FakeGithub & GitHubPort = github;
     if (completionGate !== undefined) {
-      review.submit = (input) => {
-        requests.set(input.intent.requestId, input);
-        events.push(`submit:${input.intent.binding.head}`);
-        return service.submit(input);
+      review.acquireCheckout = () => {
+        const acquired = service.acquireCheckout();
+        if (!acquired.ok) return acquired;
+        return portOk({
+          submit: (input) => {
+            requests.set(input.intent.requestId, input);
+            events.push(`submit:${input.intent.binding.head}`);
+            return acquired.value.submit(input);
+          },
+          [Symbol.dispose]: () => acquired.value[Symbol.dispose](),
+        });
       };
       review.owns = service.owns.bind(service);
       review.nextCompletion = service.nextCompletion.bind(service);
@@ -663,6 +674,7 @@ export async function reviewFirstRig(
       checks,
       comments,
       refreshes,
+      acquireReviewCheckout,
       setCommentReads(value: boolean) {
         commentReads = value;
       },

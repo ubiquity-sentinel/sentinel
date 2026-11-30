@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import type { IssueCandidateReviewStoreV1 } from "../../src/contracts/issue-candidate-review.ts";
+import {
+  issueCandidateKey,
+  type IssueCandidateReviewStoreV1,
+} from "../../src/contracts/issue-candidate-review.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import { humanMergeProvenanceRef } from "../../src/repair/human-merge.ts";
 import { candidateReviewAttempt } from "../../src/repair/issue-candidate-markers.ts";
+import { REPO, SHA1 } from "../state/helpers.ts";
 import type {
   ColdOwnerFixtureInput,
   ColdOwnerFixtureOutput,
@@ -16,6 +20,79 @@ async function reviewCharges(rig: Rig) {
   return snapshot.reservations.filter((row) => row.purpose === "review_request")
     .sort((left, right) => left.attempt - right.attempt);
 }
+
+Deno.test("candidate review defers a busy checkout before writing its attempt or reservation", async () => {
+  const complete = Promise.withResolvers<void>();
+  const rig = await reviewFirstRig("candidate-checkout-busy", {
+    waitForNativeCompletion: complete.promise,
+  });
+  const release = rig.acquireReviewCheckout();
+  assert.ok(release);
+  try {
+    await rig.runPass();
+    const record = (await rig.snapshot()).work[0];
+    const candidateStore = (rig.store as typeof rig.store & {
+      issueCandidateReviews?: IssueCandidateReviewStoreV1;
+    }).issueCandidateReviews;
+    assert.ok(candidateStore);
+    const key = await issueCandidateKey({
+      repository: REPO,
+      taskId: rig.taskId,
+      issueNumber: rig.issueNumber,
+      taskDigest: rig.taskDigest,
+      base: rig.base,
+      head: rig.head,
+      tree: rig.tree,
+      controllerRevision: SHA1,
+    });
+    const intent = await candidateStore.read(REPO, key, "intent");
+    assert.ok(intent.ok);
+    assert.deepEqual(
+      {
+        attempt: candidateReviewAttempt(record),
+        intent: intent.value?.phase ?? null,
+        reservations: (await reviewCharges(rig)).length,
+        starts: rig.starts.length,
+      },
+      { attempt: null, intent: null, reservations: 0, starts: 0 },
+    );
+
+    release();
+    await rig.runPass();
+    const running = rig.github.issueCandidateReview?.nextCompletion?.();
+    assert.ok(running);
+    assert.equal(rig.starts.length, 1);
+    const pending = await reviewCharges(rig);
+    assert.deepEqual(pending.map(({ outcome }) => outcome), ["reserved"]);
+    await rig.runPass();
+    assert.deepEqual(await reviewCharges(rig), pending);
+    assert.equal(rig.starts.length, 1);
+
+    complete.resolve();
+    await running;
+    const other = rig.acquireReviewCheckout();
+    assert.ok(other);
+    try {
+      await rig.runPass();
+    } finally {
+      other();
+    }
+    assert.equal(rig.starts.length, 1);
+    const charges = await reviewCharges(rig);
+    assert.deepEqual(charges.map(({ id, outcome }) => [id, outcome]), [
+      [pending[0].id, "submitted"],
+    ]);
+    assert.equal((await rig.snapshot()).reviews.length, 1);
+  } finally {
+    release();
+    complete.resolve();
+    await rig.github.drainReviews({
+      deadline: rig.clock.now() + 20_000,
+      interrupt: true,
+    });
+    await rig.ctx.cleanup();
+  }
+});
 
 async function runFreshOwner(rig: Rig, settleBy: number): Promise<void> {
   const issue = await rig.github.readIssue(rig.issueNumber);

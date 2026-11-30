@@ -364,6 +364,11 @@ export async function advanceCandidateReview(
       "candidate review cannot fit the remaining run bounds",
     );
   }
+  const acquired = input.port.acquireCheckout?.();
+  if (acquired?.ok === false) {
+    return candidateReviewDeferred(acquired.error.detail);
+  }
+  using checkout = acquired?.value;
   const intent = await prepareReviewIntent(
     deps,
     context,
@@ -433,8 +438,8 @@ export async function advanceCandidateReview(
     latestStartAt,
     settleBy,
   };
-  if (input.port.submit) {
-    const queued = await input.port.submit(request);
+  if (checkout !== undefined) {
+    const queued = await checkout.submit(request);
     if (!queued.ok) {
       return candidateReviewDeferred("candidate native submission unavailable");
     }

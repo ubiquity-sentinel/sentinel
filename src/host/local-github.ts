@@ -683,7 +683,7 @@ export function composeLocalGitHub(
         });
       },
       run: (request) => candidateReview.run(request),
-      submit: (request) => candidateReview.submit(request),
+      acquireCheckout: () => candidateReview.acquireCheckout(),
       nextCompletion: () => candidateReview.nextCompletion(),
       owns: (requestId) => candidateReview.owns(requestId),
       ownerStatus: (running, deadline) =>

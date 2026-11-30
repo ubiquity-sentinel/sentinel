@@ -6,6 +6,7 @@ import {
   type IssueCandidateIntentV1,
   issueCandidateKey,
   type IssueCandidateReadyV1,
+  type IssueCandidateReviewCheckoutV1,
   type IssueCandidateReviewPortV1,
   type IssueCandidateReviewStoreV1,
   type IssueCandidateRunningV1,
@@ -94,10 +95,8 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     );
   }
 
-  submit(
-    input: Parameters<CandidateReviewRuntime["run"]>[0],
-  ): Promise<PortResultV1<"submitted" | "pending">> {
-    return this.lifecycle.submit(input);
+  acquireCheckout(): PortResultV1<IssueCandidateReviewCheckoutV1> {
+    return this.lifecycle.acquireCheckout();
   }
 
   onCompletion(listener: (requestId: string) => void): () => void {
