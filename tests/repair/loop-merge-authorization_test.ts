@@ -47,7 +47,10 @@ Deno.test("delivery waits for every expected CI job before calling merge", async
     const first = await rig.entry();
     assert.equal(first.status, "idle", JSON.stringify(first));
     assert.equal(rig.github.calls.includes("merge"), false);
-    assert.ok(checkReads.includes(SHA1), "the reviewed base's suites were read");
+    assert.ok(
+      checkReads.includes(SHA1),
+      "the reviewed base's suites were read",
+    );
     assert.equal(rig.github.candidatePullRequests.get(7)?.state, "open");
     const waiting = taskRecord(await rig.snapshot());
     assert.equal(waiting.nextStep, "delivery");

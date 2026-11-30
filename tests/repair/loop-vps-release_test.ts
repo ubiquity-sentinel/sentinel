@@ -77,6 +77,43 @@ Deno.test("gateway VPS loop: Deno acceptance cannot authorize gateway delivery",
   }
 });
 
+Deno.test("gateway VPS loop: accepted delivery closes without rereading pre-merge check suites", async () => {
+  const rig = await makeRig("vps-post-merge-checks", { summaries: false });
+  try {
+    const { record, request, review } = await gatewayLoopDelivery();
+    const seeded = await rig.store.writeRepair(
+      seededSnapshot([record], {
+        releaseRequests: [request],
+        reviews: [review],
+      }),
+      null,
+    );
+    assert.ok(seeded.ok && seeded.value.status === "applied");
+    await persistVpsDelivery(rig.store, rig.releaseStore, rig.clock, request);
+    let coverageReads = 0;
+    rig.github.readCheckSuites = () => {
+      coverageReads++;
+      return Promise.resolve(
+        portError("unavailable", "base suite unavailable"),
+      );
+    };
+
+    await rig.entry();
+
+    const state = await rig.snapshot();
+    assert.equal(state.work[0].nextStep, "done");
+    assert.equal(coverageReads, 0);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(
+      rig.github.calls.filter((call) => call.startsWith("closeIssue")).length,
+      1,
+    );
+    assert.deepEqual(state.releaseRequests, [request]);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 Deno.test("gateway VPS loop: real Git accepted tuple, tamper refusal, stale readback and closure-only retry", async () => {
   const rig = await makeRig("vps-accepted-loop", {
     summaries: false,

@@ -135,6 +135,7 @@ Deno.test(
 function stubGreenForeign(
   requests: { method: string; url: string }[],
   issueUser: { readonly login: string; readonly id: number },
+  headCoverageComplete = () => true,
 ): void {
   let mergedNow = false;
   globalThis.fetch = ((
@@ -191,12 +192,18 @@ function stubGreenForeign(
     // reads the head's runs and the reviewed base's (whose suites name the
     // checks the head must report too).
     const listed = /\/commits\/([0-9a-f]{40})\/check-runs/.exec(url)?.[1];
-    const payload = listed !== undefined
-      ? checkRunPage([
-        checkRun("validate", { head_sha: listed }),
-        checkRun("verify-artifact", { head_sha: listed }),
-      ], 2)
-      : url.includes("/commits/")
+    if (listed !== undefined) {
+      const fields = {
+        head_sha: listed,
+        check_suite: { id: listed === BASE ? 7 : 8 },
+      };
+      const runs = [checkRun("validate", fields)];
+      if (listed !== HEAD || headCoverageComplete()) {
+        runs.push(checkRun("verify-artifact", fields));
+      }
+      return Promise.resolve(jsonResponse(checkRunPage(runs, runs.length)));
+    }
+    const payload = url.includes("/commits/")
       ? { parents: [{ sha: BASE }, { sha: HEAD }] }
       : url.includes("/compare/")
       ? {
@@ -229,11 +236,12 @@ function stubGreenForeign(
 }
 
 Deno.test(
-  "hosted autonomy: a green foreign head merges and closes its own issue without a release",
+  "hosted autonomy: foreign delivery awaits every expected CI job before merging",
   async () => {
     const requests: { method: string; url: string }[] = [];
     const original = globalThis.fetch;
-    stubGreenForeign(requests, OWNER_ISSUE_USER);
+    let complete = false;
+    stubGreenForeign(requests, OWNER_ISSUE_USER, () => complete);
     try {
       const { rig } = await makeRig("autonomy-foreign-green", {
         repair: repairSnapshot([foreignRecord()], [foreignReceipt()]),
@@ -245,6 +253,22 @@ Deno.test(
             INACTIVE_CI_MINUTES,
           ),
       });
+      const waiting = await run(rig);
+      assert.equal(requests.some(({ method }) => method === "PUT"), false);
+      assert.ok(
+        waiting.actions.includes(`delivery:${FOREIGN_TARGET}:checks_pending`),
+        JSON.stringify(waiting.actions),
+      );
+      assert.ok(
+        requests.some(({ url }) =>
+          isForeignPath(url) && url.includes(`/commits/${BASE}/check-runs`)
+        ),
+        "the exact reviewed base's suite was read",
+      );
+      assert.equal(rig.writes, 0);
+
+      complete = true;
+      const waitingReads = requests.length;
       const result = await run(rig);
       assert.equal(result.status, "applied", JSON.stringify(result));
       assert.equal(result.reason, "closed_issues");
@@ -255,19 +279,24 @@ Deno.test(
       );
       assert.ok(result.actions.includes(`close:${FOREIGN_TARGET}:issue=120`));
       // Both the merge and the closure went to the record's OWN repository.
-      assert.ok(requests.some((entry) =>
-        entry.method === "PUT" &&
-        entry.url.endsWith(
-          `/repos/${FOREIGN_REPO.owner}/${FOREIGN_REPO.name}/pulls/${FOREIGN_PR}/merge`,
-        )
-      ));
+      assert.equal(
+        requests.filter((entry) =>
+          entry.method === "PUT" &&
+          entry.url.endsWith(
+            `/repos/${FOREIGN_REPO.owner}/${FOREIGN_REPO.name}/pulls/${FOREIGN_PR}/merge`,
+          )
+        ).length,
+        1,
+      );
       assert.ok(requests.some((entry) =>
         entry.method === "PATCH" &&
         entry.url.endsWith(
           `/repos/${FOREIGN_REPO.owner}/${FOREIGN_REPO.name}/issues/120`,
         )
       ));
-      assert.ok(!requests.some((entry) => isSelfPath(entry.url)));
+      assert.ok(
+        !requests.slice(waitingReads).some((entry) => isSelfPath(entry.url)),
+      );
       // No release request is ever fabricated for a foreign repository.
       assert.deepEqual(await readRequests(rig), []);
       const read = await rig.state.readRepair();
