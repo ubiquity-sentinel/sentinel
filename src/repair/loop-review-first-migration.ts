@@ -6,27 +6,24 @@ import {
 import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
-import { CI_PRE_REVIEW_PENDING_PREFIX } from "./ci-first-policy.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import {
   holdIssueCandidate,
   REVIEW_FIRST_MIGRATED_REF,
 } from "./issue-candidate-markers.ts";
-import {
-  candidateBranch,
-  pullRequestIntentKey,
-  pushIntentKey,
-} from "./keys.ts";
+import { candidateBranch } from "./keys.ts";
 import { checkGithubCooldown } from "./loop-bounds.ts";
 import { checkExistingPrCustody } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 import {
   acknowledgedIssueCandidate,
+  verifyMigrationBase,
   verifyMigrationCustody,
 } from "./loop-review-first-migration-custody.ts";
 import {
   configFor,
   mergeEvidence,
+  releaseRequestMatchesDelivery,
   retireClosedPublication,
   sameRepositoryIdentity,
   withPublishedHead,
@@ -40,27 +37,18 @@ import type {
 } from "./loop-types.ts";
 import { RETIRED_TARGET_MESSAGE } from "./selection.ts";
 import { markBlocked } from "./transitions.ts";
-import { reviewAuthorizesMerge } from "./review-gate.ts";
+import {
+  classifyReviewFirstMigration,
+  exactLegacyPublicationIntent,
+  hasReviewFirstEvidence,
+  isReviewFirstMigrated,
+  LEGACY_REVIEW_PREFIX,
+  legacyReviewRef,
+} from "./review-first-migration-classification.ts";
 import { latestCompletedReview } from "./review-round-cap.ts";
 import { advanceToCorrection, clearIntent } from "./transitions.ts";
 
-const LEGACY_REVIEW_PREFIX = "artifact:issue-review-first/v1/legacy-pr/";
-
-function hasEvidence(record: WorkRecordV1, ref: string): boolean {
-  return record.evidence.some((item) =>
-    item.kind === "review_receipt" && item.ref === ref
-  );
-}
-
-export function isReviewFirstMigrated(record: WorkRecordV1): boolean {
-  return hasEvidence(record, REVIEW_FIRST_MIGRATED_REF);
-}
-
-function legacyReviewRef(record: WorkRecordV1): string {
-  const { pr, base, head } = record.target;
-  return LEGACY_REVIEW_PREFIX +
-    [pr, record.counters.reviewRounds, base, head].join("/");
-}
+export { isReviewFirstMigrated };
 
 /** Only an unsubmitted legacy review gets the CI bypass. */
 export function bypassLegacyReviewFirstCi(
@@ -72,7 +60,7 @@ export function bypassLegacyReviewFirstCi(
     record.source.kind !== "issue" || pr === null ||
     record.intent !== null || !isReviewFirstMigrated(record)
   ) return false;
-  if (hasEvidence(record, legacyReviewRef(record))) return true;
+  if (hasReviewFirstEvidence(record, legacyReviewRef(record))) return true;
 
   const prefix = LEGACY_REVIEW_PREFIX + pr + "/";
   const markers = record.evidence.filter((item) =>
@@ -113,49 +101,13 @@ export function bypassLegacyReviewFirstCi(
     intervening.every((row) => row.outcome === "confirmed_not_submitted");
 }
 
-function publicationIntent(record: WorkRecordV1): boolean {
-  const intent = record.intent;
-  return intent?.kind === "push" || intent?.kind === "pull_request";
-}
-
-/** Existing PR stages and the waits written ahead of review by CI-first. */
+/** Keep existing callers on the positive stored-state classifier. */
 export function needsReviewFirstMigration(record: WorkRecordV1): boolean {
-  const { target, intent, nextStep, wait, blocker } = record;
-  if (
-    record.source.kind !== "issue" || target.head === null ||
-    target.head === target.base || target.branch === null ||
-    isReviewFirstMigrated(record)
-  ) return false;
-  if (nextStep === "blocked") {
-    return target.pr !== null && intent === null && blocker?.kind === "other" &&
-      blocker.message.startsWith(CI_PRE_REVIEW_PENDING_PREFIX);
-  }
-  if (nextStep === "review") {
-    return target.pr !== null || intent?.kind === "review_request";
-  }
-  if (nextStep === "delivery") return target.pr !== null;
-  return nextStep === "work" &&
-    (intent?.kind === "review_request" || publicationIntent(record) ||
-      (intent === null && target.pr !== null &&
-        (wait === null || wait.reason === "ci_pending" ||
-          wait.reason === "unavailable")));
+  return classifyReviewFirstMigration(record).decision === "migrate";
 }
 
 function deferred(detail: string): StepResultV1 {
   return { kind: "deferred", detail };
-}
-
-function exactPublicationIntent(record: WorkRecordV1, head: GitSha): boolean {
-  const intent = record.intent;
-  if (intent?.kind !== "pull_request" && intent?.kind !== "push") return false;
-  return intent.key ===
-      (intent.kind === "pull_request"
-        ? pullRequestIntentKey(head, record.target.retiredOwnPr)
-        : pushIntentKey(head)) &&
-    intent.branch === record.target.branch &&
-    intent.expectedHead === head &&
-    intent.observedBase === record.target.base &&
-    intent.pr === null && intent.requestId === null && intent.resultId === null;
 }
 
 function noteObservation(
@@ -195,16 +147,18 @@ function exactPull(
         pull.body === `Resolves #${record.related.issueNumber}`));
 }
 
-function reviewPending(context: LoopContextV1, record: WorkRecordV1): boolean {
-  const { intent, wait, target, counters } = record;
-  return intent?.kind === "review_request" ||
-    wait?.reason === "review_pending" ||
-    (record.nextStep === "review" && wait?.reason === "review_quota") ||
+function hasExistingOperation(
+  context: LoopContextV1,
+  record: WorkRecordV1,
+): boolean {
+  return context.snapshot.releaseRequests.some((request) =>
+    releaseRequestMatchesDelivery(request, record)
+  ) || latestCompletedReview(context.snapshot, record) !== null ||
     allReservationsV1(context.snapshot).some((row) =>
       row.purpose === "review_request" && row.taskId === record.id &&
       sameRepositoryIdentity(row.repository, record.repository) &&
-      row.head === target.head && row.outcome === "reserved" &&
-      row.attempt === counters.reviewRounds + 1
+      row.head === record.target.head &&
+      row.outcome !== "confirmed_not_submitted"
     );
 }
 
@@ -234,7 +188,7 @@ async function observeMergedPull(
   record: WorkRecordV1,
   pull: GitHubPullRequestV1,
   observedStateHead: GitSha | null,
-): Promise<StepResultV1> {
+): Promise<StepResultV1 | null> {
   const actor = pull.mergedBy;
   const mergeSha = pull.mergeSha;
   if (mergeSha === null) {
@@ -245,15 +199,7 @@ async function observeMergedPull(
     actor === deps.github.publicationIdentity ||
     actor.endsWith("[bot]")
   ) {
-    // Existing autonomous merge proof still owns its reconciliation.
-    return record.nextStep === "delivery" && record.intent?.kind === "merge"
-      ? acknowledge(
-        deps,
-        context,
-        noteObservation(record, deps.clock.now(), false),
-        observedStateHead,
-      )
-      : deferred("legacy pull request merge requires trusted reconciliation");
+    return null;
   }
   const tree = await deps.github.readCommitTree?.(mergeSha);
   if (tree?.ok !== true || tree.value === null) {
@@ -261,15 +207,12 @@ async function observeMergedPull(
   }
 
   let owned = record;
-  if (record.target.pr !== pull.number || publicationIntent(record)) {
+  if (record.target.pr !== pull.number || record.intent !== null) {
     const now = deps.clock.now();
     // A restart after association re-enters this observation with the real PR.
     // No new review intent is written for a human landing.
     owned = {
-      ...advanceToCorrection(
-        publicationIntent(record) ? clearIntent(record, now) : record,
-        now,
-      ),
+      ...advanceToCorrection(clearIntent(record, now), now),
       target: { ...record.target, pr: pull.number },
       nextStep: "review",
     };
@@ -285,35 +228,26 @@ export async function migrateReviewFirstRecord(
   context: LoopContextV1,
   record: WorkRecordV1,
 ): Promise<StepResultV1 | null> {
-  if (!needsReviewFirstMigration(record)) return null;
+  const selection = classifyReviewFirstMigration(record);
+  if (selection.decision === "leave") return null;
+  if (
+    (selection.reason === "legacy_publication_wait" ||
+      selection.reason === "preserved_unpublished") &&
+    record.wait?.until != null && record.wait.until > deps.clock.now()
+  ) return null;
   const observedStateHead = context.head;
   const config = configFor(deps, record.repository);
   const { branch, head, pr, candidateState } = record.target;
-  if (config === null || branch === null || head === null) {
-    return deferred("legacy review migration target unavailable");
-  }
+  if (config === null || branch === null || head === null) return null;
   const takeover = hasTakeoverCustody(record);
-  if (
-    !takeover && (branch !== candidateBranch(record.id) ||
-      deps.github.publicationIdentity === undefined)
-  ) {
+  if (!takeover && branch !== candidateBranch(record.id)) return null;
+  if (!takeover && deps.github.publicationIdentity === undefined) {
     return deferred("legacy review publication authority unavailable");
   }
   const intent = record.intent;
-  const expectedPr = pr ??
-    (intent?.kind === "review_request" ? intent.pr : null);
-  if (
-    (publicationIntent(record) && !exactPublicationIntent(record, head)) ||
-    (intent?.kind === "review_request" &&
-      (intent.pr === null || intent.pr !== expectedPr ||
-        intent.branch !== branch ||
-        intent.expectedHead !== head ||
-        intent.observedBase !== record.target.base))
-  ) return deferred("legacy review operation identity drift");
-
-  if (expectedPr === null && !publicationIntent(record)) {
-    return deferred("legacy review publication intent unavailable");
-  }
+  const continuingPublication = exactLegacyPublicationIntent(record, head);
+  if (hasExistingOperation(context, record)) return null;
+  const expectedPr = pr;
   const cooling = await checkGithubCooldown(
     deps,
     record.repository,
@@ -394,43 +328,95 @@ export async function migrateReviewFirstRecord(
   }
 
   const task = await readIssueTaskContext(deps, record);
-  if (task === null || typeof task === "string") {
+  const noCurrentPublication = pull === null && continuingPublication;
+  let sourceGone = task !== null && typeof task === "object" &&
+    task.state === "closed";
+  if (noCurrentPublication && task === "missing") {
+    // Intake can hide an existing opted-out issue. Retire only after an
+    // unfiltered native read proves absence or closure of this exact number.
+    const issueNumber = record.related.issueNumber!;
+    const native = await deps.github.readUnfilteredIssue?.(issueNumber);
+    if (
+      native?.ok !== true ||
+      (native.value !== null && native.value.number !== issueNumber)
+    ) return deferred("legacy source issue existence unavailable");
+    sourceGone = native.value === null || native.value.state === "closed";
+  }
+  const now = deps.clock.now();
+  if (noCurrentPublication && sourceGone) {
+    // A complete all-states lookup exhausted the exact publication identity.
+    // A proved absent source now follows the ordinary retirement disposition.
+    return acknowledge(
+      deps,
+      context,
+      noteObservation(
+        markBlocked(
+          clearIntent(record, now),
+          "other",
+          RETIRED_TARGET_MESSAGE,
+          now,
+        ),
+        now,
+        false,
+      ),
+      observedStateHead,
+    );
+  }
+  if (task === null || task === "read_failed" || task === "malformed") {
     return deferred("legacy review source issue unavailable");
+  }
+  if (task === "missing" || task.state !== "open" || !task.admitted) {
+    return null;
   }
 
   const branchRef = await deps.github.readRef(`refs/heads/${branch}`);
   if (!branchRef.ok) return deferred("legacy publication branch unavailable");
   if (
+    branchRef.value === null && pull?.state === "closed" &&
+    pull.mergeSha === null && !takeover
+  ) {
+    // The same fresh-start disposition as closed-existing-head recovery.
+    const restarted = advanceToCorrection(clearIntent(record, now), now);
+    return acknowledge(
+      deps,
+      context,
+      noteObservation(
+        {
+          ...restarted,
+          target: {
+            ...restarted.target,
+            checkpoint: null,
+            head: null,
+            pr: null,
+            candidateState: { preserved: null, publishedHead: null },
+          },
+        },
+        now,
+        false,
+      ),
+      observedStateHead,
+    );
+  }
+  if (
     branchRef.value !== null
       ? branchRef.value.sha !== (unpublishedSuccessor ? savedPredecessor : head)
       : pull !== null || candidateState?.publishedHead != null ||
-        intent?.kind !== "push"
+        (!continuingPublication && selection.reason !== "preserved_unpublished")
   ) return deferred("legacy publication branch identity drift");
 
   if (pull?.state === "open") {
-    const base = await deps.github.readRef(`refs/heads/${config.baseBranch}`);
-    if (!base.ok || base.value === null || base.value.sha !== pull.base) {
-      return deferred("legacy pull request base observation unavailable");
-    }
-  }
-
-  if (
-    !await verifyMigrationCustody(
+    const base = await verifyMigrationBase(
       deps,
       context,
-      record,
-      pull,
-      head,
-      task.statement,
-    )
-  ) {
-    return deferred("legacy candidate custody unavailable");
+      config.baseBranch,
+      pull.base,
+    );
+    if (base !== null) return base;
   }
 
-  const now = deps.clock.now();
   const publishedObserved = !unpublishedSuccessor &&
     branchRef.value?.sha === head;
-  const proposed = publicationIntent(record)
+  const proposed = continuingPublication
     ? publishedObserved
       ? withPublishedHead(record, head, now)
       : clearIntent(record, now)
@@ -443,70 +429,34 @@ export async function migrateReviewFirstRecord(
       ? proposed
       : { ...proposed, target: { ...proposed.target, pr: pull.number } };
 
+  if (hasExistingOperation(context, associated)) return null;
+  if (
+    !await verifyMigrationCustody(deps, associated, pull, head)
+  ) return deferred("legacy candidate custody unavailable");
+
   let next: WorkRecordV1;
   let firstReview = false;
   if (pull?.state === "closed") {
     if (
       takeover || pull.mergeSha !== null ||
       associated.target.candidateState?.preserved == null
-    ) {
-      return deferred(
-        "closed legacy pull request requires custody reconciliation",
-      );
-    }
-    // An existing journal keeps its own charge and closed-PR recovery path.
-    next = reviewPending(context, associated) || associated.intent !== null
-      ? associated
-      : holdIssueCandidate(
-        retireClosedPublication(advanceToCorrection(associated, now), now),
-        now,
-      );
-  } else if (
-    pull === null && task.state === "closed" && publicationIntent(record)
-  ) {
-    // The all-states PR observation found no landing for this exact intent.
-    // Complete ordinary source retirement after that proof, without opening a PR.
-    next = markBlocked(
-      clearIntent(associated, now),
-      "other",
-      RETIRED_TARGET_MESSAGE,
+    ) return null;
+    next = holdIssueCandidate(
+      retireClosedPublication(advanceToCorrection(associated, now), now),
       now,
     );
   } else if (pull === null || unpublishedSuccessor) {
     if (associated.target.candidateState?.preserved == null) {
       return deferred("legacy unpublished candidate custody unavailable");
     }
-    if (task.state !== "open" || !task.admitted) {
-      return deferred("legacy candidate source issue is not eligible");
-    }
     next = holdIssueCandidate(associated, now);
-  } else if (
-    reviewPending(context, associated) ||
-    associated.nextStep === "delivery" || associated.intent !== null
-  ) {
-    next = associated;
   } else {
-    if (pull.mergeSha !== null) {
-      return deferred("legacy pull request state conflict");
-    }
-    const latest = latestCompletedReview(context.snapshot, associated);
-    const accepted = reviewAuthorizesMerge(
-      latest,
-      associated,
-      deps.github.reviewerIdentity,
-      task.statement,
-    );
-    if (!accepted && (task.state !== "open" || !task.admitted)) {
-      return deferred("legacy review source issue is not eligible");
-    }
-    next = accepted
-      ? {
-        ...advanceToCorrection(associated, now),
-        nextStep: "delivery",
-        wait: associated.wait?.reason === "ci_pending" ? associated.wait : null,
-      }
-      : advanceToCorrection(associated, now);
-    firstReview = !accepted && latest?.pullRequest.base !== record.target.base;
+    if (
+      pull.mergeSha !== null ||
+      selection.reason === "preserved_unpublished"
+    ) return null;
+    next = advanceToCorrection(associated, now);
+    firstReview = true;
   }
 
   return acknowledge(

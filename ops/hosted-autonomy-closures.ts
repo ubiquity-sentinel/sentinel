@@ -1,3 +1,5 @@
+import { isIssueCandidateMode } from "../src/repair/issue-candidate-markers.ts";
+import { classifyReviewFirstMigration } from "../src/repair/review-first-migration-classification.ts";
 import { MATRIX_PRESERVATION_UNCERTAINTY_DETAIL } from "../src/host/matrix-uncertainty-maintenance.ts";
 import {
   parseRepairStateSnapshotV1,
@@ -187,13 +189,13 @@ export function planHostedRetirements(
       continue;
     }
     if (record.target.pr === null) {
-      // A lost publication response can hide a human landing. The issue lane
-      // must first observe the authenticated pull and its terminal state.
+      // A failed observation must not erase a selected publication or a candidate
+      // operation which still has its own exact recovery authority.
       if (
-        record.source.kind === "issue" && record.target.head &&
-        record.target.branch &&
         (record.intent?.kind === "push" ||
-          record.intent?.kind === "pull_request")
+          record.intent?.kind === "pull_request") &&
+        (isIssueCandidateMode(record) ||
+          classifyReviewFirstMigration(record).decision === "migrate")
       ) continue;
       // Existing behavior: only a non-blocked record that produced nothing is
       // parked; an already blocked record keeps its own blocker.
