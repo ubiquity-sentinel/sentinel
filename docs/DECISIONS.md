@@ -16,6 +16,25 @@ A failed candidate requires attribution on the base tree before a correction can
 
 The controller checks current admission immediately before it creates the staging ref and again before dispatch. GitHub performs target reads and gate repository writes in separate requests. A task edit, closed pull request or moved ref after the final check can cost one run on the old inputs. Its receipt remains bound to the original task, base, head and tested tree, so the changed subject requires its own authorization.
 
+### Rollback floor for private gate enrollment
+
+The first healthy installed revision on which a target is enrolled is the rollback floor for the entire deployment while any enrolled row is in flight. Record the launcher, runtime and healthy proof before enrollment. Automatic rollback restores the recorded healthy predecessor. Enrollment starts only after the enrolling revision is healthy, so a later failed install rolls back to that revision or a healthy successor.
+
+Keep `origin: "private_gate"` on a gate correction's matrix finding. The matrix plan and cell grant carry it at `request.reviewFindings[].origin` and the reader at `2c6c255968` accepts it. The pre-origin reader at `28c2d0f4b0` rejects the whole plan before selecting even an ordinary cell. The plan is a producer-run Actions artifact, while the repair ref carries ordinary V1 work intents and reservations. An enrolled merge intent stores the E4 reference in its existing `intent.key` as `merge:<pr>:<head>:gate:<requestKey>:<runId>:<attempt>`. The `2c6c255968` repair reader preserves that opaque key and its controller gives no E4 landing credit from it.
+
+The journal on `refs/heads/sentinel-state/private-gate` has additional accepted shapes in the enrolling revision. The `2c6c255968` journal reader rejects the following records.
+
+| Current journal shape | Why the pinned reader rejects it |
+| --- | --- |
+| Base attribution with `request.binding.kind: "base"` and `attributionWorkId` | It requires the candidate's issue, PR, task digest, head and head ref. |
+| Retry generation carrying `request.generation` and a new request key and ref | It hashes the binding alone. The current request and its receipt hash the binding together with the generation. |
+| Adopted canonical run with `adopted: true` and empty `sends` | It requires a send for every canonical run. This applies to both an adopted receipt and an adopted unproven result. |
+| Failed receipt whose `jobs` contains only the expected jobs that executed | It requires every expected job in a failed receipt, including jobs skipped after an upstream failure. |
+
+The pinned reader accepts an ordinary sent row carrying `unproven` or `landing`, and accepts a comment row carrying `replaces`. Its controller does not use these fields to close a generation, credit a landing or replace a deleted comment. Its writer rejects the new replacement claim and a same-run change of the saved request's comment ID. It reads the existing request, repair and comment paths and has no lookup for the attribution or tree indexes. The inspected gate default-branch tip and live check evidence are scoped to the current operation. [Rollback reader tests](../tests/host/private-gate-rollback-floor_test.ts)
+
+Before a manual rollback below the floor, empty or remove `SENTINEL_PRIVATE_GATE_ENROLLMENT` and keep the compatible revision while pending matrix plans, merge intents, requests and comment claims settle. Check the producer artifacts and both state refs across all targets. Enrollment off stops gate I/O, so it cannot itself settle a pending gate request. Hold the rollback if settlement cannot be proved. Keep journal history, staging refs, receipts and accounting, and re-enroll only after a healthy roll-forward that reads and reconciles that history. Recover a failed bootstrap with a new forward revert or correction.
+
 ## Native issue review before delivery (2026-11-30)
 
 On 2026-11-28 the owner directed, “Sentinel should automatically run codex review as a pre delivery step”. This succeeds the October 16 CI-first decision for the first review of an issue candidate on both deployments. CI-first avoided paying for reviews of heads that failed CI and needed replacement. Reviewing first gives the owner a completed verdict when the PR opens, including when target CI cannot start.
