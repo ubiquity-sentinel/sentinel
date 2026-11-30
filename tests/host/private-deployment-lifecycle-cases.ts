@@ -1,11 +1,13 @@
 /**
  * Both deployments run these cases through the hosted planner, cell,
  * maintenance recovery and repair aggregate. Temporary Git repositories
- * carry the state and candidate objects. Fixture ports supply GitHub's API,
- * the implementation result and the native review receipt.
+ * carry the state and candidate objects. Scripted native review and App API
+ * sessions consume the exact preserved head through the production adapters.
  */
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
+import type { IssueCandidateReviewStoreV1 } from "../../src/contracts/issue-candidate-review.ts";
+import type { RepositoryConfigV1 } from "../../src/contracts/repository-config.ts";
 import {
   HOSTED_CONTROLLER_PROFILE as profile,
   HOSTED_CONTROLLER_PROFILES,
@@ -22,6 +24,7 @@ import {
   MAX_MATRIX_CELLS,
 } from "../../src/contracts/matrix.ts";
 import type { HttpTransportV1 } from "../../src/github/http.ts";
+import { parseReviewJournalBody } from "../../src/github/review-journal.ts";
 import { runActionsRepairHost } from "../../src/host/actions.ts";
 import {
   runActionsMatrixAggregateCycles,
@@ -30,6 +33,8 @@ import {
 import { PRIVATE_TARGETS_KIND } from "../../src/repair/private-targets-line.ts";
 import { scanStepLines } from "../../src/repair/step-line.ts";
 import { recoverLateCell } from "./private-matrix-maintenance.ts";
+import { deploymentReviewFixture } from "./private-deployment-review-fixture.ts";
+import { matrixTargetReview } from "./matrix-ready-target-fixtures.ts";
 import { response, snapshotWire } from "../github/merge-queue-fixtures.ts";
 import {
   checked,
@@ -100,7 +105,7 @@ function repositoryHttp(
 
 type Rig = Awaited<ReturnType<typeof rig>>;
 
-/** The fixture's active target has one issue and a pending native review. */
+/** The active fixture target presents one owner issue. */
 function lifecyclePort(r: Rig, slug: string): TargetGithub {
   const port: TargetGithub = new TargetGithub({
     baseSha: r.foreignSha,
@@ -111,7 +116,6 @@ function lifecyclePort(r: Rig, slug: string): TargetGithub {
       },
     },
   });
-  port.reviewStatus = "pending";
   port.prepareBaseRefresh = () =>
     Promise.reject(new Error("unchanged fixture base must not refresh"));
   const self = r.github.get(profile.repository);
@@ -161,6 +165,24 @@ function lifecycleJobs(
         const target = r.github.get(slug);
         assert.ok(target, `no surface composed for ${slug}`);
         return target;
+      },
+      // These profile cases assemble their instrumented review and App once in
+      // the aggregate. This hook prepares the same fixture source mirror.
+      prepareTarget: async (config: RepositoryConfigV1, source: string) => {
+        if (config.repository.name === "sentinel") return;
+        try {
+          await Deno.stat(source);
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+          await Deno.mkdir(source.slice(0, source.lastIndexOf("/")), {
+            recursive: true,
+          });
+          await checked(
+            r.root,
+            ["clone", "-q", r.root + "/foreign", source],
+            r.env,
+          );
+        }
       },
     };
   };
@@ -230,21 +252,97 @@ async function issueToMerge(targets: TargetPair, late = false): Promise<void> {
       modelId: "gpt-reserve",
       runModel: () => Promise.reject(new Error("aggregate cannot infer")),
     };
+    const custody = r.root + "/foreign";
+    const observed: {
+      review?: {
+        candidate: ReturnType<typeof matrixTargetReview>;
+        app: ReturnType<typeof deploymentReviewFixture>;
+        store: IssueCandidateReviewStoreV1;
+      };
+    } = {};
     const aggregate = (
       deps: Awaited<ReturnType<typeof job>>,
       waves: Parameters<typeof runActionsMatrixAggregateCycles>[1],
+      installReview = true,
     ) =>
       quietly(() =>
         runActionsRepairHost({
           ...deps,
           model: aggregateModel,
-          runTargetCycles: (input) =>
-            runActionsMatrixAggregateCycles(
+          runTargetCycles: (input) => {
+            if (installReview && observed.review === undefined) {
+              const config = input.configs.find(({ repository }) =>
+                `${repository.owner}/${repository.name}` === target
+              );
+              const store = input.state.issueCandidateReviews;
+              assert.ok(config && store && input.host);
+              const app = deploymentReviewFixture({
+                config,
+                store,
+                custody,
+                github: port,
+                controllerSha: input.controllerSha,
+                clock: input.clock,
+                env: r.env,
+              });
+              const assertReady = async (head: GitSha) => {
+                const started = observed.review?.candidate.starts[0];
+                assert.ok(started);
+                const ready = await store.read(
+                  config.repository,
+                  started.requestId.slice("issue-review:".length),
+                  "ready",
+                );
+                assert.ok(ready.ok && ready.value?.phase === "ready");
+                assert.equal(ready.value.binding.head, head);
+                assert.equal(
+                  ready.value.result.taskAcceptance?.verdict,
+                  "fulfilled",
+                );
+              };
+              const push = port.pushHead.bind(port);
+              port.pushHead = async (...args) => {
+                if (args[0].startsWith("refs/heads/sentinel/repair/")) {
+                  await assertReady(args[1]);
+                }
+                return await push(...args);
+              };
+              const create = port.createPullRequest.bind(port);
+              port.createPullRequest = async (request) => {
+                assert.ok(request.expectedHeadRef);
+                await assertReady(request.expectedHeadRef);
+                return await create(request);
+              };
+              observed.review = {
+                app,
+                store,
+                candidate: matrixTargetReview({
+                  config,
+                  state: input.state,
+                  clock: input.clock,
+                  controllerSha: input.controllerSha,
+                  github: port,
+                  source: input.host.sourcePathFor(config),
+                  checkout: deps.workDir + "/fixture-review",
+                  custody,
+                  env: r.env,
+                  publish: app.publish,
+                  onStart: () => {
+                    assert.equal(port.candidatePullRequests.size, 0);
+                    assert.equal(port.pushes.length, 0);
+                    assert.equal(app.remote.submits, 0);
+                    assert.equal(port.candidateRefs.size, 1);
+                  },
+                }),
+              };
+            }
+            return runActionsMatrixAggregateCycles(
               { ...input, modelStartsEnabled: true },
               waves,
               { planDigest: planner.planDigest },
               { maxWaitMs: 0 },
-            ),
+            );
+          },
         })
       );
     const empty = { recover: () => Promise.resolve([]) };
@@ -252,6 +350,7 @@ async function issueToMerge(targets: TargetPair, late = false): Promise<void> {
       const early = await aggregate(
         await job("before-upload", "repair"),
         empty,
+        false,
       );
       assert.equal(early.value.status, "ran");
       assert.equal(port.candidatePullRequests.size, 0);
@@ -322,6 +421,7 @@ async function issueToMerge(targets: TargetPair, late = false): Promise<void> {
     assert.ok("cellId" in done, JSON.stringify(done));
     assert.equal(done.status, "completed", JSON.stringify(done));
     assert.ok(done.bundle);
+    const { head: candidateHead } = done.bundle;
     assert.equal(modelCalls, 1);
     const archive = r.root + "/archive";
     await Deno.mkdir(archive);
@@ -347,6 +447,12 @@ async function issueToMerge(targets: TargetPair, late = false): Promise<void> {
         Deno.chdir(previous);
       }
     }
+    // Missing head CI must not hold the first native review or publication.
+    const green = port.readChecks.bind(port);
+    port.readChecks = (head) =>
+      head === candidateHead
+        ? Promise.resolve(portOk({ head, checks: [] }))
+        : green(head);
     const published = await aggregate(
       await job("aggregate", "repair"),
       late ? empty : {
@@ -365,49 +471,96 @@ async function issueToMerge(targets: TargetPair, late = false): Promise<void> {
       },
     );
     assert.equal(published.value.status, "ran", JSON.stringify(published));
-    assert.equal(port.candidatePullRequests.size, 1);
+    assert.ok(observed.review);
+    const { app, candidate, store } = observed.review;
+    assert.equal(
+      port.candidatePullRequests.size,
+      1,
+      JSON.stringify({
+        calls: port.calls,
+        lines: published.lines,
+      }),
+    );
     const pull = [...port.candidatePullRequests.values()][0]!;
     assert.equal(pull.state, "open");
-    assert.equal(pull.head, done.bundle.head);
+    assert.equal(pull.head, candidateHead);
     assert.equal(pull.body, "Resolves #1");
     assert.ok(port.calls.includes("createPr"), port.calls.join("\n"));
-    assert.ok(port.calls.includes("requestReview"), port.calls.join("\n"));
-    assert.deepEqual(
-      port.reviewRequestIdentities.map(({ prNumber, expectedHead }) => ({
-        prNumber,
-        expectedHead,
-      })),
-      [{ prNumber: pull.number, expectedHead: done.bundle.head }],
+    assert.equal(port.reviewRequestIdentities.length, 0);
+    assert.equal(candidate.starts.length, 1);
+    const start = candidate.starts[0]!;
+    assert.equal(start.head, candidateHead);
+    assert.equal(start.session.turnStarts(), 1);
+    assert.deepEqual(start.paths, ["repair.txt"]);
+    assert.equal(
+      app.remote.submits,
+      1,
+      JSON.stringify({
+        requests: app.remote.requests,
+        lines: published.lines,
+      }),
     );
+    const comment = [...app.remote.reviews.values()][0]!;
+    assert.equal(comment.state, "commented");
+    assert.equal(comment.author, port.reviewerIdentity);
+    assert.equal(comment.prNumber, pull.number);
+    assert.equal(comment.head, candidateHead);
+    assert.equal(app.remote.reviews.size, 1);
+    const exactReviewPath =
+      `/repos/${target}/pulls/${pull.number}/reviews/${comment.id}`;
+    const eventIndex = app.remote.requests.indexOf(
+      `POST ${exactReviewPath}/events`,
+    );
+    assert.ok(eventIndex >= 0);
+    assert.ok(
+      app.remote.requests.slice(eventIndex + 1).includes(
+        `GET ${exactReviewPath}`,
+      ),
+    );
+    const journal = await parseReviewJournalBody(comment.body ?? "");
+    assert.ok(journal?.phase === "ready");
+    assert.equal(journal.execution?.invocationId, start.requestId);
+    assert.equal(
+      journal.execution?.actual.nativeReview?.enteredItemId,
+      "entered-1",
+    );
+    assert.equal(
+      journal.execution?.actual.nativeReview?.exitedItemId,
+      "verified-native-result",
+    );
+    assert.equal(journal.expectedHead, candidateHead);
+    const bound = await store.read(
+      cell.repository,
+      start.requestId.slice("issue-review:".length),
+      "bound",
+    );
+    assert.ok(bound.ok && bound.value?.phase === "bound");
+    assert.equal(bound.value.reviewId, comment.id);
+    assert.equal(bound.value.pullRequestNumber, pull.number);
+    assert.equal(bound.value.binding.head, candidateHead);
     assert.ok(!port.calls.includes("merge"), port.calls.join("\n"));
     const requested = await r.store.readRepair();
     assert.ok(requested.ok && requested.value.status === "found");
-    assert.ok(
-      requested.value.snapshot.reservations.some((row) =>
-        row.purpose === "review_request" && row.outcome === "submitted"
-      ),
+    const reviewCharges = requested.value.snapshot.reservations.filter((row) =>
+      row.taskId === cell.taskId && row.purpose === "review_request"
     );
+    assert.equal(reviewCharges.length, 1);
+    assert.equal(reviewCharges[0]?.outcome, "submitted");
 
-    // The native review completes with no finding; the next run's aggregate
-    // observes it at the current head and merges.
-    port.completeReview([]);
-    const wait = requested.value.snapshot.work[0]?.wait;
-    assert.equal(wait?.reason, "review_pending");
+    // The next aggregate gets head CI and delivers the already reviewed PR.
+    port.readChecks = green;
+    const wait = requested.value.snapshot.work.find((row) =>
+      row.id === cell.taskId
+    )?.wait;
+    assert.equal(wait?.reason, "ci_pending");
     r.clock.advance((wait?.until ?? 0) - r.clock.now() + 1);
     await advanceWithLog(r, late ? 73 : 72, QUIET_LOG, 101);
     const merged = await aggregate(await job("aggregate-next", "repair"), {
       recover: () => Promise.resolve([]),
     });
     assert.equal(merged.value.status, "ran", JSON.stringify(merged));
-    assert.ok(
-      port.calls.includes("observeReview"),
-      JSON.stringify({
-        lines: merged.lines,
-        calls: port.calls,
-        now: r.clock.now(),
-        work: requested.value.snapshot.work,
-      }),
-    );
+    assert.equal(candidate.starts.length, 1);
+    assert.equal(app.remote.submits, 1);
     assert.ok(
       port.calls.includes("merge"),
       JSON.stringify({ lines: merged.lines, calls: port.calls }),
