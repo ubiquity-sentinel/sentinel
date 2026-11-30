@@ -45,6 +45,7 @@ import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
 import { gateDeliveryOnChecks } from "./loop-checks.ts";
 import {
   currentMergeReviewReceipt,
+  deliveryRefreshQueueDeferral,
   gateReviewedDelivery,
 } from "./private-gate-delivery.ts";
 import { waitSince } from "./loop-ci-correction.ts";
@@ -57,7 +58,6 @@ import {
 import { configFor } from "./loop-records.ts";
 import { waitRelease } from "./loop-release.ts";
 import { reviewRoundsSpentOut } from "./loop-review-round-cap.ts";
-import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
 import { spentOnMovedBase } from "./loop-carried-delivery.ts";
 import { mergedOffTipMessage, observedMergeLanding } from "./merge-off-tip.ts";
 import { persistTransition, persistWork } from "./loop-state.ts";
@@ -332,7 +332,7 @@ export async function executeMerge(
         gate.proof.reference,
       )
       : mergeIntentKey(record.target.pr!, record.target.head!),
-    startedAt: now,
+    startedAt: gate?.kind === "passed" ? record.intent?.startedAt ?? now : now,
     branch: hasTakeoverCustody(record)
       ? record.target.branch
       : candidateBranch(record.id),
@@ -950,7 +950,7 @@ export async function reconcileMergeIntent(
             clearIntent(record, deps.clock.now()),
             observedBase,
           )
-          : deliveryQueueDeferral(deps, context, record, observedBase),
+          : deliveryRefreshQueueDeferral(deps, context, record, observedBase),
     );
     if (refresh !== null) return refresh;
   }

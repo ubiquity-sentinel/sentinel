@@ -20,6 +20,8 @@ import {
   issueWire,
   makePort,
   mergeResponseWire,
+  pullRequestRuleWire,
+  reviewDecisionGraphqlWire,
   rulesetWire,
   type ScriptEntry,
   SHA1,
@@ -135,6 +137,7 @@ function nativePort(options: {
   editedIssueBody?: string;
   optedOutIssue?: boolean;
   requiredChecks?: string[];
+  approval?: "APPROVED" | "REVIEW_REQUIRED";
   omitGate?: boolean;
   gateDecision?(subject: PrivateGateSubjectV1): PrivateGateDecisionV1;
   actionsJobs?: Record<number, unknown>;
@@ -150,18 +153,34 @@ function nativePort(options: {
     reviewsRead([completion.review]),
     commentsRead([]),
     ...rulesRead(
-      options.requiredChecks !== undefined
-        ? [statusChecksRuleWire({
+      [
+        ...(options.requiredChecks === undefined ? [] : [statusChecksRuleWire({
           parameters: {
             required_status_checks: options.requiredChecks.map((context) => ({
               context,
             })),
             strict_required_status_checks_policy: false,
           },
-        })]
+        })]),
+        ...(options.approval === undefined ? [] : [pullRequestRuleWire({
+          parameters: {
+            required_approving_review_count: 1,
+            required_review_thread_resolution: false,
+          },
+        })]),
+      ],
+      options.requiredChecks !== undefined || options.approval !== undefined
+        ? [rulesetWire()]
         : [],
-      options.requiredChecks !== undefined ? [rulesetWire()] : [],
     ),
+    ...(options.approval === undefined ? [] : [
+      httpRespond(
+        "POST",
+        "/graphql",
+        200,
+        reviewDecisionGraphqlWire(options.approval),
+      ),
+    ]),
     ...checksRead(
       options.requiredChecks !== undefined ? latest : [],
       false,
@@ -736,6 +755,20 @@ Deno.test("private gate native entrypoint refuses moved base and stale gate tree
     "checks_pending",
   );
   assert.equal(putCount(stale.transport), 0);
+});
+
+Deno.test("the enrolled native election query observes required approvals and never writes a merge", async (t) => {
+  for (const approval of ["REVIEW_REQUIRED", "APPROVED"] as const) {
+    await t.step(approval, async () => {
+      const { port, transport } = nativePort({ approval });
+      assert.equal(
+        await port.canMergePrivateGate!(request, proof),
+        approval === "APPROVED",
+      );
+      assert.equal(putCount(transport), 0);
+      assert.ok(transport.requests.some(({ url }) => url.endsWith("/graphql")));
+    });
+  }
 });
 
 Deno.test("private gate native entrypoint requests all target runs and preserves an older failure", async () => {

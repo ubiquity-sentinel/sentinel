@@ -13,22 +13,13 @@ function compareIssues(left: WorkRecordV1, right: WorkRecordV1): number {
     (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 }
 
-/**
- * Probe only rows that can outrank this verified candidate. A verified merge
- * already in flight goes first. Without an intent, the lowest live, verified
- * issue owns the next merge. The probe is read-only, and a fault only excludes
- * its row. Callers check their deadline again before writing.
- */
-export async function privateGateQueueAhead(
+/** Structural contenders on this tip, before live review and merge verification. */
+export function privateGateQueuePeers(
   snapshot: RepairStateSnapshotV1,
   record: WorkRecordV1,
   tip: GitSha,
-  deadlineReached: () => boolean,
-  verify: (peer: WorkRecordV1) => Promise<boolean>,
-): Promise<WorkRecordV1 | null> {
-  // An existing merge operation reconciles under its own exact intent.
-  if (record.intent?.kind === "merge") return null;
-  const peers = snapshot.work.filter((peer) => {
+): WorkRecordV1[] {
+  return snapshot.work.filter((peer) => {
     const { pr, branch, base, head } = peer.target;
     const issue = peer.related.issueNumber;
     if (
@@ -36,6 +27,8 @@ export async function privateGateQueueAhead(
       !sameRepositoryIdentity(peer.repository, record.repository) ||
       peer.source.kind !== "issue" || issue === null ||
       peer.source.id !== String(issue) ||
+      (peer.nextStep !== "delivery" &&
+        (peer.nextStep !== "review" || peer.wait !== null)) ||
       base !== tip || head === null || pr === null || branch === null ||
       peer.ownerLanding !== undefined ||
       !legacyDependenciesDone(snapshot, peer) ||
@@ -44,15 +37,36 @@ export async function privateGateQueueAhead(
       )
     ) return false;
     const intent = peer.intent;
-    return intent === null
-      ? compareIssues(peer, record) < 0
-      : intent.kind === "merge" && intent.observedBase === tip &&
+    return intent === null ||
+      (intent.kind === "merge" && intent.observedBase === tip &&
         intent.expectedHead === head && intent.pr === pr &&
-        intent.branch === branch;
-  }).sort((left, right) =>
-    Number(right.intent !== null) - Number(left.intent !== null) ||
-    compareIssues(left, right)
-  );
+        intent.branch === branch);
+  });
+}
+
+function compareQueuePriority(left: WorkRecordV1, right: WorkRecordV1): number {
+  const leftIntent = left.intent?.kind === "merge" ? left.intent : null;
+  const rightIntent = right.intent?.kind === "merge" ? right.intent : null;
+  return Number(rightIntent !== null) - Number(leftIntent !== null) ||
+    (leftIntent !== null && rightIntent !== null
+      ? leftIntent.startedAt - rightIntent.startedAt
+      : 0) ||
+    compareIssues(left, right);
+}
+
+/** Only a currently mergeable row may hold another merge or base refresh. */
+export async function privateGateQueueAhead(
+  snapshot: RepairStateSnapshotV1,
+  record: WorkRecordV1,
+  tip: GitSha,
+  deadlineReached: () => boolean,
+  verify: (peer: WorkRecordV1) => Promise<boolean>,
+): Promise<WorkRecordV1 | null> {
+  const peers = privateGateQueuePeers(snapshot, record, tip)
+    .filter((peer) =>
+      record.target.base !== tip || compareQueuePriority(peer, record) < 0
+    )
+    .sort(compareQueuePriority);
   for (const peer of peers) {
     if (deadlineReached()) break;
     try {

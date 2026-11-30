@@ -43,7 +43,10 @@ import {
   DELIVERY_QUEUE_DEFERRED_PREFIX,
   deliveryQueueDeferral,
 } from "./loop-delivery-queue.ts";
-import { checkExistingPrCustody } from "./loop-existing-pr.ts";
+import {
+  checkExistingPrCustody,
+  prepareExistingPrEffect,
+} from "./loop-existing-pr.ts";
 import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
 import { standingReviewAttempt } from "./loop-review-records.ts";
 import {
@@ -261,10 +264,8 @@ async function verifiedPrivateGatePeer(
   context: LoopContextV1,
   peer: WorkRecordV1,
 ): Promise<boolean> {
-  if (
-    peer.nextStep !== "delivery" &&
-    (peer.nextStep !== "review" || peer.wait !== null)
-  ) return false;
+  const probe = deps.github.canMergePrivateGate;
+  if (probe === undefined) return false;
   const review = await currentMergeReviewReceipt(context.snapshot, peer);
   if (review === null) return false;
   const live = await readPrivateGateSubject(deps, peer);
@@ -306,14 +307,27 @@ async function verifiedPrivateGatePeer(
     peer.repository,
   );
   if (verified.kind !== "passed") return false;
-  const { pullNumber } = live.subject;
-  return intent === null ||
-    intent.key === mergeIntentKey(pullNumber, live.subject.head) ||
-    intent.key === privateGateMergeIntentKey(
-        pullNumber,
-        live.subject.head,
-        privateGateReceiptReference(verified.receipt),
-      );
+  const { pullNumber, head: expectedHead, base: expectedBase } = live.subject;
+  const reference = privateGateReceiptReference(verified.receipt);
+  if (
+    intent !== null &&
+    intent.key !== mergeIntentKey(pullNumber, expectedHead) &&
+    intent.key !==
+      privateGateMergeIntentKey(pullNumber, expectedHead, reference)
+  ) return false;
+  const custody = await prepareExistingPrEffect(deps, context, peer, {
+    operation: "merge",
+  });
+  return custody.ok && await probe.call(deps.github, {
+    pullRequestNumber: pullNumber,
+    expectedHead,
+    expectedBase,
+    review,
+  }, {
+    workId: peer.id,
+    tree: verified.receipt.request.binding.tree,
+    reference,
+  }, custody.value);
 }
 
 async function privateGateDeliveryOrder(
@@ -341,6 +355,20 @@ async function privateGateDeliveryOrder(
     kind: "deferred",
     detail: `${DELIVERY_QUEUE_DEFERRED_PREFIX}${ahead.id} goes first`,
   };
+}
+
+export function deliveryRefreshQueueDeferral(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  observedBase: GitSha,
+): Promise<StepResultV1 | null> {
+  const gate = deps.github.privateGate;
+  return gate === undefined
+    ? Promise.resolve(
+      deliveryQueueDeferral(deps, context, record, observedBase),
+    )
+    : privateGateDeliveryOrder(gate, deps, context, record, observedBase);
 }
 
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */
@@ -393,7 +421,7 @@ export async function gateReviewedDelivery(
       const refresh = deps.github.prepareBaseRefresh === undefined
         ? null
         : await ensureBaseRefreshIntent(deps, context, record, (tip) =>
-          Promise.resolve(deliveryQueueDeferral(deps, context, record, tip)));
+          privateGateDeliveryOrder(gate, deps, context, record, tip));
       return refresh === null ? wait("base moved") : step(refresh);
     }
   }

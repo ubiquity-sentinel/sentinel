@@ -43,12 +43,52 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
   // mergePullRequest
   // -------------------------------------------------------------------------
 
-  async mergePullRequest(
+  mergePullRequest(
     request: MergeRequestV1,
     execution?: SelfMergeExecutionV1,
     takeover?: TakeoverEffectAuthorization,
     privateGateProof?: PrivateGateMergeProofV1,
   ): Promise<PortResultV1<MergeOutcomeV1>> {
+    return this.runMerge(request, execution, takeover, privateGateProof, false);
+  }
+
+  async canMergePrivateGate(
+    request: MergeRequestV1,
+    proof: PrivateGateMergeProofV1,
+    takeover?: TakeoverEffectAuthorization,
+  ): Promise<boolean> {
+    if (this.privateGate === undefined) return false;
+    const result = await this.runMerge(
+      request,
+      undefined,
+      takeover,
+      proof,
+      true,
+    );
+    return result.ok && result.value.outcome === "ready";
+  }
+
+  private runMerge(
+    request: MergeRequestV1,
+    execution: SelfMergeExecutionV1 | undefined,
+    takeover: TakeoverEffectAuthorization | undefined,
+    privateGateProof: PrivateGateMergeProofV1 | undefined,
+    probeOnly: false,
+  ): Promise<PortResultV1<MergeOutcomeV1>>;
+  private runMerge(
+    request: MergeRequestV1,
+    execution: undefined,
+    takeover: TakeoverEffectAuthorization | undefined,
+    privateGateProof: PrivateGateMergeProofV1,
+    probeOnly: true,
+  ): Promise<PortResultV1<MergeOutcomeV1 | { outcome: "ready" }>>;
+  private async runMerge(
+    request: MergeRequestV1,
+    execution: SelfMergeExecutionV1 | undefined,
+    takeover: TakeoverEffectAuthorization | undefined,
+    privateGateProof: PrivateGateMergeProofV1 | undefined,
+    probeOnly: boolean,
+  ): Promise<PortResultV1<MergeOutcomeV1 | { outcome: "ready" }>> {
     // 1. Strict parse against the trusted adapter policy: the request can
     // never name another repository or select the trusted reviewer.
     const parsed = tryParse(
@@ -66,6 +106,9 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     // Select the lane once for this operation. A caller's proof cannot supply
     // the gate port or change an ordinary merge.
     const privateGate = this.privateGate;
+    if (probeOnly && privateGate === undefined) {
+      return blocked("checks_pending", null);
+    }
     const gateProof = privateGate === undefined ? undefined : privateGateProof;
     const queueInput = {
       operation: "merge" as const,
@@ -113,6 +156,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       return portError("not_found", "pull request not found");
     }
     if (pull.value.state === "merged") {
+      if (probeOnly) return blocked("conflict", pull.value.head);
       if (pull.value.head !== merge.expectedHead) {
         return blocked("head_mismatch", null);
       }
@@ -367,6 +411,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     if (tip.value === null || tip.value.sha !== merge.expectedBase) {
       return blocked("base_mismatch", pull.value.head);
     }
+    if (probeOnly) return portOk({ outcome: "ready" });
     const merged = await this.client.mergePull(
       merge.pullRequestNumber,
       merge.expectedHead,

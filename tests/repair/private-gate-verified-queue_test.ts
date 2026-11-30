@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
-import { portOk } from "../../src/contracts/ports.ts";
+import { type MergeRequestV1, portOk } from "../../src/contracts/ports.ts";
 import {
   type PrivateGateBindingV1,
   type PrivateGateDecisionV1,
@@ -13,7 +13,11 @@ import {
 import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
 import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
-import { reviewOperationKey, reviewReceiptId } from "../../src/repair/keys.ts";
+import {
+  mergeIntentKey,
+  reviewOperationKey,
+  reviewReceiptId,
+} from "../../src/repair/keys.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import { SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
 import { check } from "./ci-first-rig.ts";
@@ -112,13 +116,16 @@ async function fixture(options: {
   lowReview?: boolean;
   lowFailedCheck?: boolean;
   lowIssue?: "edited" | "opted_out";
+  unapproved?: number;
+  intents?: Record<number, number>;
+  highBase?: GitSha;
   gateOutcome?: (issue: number, mode: "advance" | "verify") => GateOutcome;
 } = {}) {
   const queue = await queueRig(2, {
     repository: REPOSITORY,
     reviewer: APP,
     reviews: [
-      await reviewed(HIGH),
+      await reviewed(HIGH, options.highBase),
       ...(options.lowReview === false
         ? []
         : [await reviewed(LOW, options.lowBase)]),
@@ -131,11 +138,26 @@ async function fixture(options: {
           ...row.target,
           base: row.related.issueNumber === LOW
             ? options.lowBase ?? SHA1
-            : SHA1,
+            : options.highBase ?? SHA1,
         },
         createdAt: row.related.issueNumber === HIGH ? T0 - 4_000 : T0 - 2_000,
         updatedAt: row.related.issueNumber === HIGH ? T0 - 1_000 : T0,
         counters: { ...row.counters, reviewRounds: 1 },
+        intent: options.intents?.[row.related.issueNumber!] === undefined
+          ? null
+          : {
+            kind: "merge",
+            key: mergeIntentKey(row.target.pr!, row.target.head!),
+            startedAt: options.intents[row.related.issueNumber!],
+            branch: row.target.branch,
+            pr: row.target.pr,
+            expectedHead: row.target.head,
+            observedBase: row.related.issueNumber === LOW
+              ? options.lowBase ?? SHA1
+              : options.highBase ?? SHA1,
+            requestId: `review-${row.related.issueNumber}`,
+            resultId: `result-${row.related.issueNumber}`,
+          },
       })),
   });
   const { github } = queue;
@@ -211,6 +233,10 @@ async function fixture(options: {
     const read = github.readPullRequest.bind(github);
     Object.assign(github, {
       publicationIdentity: APP,
+      canMergePrivateGate: (request: MergeRequestV1) =>
+        Promise.resolve(
+          request.pullRequestNumber !== pullNumber(options.unapproved ?? 0),
+        ),
       readPullRequest: async (number: number) => {
         const pull = await read(number);
         if (!pull.ok || pull.value === null) return pull;
@@ -227,6 +253,16 @@ async function fixture(options: {
   Object.assign(github, {
     readCommitTree: () => Promise.resolve(portOk(SHA3)),
     mergePullRequest: async (request: Parameters<typeof merge>[0]) => {
+      if (
+        options.unapproved !== undefined &&
+        request.pullRequestNumber === pullNumber(options.unapproved)
+      ) {
+        return portOk({
+          outcome: "blocked" as const,
+          reason: "review_required" as const,
+          head: request.expectedHead,
+        });
+      }
       callsAtMerge.push([...calls]);
       const base = github.remoteBase;
       const result = await merge(request);
@@ -274,11 +310,12 @@ Deno.test("private gate repair cycle elects the lowest verified issue despite ol
   assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
 });
 
-Deno.test("private gate launcher arms the lowest verified issue despite snapshot and creation order", async () => {
+Deno.test("private gate launcher leaves potentially contested merge intents for the native election", async () => {
   const rig = await fixture();
   const before = await rig.snapshot();
   const actions = await rig.launcher();
-  assert.deepEqual(mergeIntentOwners(rig.writes), [LOW], actions.join("\n"));
+  assert.deepEqual(mergeIntentOwners(rig.writes), [], actions.join("\n"));
+  assert.match(actions.join("\n"), /private_gate_runtime_election/);
   assert.deepEqual(rig.github.launcherMerges, []);
   assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
   assert.ok(rig.calls.length > 0);
@@ -329,12 +366,14 @@ Deno.test("private gate repair and launcher let the verified issue pass each fau
       );
       const launcher = await fixture(options);
       const actions = await launcher.launcher();
-      assert.deepEqual(
-        mergeIntentOwners(launcher.writes),
-        [HIGH],
+      const owners = mergeIntentOwners(launcher.writes);
+      assert.ok(
+        owners.length <= 1 && owners.every((issue) => issue === HIGH),
         actions.join("\n"),
       );
       assert.ok(launcher.calls.every(({ mode }) => mode === "verify"));
+      await launcher.runtime();
+      assert.deepEqual(launcher.github.merged, [pullNumber(HIGH)]);
       assert.deepEqual(launcher.github.launcherMerges, []);
     });
   }
@@ -361,16 +400,58 @@ Deno.test("private gate runtime repeats the election before persisting intent", 
 Deno.test("private gate already-armed merge reconciles ahead of a newly verified lower issue", async () => {
   let ready = false;
   const rig = await fixture({
+    intents: { [HIGH]: T0 - 10_000 },
     gateOutcome: (issue) => issue === LOW && !ready ? "waiting" : "passed",
   });
   const before = await rig.snapshot();
   await rig.launcher();
-  assert.deepEqual(mergeIntentOwners(rig.writes), [HIGH]);
+  assert.equal(
+    (await rig.snapshot()).work.find((work) =>
+      work.related.issueNumber === HIGH
+    )?.intent?.kind,
+    "merge",
+  );
   ready = true;
   await rig.launcher();
-  assert.deepEqual(mergeIntentOwners(rig.writes), [HIGH]);
+  assert.equal(
+    (await rig.snapshot()).work.find((work) => work.related.issueNumber === LOW)
+      ?.intent,
+    null,
+  );
   await rig.runtime();
   assert.deepEqual(rig.github.merged, [pullNumber(HIGH)]);
   assert.equal(rig.landings[0]?.pullNumber, pullNumber(HIGH));
   assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+});
+
+Deno.test("an older merge intent lacking approval cannot hold an eligible peer", async () => {
+  const rig = await fixture({
+    intents: { [LOW]: T0 - 10_000 },
+    unapproved: LOW,
+  });
+  await rig.runtime();
+  assert.deepEqual(rig.github.merged, [pullNumber(HIGH)]);
+});
+
+Deno.test("two eligible saved intents elect the older attempt before issue or state order", async () => {
+  const rig = await fixture({
+    intents: { [LOW]: T0 - 10_000, [HIGH]: T0 - 5_000 },
+  });
+  await rig.runtime();
+  assert.deepEqual(rig.github.merged, [pullNumber(LOW)]);
+});
+
+Deno.test("an on-tip intent without approval does not hold the enrolled refresh queue", async () => {
+  const rig = await fixture({
+    highBase: SHA2,
+    intents: { [LOW]: T0 - 10_000 },
+    unapproved: LOW,
+  });
+  await rig.runtime();
+  const high = (await rig.snapshot()).work.find((work) =>
+    work.related.issueNumber === HIGH
+  );
+  assert.ok(
+    high?.intent?.kind === "base_refresh" || high?.target.base === SHA1,
+  );
 });
