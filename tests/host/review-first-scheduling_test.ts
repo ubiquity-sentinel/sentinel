@@ -37,6 +37,7 @@ import {
   delegatedRecordsV1,
   repairFanoutPlanDigestV1,
 } from "../../src/repair/repair-fanout-plan.ts";
+import { classifyReviewFirstMigration } from "../../src/repair/review-first-migration-classification.ts";
 import { isEligible } from "../../src/repair/selection.ts";
 import { isEligible as priorIsEligible } from "../fixtures/review-first-prior-selection.ts";
 import {
@@ -388,77 +389,169 @@ Deno.test("review-first scheduling: work acknowledged by the prior controller re
   const old = priorAcknowledgement(pending, candidate);
   const charge = submittedReservation(old);
 
-  for (const published of [false, true]) {
-    await t.step(
-      published ? "published PR migrates" : "unpublished successor is held",
-      async () => {
-        const head = published ? SHA3 : SHA2;
-        const row = {
-          ...old,
-          target: {
-            ...old.target,
-            candidateState: { preserved: candidate, publishedHead: head },
-          },
-        };
-        const state = stateWith([row], [charge]);
-        assert.equal(isIssueCandidateMode(row), false);
-        assert.equal(isReviewFirstMigrated(row), false);
-        assert.deepEqual(row.evidence, pending.evidence);
-        assert.equal(priorIsEligible(row, state.repair!, NOW), true);
-        const branch = candidateBranch(TASK);
-        const github = Object.assign(
-          new FakeGithub({
-            issues: [{ number: 1, title: "Keep the display title consistent" }],
-            candidateLifecycle: {
-              refs: {
-                [BASE_REF]: SHA1,
-                [`refs/heads/${branch}`]: head,
-                [candidate.ref]: SHA3,
-              },
-              pullRequests: [{
-                ...exactOpenPr(PR, head, branch),
-                author: APP,
-                body: "Resolves #1",
-              }],
-            },
-          }),
-          {
-            publicationIdentity: APP,
-            issueCandidateReview: {
-              restore: () => Promise.resolve(portOk(undefined)),
-              run: () => assert.fail("adoption cannot start candidate review"),
-              recover: () => assert.fail("adoption cannot recover a review"),
-              publish: () => assert.fail("adoption cannot publish a review"),
-            },
-          },
-        );
-        const result = await runRepairCycle(
-          cycleDeps(state, github, new FakeClock(NOW)),
-          {
-            deadline: NOW + 60 * 60_000,
-            stepLimit: 1,
-          },
-        );
-        assert.equal(result.status, "step_limit", JSON.stringify(result));
-        const current = state.repair!.work[0];
-        assert.equal(current.target.pr, PR);
-        assert.deepEqual(
-          current.target.candidateState,
-          row.target.candidateState,
-        );
-        assert.deepEqual(state.repair!.reservations, [charge]);
-        assert.deepEqual(github.pushes, []);
-        assert.equal(github.calls.includes("createPr"), false);
-        assert.equal(github.calls.includes("requestReview"), false);
-        if (published) {
-          assert.ok(bypassLegacyReviewFirstCi(current, state.repair!));
-          assert.equal(current.wait, null);
-        } else {
-          assert.ok(isIssueCandidateMode(current));
-          assert.ok(isIssueCandidateHeld(current));
-          assert.equal(current.wait?.reason, "manual");
-        }
+  for (
+    const { name, head, wait, stage } of [
+      {
+        name: "unpublished successor is held",
+        head: SHA2,
+        wait: null,
+        stage: "candidate",
       },
-    );
+      {
+        name: "published PR waiting for CI migrates",
+        head: SHA3,
+        wait: { reason: "ci_pending", since: T0, until: NOW - 1 },
+        stage: "migration",
+      },
+      {
+        name: "published PR without a legacy wait reaches ordinary CI",
+        head: SHA3,
+        wait: null,
+        stage: "ordinary",
+      },
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const row = {
+        ...old,
+        wait,
+        target: {
+          ...old.target,
+          candidateState: { preserved: candidate, publishedHead: head },
+        },
+      };
+      const state = stateWith([row], [charge]);
+      assert.equal(isIssueCandidateMode(row), false);
+      assert.equal(isReviewFirstMigrated(row), false);
+      assert.deepEqual(row.evidence, pending.evidence);
+      assert.equal(priorIsEligible(row, state.repair!, NOW), true);
+      const branch = candidateBranch(TASK);
+      const github = Object.assign(
+        new FakeGithub({
+          issues: [{ number: 1, title: "Keep the display title consistent" }],
+          checks: [],
+          candidateLifecycle: {
+            prepareBaseRefresh: () =>
+              assert.fail("the exact live base did not move"),
+            refs: {
+              [BASE_REF]: SHA1,
+              [`refs/heads/${branch}`]: head,
+              [candidate.ref]: SHA3,
+            },
+            pullRequests: [{
+              ...exactOpenPr(PR, head, branch),
+              author: APP,
+              body: "Resolves #1",
+            }],
+          },
+        }),
+        {
+          publicationIdentity: APP,
+          issueCandidateReview: {
+            restore: () => Promise.resolve(portOk(undefined)),
+            run: () => assert.fail("adoption cannot start candidate review"),
+            recover: () => assert.fail("adoption cannot recover a review"),
+            publish: () => assert.fail("adoption cannot publish a review"),
+          },
+        },
+      );
+      const stepped: string[] = [];
+      const result = await runRepairCycle(
+        cycleDeps(state, github, new FakeClock(NOW)),
+        {
+          deadline: NOW + 60 * 60_000,
+          stepLimit: 1,
+          onStep: (id) => stepped.push(id),
+        },
+      );
+      assert.equal(result.status, "step_limit", JSON.stringify(result));
+      const current = state.repair!.work[0];
+      assert.equal(current.target.pr, PR);
+      assert.deepEqual(
+        current.target.candidateState,
+        row.target.candidateState,
+      );
+      assert.deepEqual(state.repair!.reservations, [charge]);
+      assert.deepEqual(github.pushes, []);
+      assert.equal(github.calls.includes("createPr"), false);
+      assert.equal(github.calls.includes("requestReview"), false);
+      if (stage === "migration") {
+        assert.deepEqual(stepped, []);
+        assert.ok(bypassLegacyReviewFirstCi(current, state.repair!));
+        assert.equal(current.wait, null);
+      } else if (stage === "candidate") {
+        assert.deepEqual(stepped, []);
+        assert.ok(isIssueCandidateMode(current));
+        assert.ok(isIssueCandidateHeld(current));
+        assert.equal(current.wait?.reason, "manual");
+      } else {
+        assert.deepEqual(stepped, [TASK]);
+        assert.equal(isReviewFirstMigrated(current), false);
+        assert.equal(bypassLegacyReviewFirstCi(current, state.repair!), false);
+        assert.equal(current.wait?.reason, "ci_pending");
+      }
+    });
+  }
+});
+
+Deno.test("review-first scheduling: prior review history with an ambiguous publication stays ordinary", async (t) => {
+  const candidate = await candidateFor(
+    TASK,
+    SHA1,
+    SHA3,
+    CANDIDATE_OPERATION_KEY,
+  );
+  const prior = (head: GitSha | null, pr: number | null) =>
+    priorAcknowledgement(pendingRecord(candidate, head, pr), candidate);
+  const published = prior(SHA3, null);
+  const orphanUncertain = prior(null, null);
+  const successor = prior(SHA2, PR);
+  const knownCompletion = {
+    kind: "review_receipt" as const,
+    ref: "artifact:issue-review-first/v1/bound/" +
+      ["a".repeat(64), "b".repeat(64), PR].join("/"),
+  };
+  const boundReviewed: WorkRecordV1 = {
+    ...published,
+    evidence: [...published.evidence, knownCompletion],
+  };
+  const counted = (record: WorkRecordV1): WorkRecordV1 => ({
+    ...record,
+    counters: { ...record.counters, reviewRounds: 1 },
+  });
+  for (
+    const [name, record, decision, reason] of [
+      [
+        "published head with a missing PR number",
+        counted(published),
+        "leave",
+        "already_reviewed",
+      ],
+      [
+        "missing published head with prior review rounds",
+        counted(orphanUncertain),
+        "leave",
+        "already_reviewed",
+      ],
+      [
+        "bound review evidence without a counted round",
+        boundReviewed,
+        "leave",
+        "already_reviewed",
+      ],
+      [
+        "exact acknowledgment for a different preserved successor",
+        counted(successor),
+        "migrate",
+        "preserved_unpublished",
+      ],
+    ] as const
+  ) {
+    await t.step(name, () => {
+      assert.deepEqual(classifyReviewFirstMigration(record), {
+        decision,
+        reason,
+      });
+    });
   }
 });

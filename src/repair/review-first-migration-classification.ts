@@ -104,20 +104,24 @@ export function classifyReviewFirstMigration(
   }
 
   const descriptor = target.candidateState?.preserved;
-  if (
-    nextStep === "work" && intent === null &&
+  const preservedWork = nextStep === "work" && intent === null &&
     (wait === null || (wait.reason === "unavailable" && wait.until !== null)) &&
-    descriptor?.head === target.head && descriptor.base === target.base &&
-    (target.pr === null ||
-      (target.candidateState?.publishedHead != null &&
-        target.candidateState.publishedHead !== target.head &&
-        hasPreservedIssueCandidateMarker(record)))
+    descriptor?.head === target.head && descriptor.base === target.base;
+  const publishedHead = target.candidateState?.publishedHead;
+  // A numbered publication with a different predecessor and the exact
+  // preservation marker proves a successor independently of prior reviews.
+  if (
+    preservedWork && target.pr !== null && publishedHead != null &&
+    publishedHead !== target.head && hasPreservedIssueCandidateMarker(record)
   ) return { decision: "migrate", reason: "preserved_unpublished" };
 
   if (
     record.counters.reviewRounds > 0 || hasBoundIssueCandidateReview(record)
   ) {
     return { decision: "leave", reason: "already_reviewed" };
+  }
+  if (preservedWork && target.pr === null) {
+    return { decision: "migrate", reason: "preserved_unpublished" };
   }
   if (intent !== null) {
     return nextStep === "work" && wait?.reason === "unavailable" &&
