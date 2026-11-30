@@ -89,6 +89,8 @@ export interface GitHubPort {
   /** Historical publisher for observation of an already numbered issue PR only. */
   readonly priorIssuePublicationIdentity?: string;
   issueCandidateReview?: IssueCandidateReviewPortV1;
+  /** Holds this target's review checkout across ordinary or base-only admission. */
+  tryAcquireOrdinaryReviewCheckout?(): Disposable | null;
   /** Trusted issue-bound existing-PR capability; never available to model workers. */
   readonly existingPrTakeover?: ExistingPrTakeoverPort;
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */

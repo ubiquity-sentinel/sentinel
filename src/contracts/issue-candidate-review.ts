@@ -411,7 +411,17 @@ export interface IssueCandidateReviewStoreV1 {
   ): Promise<PortResultV1<"applied" | "duplicate" | "conflict" | "ambiguous">>;
 }
 
+export interface IssueCandidateReviewCheckoutV1 {
+  /** Submit on this checkout and transfer its ownership to the native operation. */
+  submit(
+    input: Parameters<IssueCandidateReviewPortV1["run"]>[0],
+  ): Promise<PortResultV1<"submitted" | "pending">>;
+  /** Releases an unused checkout. A submitted operation releases it on settlement. */
+  release(): void;
+}
+
 export interface IssueCandidateReviewPortV1 {
+  acquireCheckout?(): PortResultV1<IssueCandidateReviewCheckoutV1>;
   /** Hosted starts return through the verified owner's existing completion and drain lifecycle. */
   submit?(
     input: Parameters<IssueCandidateReviewPortV1["run"]>[0],
