@@ -147,7 +147,6 @@ async function* advanceSerialPass(
   const baseReviewAttempted = new Set<string>();
   const migrationAttempted = new Set<string>();
   const reconciledCharges = new Set<string>();
-  const migrationFallthrough = new Set<string>();
 
   // One run-local attempt per task and legacy-loss phase: a phase is never
   // proved twice in the same run, even after a state reload.
@@ -336,8 +335,6 @@ async function* advanceSerialPass(
         } else if (migrated?.kind === "deferred") {
           deferred.add(row.id);
           orphanAttempted.add(row.id);
-        } else if (migrated === null) {
-          migrationFallthrough.add(row.id);
         }
         continue;
       }
@@ -388,7 +385,6 @@ async function* advanceSerialPass(
       deps,
       context,
       orphanAttempted,
-      migrationFallthrough,
     );
     if (orphan !== null) {
       if (orphan.kind === "state_error") {

@@ -222,6 +222,7 @@ export async function setup(
     ref,
     github,
     state,
+    clock,
     deps,
     model,
     context,

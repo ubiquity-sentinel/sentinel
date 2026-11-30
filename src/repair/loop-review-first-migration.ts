@@ -13,6 +13,7 @@ import {
 } from "./issue-candidate-markers.ts";
 import { candidateBranch } from "./keys.ts";
 import { checkGithubCooldown } from "./loop-bounds.ts";
+import { matchesIssuePullPublication } from "./loop-candidate-review-publication.ts";
 import { checkExistingPrCustody } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 import {
@@ -127,26 +128,6 @@ function noteObservation(
   };
 }
 
-function exactPull(
-  record: WorkRecordV1,
-  pull: GitHubPullRequestV1,
-  expectedPr: number | null,
-  branch: string,
-  baseBranch: string,
-  publicationIdentity: string | undefined,
-  priorIssuePublicationIdentity: string | undefined,
-  takeover: boolean,
-): boolean {
-  return (expectedPr === null || pull.number === expectedPr) &&
-    pull.headRef === branch && pull.baseRef === baseBranch &&
-    (takeover ||
-      (publicationIdentity !== undefined &&
-        (pull.author === publicationIdentity ||
-          (record.target.pr === pull.number &&
-            pull.author === priorIssuePublicationIdentity)) &&
-        pull.body === `Resolves #${record.related.issueNumber}`));
-}
-
 function hasExistingOperation(
   context: LoopContextV1,
   record: WorkRecordV1,
@@ -240,6 +221,9 @@ export async function migrateReviewFirstRecord(
   const { branch, head, pr, candidateState } = record.target;
   if (config === null || branch === null || head === null) return null;
   const takeover = hasTakeoverCustody(record);
+  if (takeover && pr === null) {
+    return deferred("legacy pull request takeover identity unavailable");
+  }
   if (!takeover && branch !== candidateBranch(record.id)) return null;
   if (!takeover && deps.github.publicationIdentity === undefined) {
     return deferred("legacy review publication authority unavailable");
@@ -278,17 +262,12 @@ export async function migrateReviewFirstRecord(
     savedPredecessor !== head && pull.head === savedPredecessor &&
     (intent?.kind === "push" || acknowledgedIssueCandidate(context, record));
   if (pull !== null) {
+    const matchesPublication = takeover
+      ? pull.headRef === branch && pull.baseRef === config.baseBranch
+      : matchesIssuePullPublication(deps, record, config, pull);
     if (
-      !exactPull(
-        record,
-        pull,
-        expectedPr ?? lookup.value?.number ?? null,
-        branch,
-        config.baseBranch,
-        deps.github.publicationIdentity,
-        deps.github.priorIssuePublicationIdentity,
-        takeover,
-      ) ||
+      pull.number !== (expectedPr ?? lookup.value?.number) ||
+      !matchesPublication ||
       ((pull.state !== "merged" || expectedPr === null) &&
         pull.head !== head && !unpublishedSuccessor)
     ) return deferred("legacy pull request identity drift");

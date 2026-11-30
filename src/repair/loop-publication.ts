@@ -606,7 +606,10 @@ export async function reconcilePublishIntent(
           ),
         );
       }
-      if (isIssueCandidateMode(record)) {
+      if (
+        isIssueCandidateMode(record) ||
+        (issueReviewFirstEnabled(deps) && needsReviewFirstMigration(record))
+      ) {
         // The head-ref listing may omit terminal metadata. Adopt only after
         // reading the exact numbered PR, including a close or human merge.
         const exact = await deps.github.readPullRequest(pull.number);
@@ -743,26 +746,22 @@ export async function reconcilePublishIntent(
 
 /**
  * Attach an existing live PR to a record that has a durable publication intent
- * naming its deterministic branch but no persisted `target.pr` yet. The PR is
- * adopted only when it is OPEN, its head is the record's exact candidate
- * head, and its base is the configured base branch; a foreign or divergent PR
- * is never adopted. This runs before ranking, so discovery precedes selection
- * (issue-141 / PR 433).
+ * naming its branch but no persisted `target.pr` yet. Discovery of an open PR
+ * on the exact candidate head and configured base precedes ranking
+ * (issue-141 / PR 433). The migration pass owns observation of its selected
+ * rows, including their publication retry deadlines.
  */
 export async function reconcileOrphanPublication(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   attempted: Set<string>,
-  migrationFallthrough?: ReadonlySet<string>,
 ): Promise<StepResultV1 | null> {
   for (const record of context.snapshot.work) {
     if (record.nextStep !== "work") continue;
     if (record.target.pr !== null) continue;
     if (
       isIssueCandidateMode(record) ||
-      (issueReviewFirstEnabled(deps) &&
-        (needsReviewFirstMigration(record) &&
-          !migrationFallthrough?.has(record.id)))
+      (issueReviewFirstEnabled(deps) && needsReviewFirstMigration(record))
     ) continue;
     if (!hasPublishedIdentity(record)) continue;
     const branch = record.target.branch;

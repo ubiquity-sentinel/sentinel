@@ -64,6 +64,24 @@ import type {
 import { reviewAuthorizesMerge } from "./review-gate.ts";
 import { advanceToDelivery, clearIntent, markBlocked } from "./transitions.ts";
 
+export function matchesIssuePullPublication(
+  deps: RepairCycleDepsV1,
+  record: WorkRecordV1,
+  config: RepositoryConfigV1,
+  pull: GitHubPullRequestV1,
+): boolean {
+  return candidatePullAuthorMatches(
+    pull.author,
+    deps.github.publicationIdentity,
+    deps.github.priorIssuePublicationIdentity,
+    record.target.pr === pull.number,
+  ) &&
+    pull.body === `Resolves #${record.related.issueNumber}` &&
+    pull.headRef === record.target.branch &&
+    pull.baseRef === config.baseBranch &&
+    (record.target.pr === null || record.target.pr === pull.number);
+}
+
 export function isOwnCandidatePull(
   deps: RepairCycleDepsV1,
   record: WorkRecordV1,
@@ -71,16 +89,7 @@ export function isOwnCandidatePull(
   pull: GitHubPullRequestV1,
 ): boolean {
   return pull.number !== record.target.retiredOwnPr &&
-    candidatePullAuthorMatches(
-      pull.author,
-      deps.github.publicationIdentity,
-      deps.github.priorIssuePublicationIdentity,
-      record.target.pr === pull.number,
-    ) &&
-    pull.body === `Resolves #${record.related.issueNumber}` &&
-    pull.headRef === record.target.branch &&
-    pull.baseRef === config.baseBranch &&
-    (record.target.pr === null || record.target.pr === pull.number);
+    matchesIssuePullPublication(deps, record, config, pull);
 }
 
 export async function observeCandidatePull(
