@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { asWorkItemId } from "../../src/contracts/brands.ts";
+import { asWorkItemId, type GitSha } from "../../src/contracts/brands.ts";
 import { canonicalStringifySha256 } from "../../src/contracts/canonical.ts";
 import {
   type IssueCandidateBoundV1,
@@ -38,6 +38,10 @@ import {
   testGitEnv,
   workRecord,
 } from "./helpers.ts";
+
+const WORKSPACE = decodeURIComponent(
+  new URL("../../", import.meta.url).pathname,
+);
 
 async function reviewRows(repository: RepositoryIdentityV1 = REPO) {
   const binding = {
@@ -135,17 +139,28 @@ interface Fixture {
   candidate: GitIssueCandidateReviewStore;
   makeStore(runner?: GitRunnerV1): GitIssueCandidateReviewStore;
   runner: GitRunnerV1;
+  root: string;
+  remoteUrl: string;
+  git(...args: string[]): Promise<string>;
   readSidecarHead(): Promise<string>;
 }
 
 async function withFixture(use: (fixture: Fixture) => Promise<void>) {
-  const root = await Deno.makeTempDir({ prefix: "issue-candidate-review-" });
+  const root = await Deno.makeTempDir({
+    dir: WORKSPACE,
+    prefix: "issue-candidate-review-",
+  });
   try {
     const gitHome = `${root}/git-home`;
     await Deno.mkdir(gitHome);
     const env = testGitEnv(gitHome);
     const { remoteUrl } = await makeRemoteCtx(root, env);
     const runner = new DenoGitRunner(gitHome);
+    const git = async (...args: string[]) => {
+      const result = await gitRun(root, args, env);
+      assert(result.ok, result.stderr);
+      return result.stdout;
+    };
     const makeStore = (input: GitRunnerV1 = runner) =>
       new GitIssueCandidateReviewStore({
         remoteUrl,
@@ -162,15 +177,11 @@ async function withFixture(use: (fixture: Fixture) => Promise<void>) {
       candidate: makeStore(),
       makeStore,
       runner,
-      async readSidecarHead() {
-        const result = await gitRun(
-          root,
-          ["ls-remote", remoteUrl, ISSUE_CANDIDATE_REVIEW_REF],
-          env,
-        );
-        assert(result.ok);
-        return result.stdout;
-      },
+      root,
+      remoteUrl,
+      git,
+      readSidecarHead: () =>
+        git("ls-remote", remoteUrl, ISSUE_CANDIDATE_REVIEW_REF),
     });
   } finally {
     await Deno.remove(root, { recursive: true });
@@ -315,46 +326,100 @@ Deno.test("issue review running has one CAS winner and reconciles a lost push re
   });
 });
 
-// Hashes of the unchanged production Git reader/writer surfaces at the
-// public rollback revision 93978391c8ca0f299e23411d85466b8f79eb94fc. This
-// control still runs when CI has no history behind the checked-out commit.
-const PRIOR_STATE_SOURCE = {
-  "src/state/mod.ts":
-    "168ea63d3a60da419ecb8b5d81683fcd2c817a1d6a3f4dddaf497cc238991dd4",
-  "src/state/state-git.ts":
-    "6a5c7e8564b37226dfb3bf23db4c0a550a3af468f694479623a7148b7c1df936",
-  "src/state/state-codec.ts":
-    "4b29d3eaeddd918a9ae23e51325638bc6bcc4e71a9d9ca9c31dbbcb7206691f8",
-  "src/state/state-records.ts":
-    "cd0da129be1c0de03a50acda48466a34d10c8673cc565ea289729f67fa4e3321",
-  "src/state/state-record-parse.ts":
-    "3d4e7a70a0cb4214367e7169add3696051fb7b5861ce0c8513c176b65887164c",
-  "src/state/state-repair-tier-layout.ts":
-    "32e0b946cdd39ee73b7a0bae9dc8b6d4f12d7c89cd3f0172ecc6316adc5ebd2c",
-  "src/contracts/state-snapshots.ts":
-    "cdb1f072abcfeba21f3fef956af1c372e8909fce7c6c59e9618f08e305cece02",
-  "src/contracts/work-record.ts":
-    "64779576625c8a7e22d035359df447d9455147a7f849cdcb0e69e67baacf5669",
-  "src/contracts/work-record-target.ts":
-    "89e572aeadc7c47e962cc1955cc2608bd025c98526e434084df97ad80a62661c",
-  "src/contracts/work-record-intent.ts":
-    "f5aeca4945447f9b6bbcf9e0d2af37fff275b2f0d55b4bd0a1ca80c9c21ac30f",
-  "src/contracts/review-receipt.ts":
-    "b181c60aff0b2ef41d35f49138f4347b33162f62986887a990927be9aaa1f637",
-  "src/repair/base-satisfaction-marker.ts":
-    "cd24072142bf9fd80b529ccd4d5796be0f6418964c2f9372cc13e6ca537c9adb",
-};
+const PRIOR_RUNTIME = "93978391c8ca0f299e23411d85466b8f79eb94fc";
+const PRIOR_REPAIR_STATE_REF = "refs/heads/sentinel-state/repair";
 
-Deno.test("prior repair reader and writer preserve candidate hold, old accounting, and the separate review ref", async () => {
-  for (const [path, expected] of Object.entries(PRIOR_STATE_SOURCE)) {
-    assert.equal(
-      await sha256Hex(
-        await Deno.readTextFile(new URL(`../../${path}`, import.meta.url)),
-      ),
-      expected,
-      `prior runtime source ${path}`,
+/** Feed the raw Git rows to the frozen reader, independently of current decoding. */
+async function readFrozenRepairFixture(
+  { git, remoteUrl }: Fixture,
+  head: GitSha,
+) {
+  const gitState = (...args: string[]) => git("--git-dir", remoteUrl, ...args);
+  const manifest = JSON.parse(await gitState("show", `${head}:manifest.json`));
+  assert.deepEqual(Object.keys(manifest).sort(), [
+    "kind",
+    "sequence",
+    "stateHead",
+    "updatedAt",
+    "version",
+  ]);
+  assert.equal(manifest.kind, "repair_state_manifest");
+  const groups: Record<string, unknown[]> = {
+    incidents: [],
+    evidence: [],
+    work: [],
+    reservations: [],
+    reviews: [],
+    replays: [],
+    releaseRequests: [],
+    githubCooldowns: [],
+    attemptMemory: [],
+    lessons: [],
+  };
+  const tree = await gitState("ls-tree", "-r", head);
+  for (const line of tree.trim().split("\n")) {
+    const entry = /^100644 blob [a-f0-9]{40}\t(.+)$/.exec(line);
+    assert(entry, "prior repair tree contains a non-regular record");
+    const path = entry[1];
+    if (path === "manifest.json") continue;
+    const match = /^([a-zA-Z]+)\/[a-f0-9]{64}\.json$/.exec(path);
+    assert(match, `unexpected prior repair state path ${path}`);
+    (groups[match[1]] ??= []).push(
+      JSON.parse(await gitState("show", `${head}:${path}`)),
     );
   }
+  return parsePriorSnapshot({
+    ...manifest,
+    ...groups,
+    kind: "repair_state_snapshot",
+  });
+}
+
+/** Exercise the unchanged prior controller whenever its Git object is local. */
+async function archivePriorRuntime({ root, runner, remoteUrl }: Fixture) {
+  const env = { GIT_NO_LAZY_FETCH: "1" };
+  const present = await runner.runGit(
+    ["cat-file", "-e", `${PRIOR_RUNTIME}^{commit}`],
+    { cwd: WORKSPACE, env },
+  );
+  if (!present.ok) return null;
+  const archive = await runner.runGit(
+    ["archive", "--format=tar", PRIOR_RUNTIME, "src"],
+    { cwd: WORKSPACE, env, rawOutput: true },
+  );
+  assert(archive.ok && archive.stdoutBytes);
+  const dir = `${root}/prior`;
+  const tarPath = `${root}/prior.tar`;
+  await Deno.mkdir(dir);
+  await Deno.writeFile(tarPath, archive.stdoutBytes);
+  const extracted = await new Deno.Command("tar", {
+    args: ["-xf", tarPath, "-C", dir],
+    clearEnv: true,
+    stdout: "null",
+    stderr: "piped",
+  }).output();
+  assert(extracted.success, new TextDecoder().decode(extracted.stderr));
+  const [{ GitStateStore: OldGitStateStore }, { isEligible }] = await Promise
+    .all([
+      import(`${dir}/src/state/mod.ts`) as Promise<
+        typeof import("../../src/state/mod.ts")
+      >,
+      import(`${dir}/src/repair/selection.ts`) as Promise<
+        typeof import("../../src/repair/selection.ts")
+      >,
+    ]);
+  return {
+    state: new OldGitStateStore({
+      remoteUrl,
+      scratchDir: `${root}/prior-repair`,
+      role: "repair",
+      runner,
+    }),
+    isEligible,
+  };
+}
+
+Deno.test("prior repair state format and hold survive a separate review journal", async (t) => {
   const priorSelector = await Deno.readTextFile(
     new URL(
       "../fixtures/review-first-prior-selection.ts",
@@ -367,7 +432,8 @@ Deno.test("prior repair reader and writer preserve candidate hold, old accountin
     ),
     "fa9d56b7faa53cb79c9729f357baf1603a33a41bba73e0bd100ef9acea4fa496",
   );
-  await withFixture(async ({ candidate, state, readSidecarHead }) => {
+  await withFixture(async (gitFixture) => {
+    const { candidate, state, readSidecarHead } = gitFixture;
     const { key, intent, running, ready } = await reviewRows();
     for (const row of [intent, running, ready]) {
       assert.deepEqual(await candidate.append(row), {
@@ -415,32 +481,59 @@ Deno.test("prior repair reader and writer preserve candidate hold, old accountin
       reviews: [historical],
     });
     const head = appliedHead(await state.writeRepair(fixture, null));
-    const read = await state.readRepair();
-    assert(read.ok && read.value.status === "found");
-    const prior = parsePriorSnapshot(read.value.snapshot);
+    const prior = await readFrozenRepairFixture(gitFixture, head);
     assert.deepEqual(prior.work, [held]);
     assert.deepEqual(prior.reservations, [charge]);
     assert.deepEqual(prior.reviews, [historical]);
     assert(!priorEligible(prior.work[0], prior, T0 + 86_400_000));
     assert(priorEligible(unheld, prior, T0 + 86_400_000));
 
-    appliedHead(
-      await state.writeRepair({
-        ...read.value.snapshot,
-        stateHead: head,
-        sequence: 2,
-        updatedAt: T0 + 2000,
-      }, head),
-    );
-    assert.equal(await readSidecarHead(), sidecarHead);
-    const rewritten = await state.readRepair();
-    assert(rewritten.ok && rewritten.value.status === "found");
-    assert.deepEqual(rewritten.value.snapshot.work, [held]);
-    assert.deepEqual(rewritten.value.snapshot.reservations, [charge]);
-    assert.deepEqual(rewritten.value.snapshot.reviews, [historical]);
-    assert.deepEqual(await candidate.read(REPO, key, "ready"), {
-      ok: true,
-      value: ready,
+    const checkRewrite = async (writer: GitStateStore) => {
+      const read = await writer.readRepair();
+      assert(read.ok && read.value.status === "found");
+      const { snapshot, head: previous } = read.value;
+      assert.deepEqual(snapshot.work, [held]);
+      assert.deepEqual(snapshot.reservations, [charge]);
+      assert.deepEqual(snapshot.reviews, [historical]);
+      const nextHead = appliedHead(
+        await writer.writeRepair({
+          ...snapshot,
+          stateHead: previous,
+          sequence: snapshot.sequence + 1,
+          updatedAt: snapshot.updatedAt + 1000,
+        }, previous),
+      );
+      assert.equal(
+        (await gitFixture.git(
+          "ls-remote",
+          gitFixture.remoteUrl,
+          PRIOR_REPAIR_STATE_REF,
+        )).trim(),
+        `${nextHead}\t${PRIOR_REPAIR_STATE_REF}`,
+      );
+      const rewritten = await readFrozenRepairFixture(gitFixture, nextHead);
+      assert.deepEqual(rewritten.work, [held]);
+      assert.deepEqual(rewritten.reservations, [charge]);
+      assert.deepEqual(rewritten.reviews, [historical]);
+      assert.equal(await readSidecarHead(), sidecarHead);
+      assert.deepEqual(await candidate.read(REPO, key, "ready"), {
+        ok: true,
+        value: ready,
+      });
+    };
+    await t.step("repair rewrite preserves the separate Git ref", async () => {
+      await checkRewrite(state);
     });
+    const archived = await archivePriorRuntime(gitFixture);
+    if (archived !== null) {
+      await t.step(
+        `archived ${PRIOR_RUNTIME.slice(0, 12)} skips and rewrites held work`,
+        async () => {
+          assert(!archived.isEligible(held, prior, T0 + 86_400_000));
+          assert(archived.isEligible(unheld, prior, T0 + 86_400_000));
+          await checkRewrite(archived.state);
+        },
+      );
+    }
   });
 });

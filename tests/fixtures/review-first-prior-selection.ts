@@ -2,7 +2,7 @@
  * Frozen eligibility functions from src/repair/selection.ts at public
  * 93978391c8ca0f299e23411d85466b8f79eb94fc, lines 165–169 and 206–226.
  * Import paths are relative to this fixture. The rollback test checks the
- * function bytes against the prior revision and pins the imported marker check.
+ * frozen function bytes against the prior revision.
  */
 import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
