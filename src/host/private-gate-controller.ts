@@ -25,6 +25,7 @@ import type {
 } from "../contracts/private-gate.ts";
 import {
   isPrivateGateAdoptableTerminalReason,
+  PRIVATE_GATE_CANDIDATE_ABSENT,
   PRIVATE_GATE_SENDS_PER_GENERATION,
   privateGateRequestForGeneration,
 } from "../contracts/private-gate.ts";
@@ -43,6 +44,8 @@ import {
   readEarlierGateVerdict,
   readPrivateGateRuns,
 } from "./private-gate-generations.ts";
+
+import { createPrivateGateCandidateLane } from "./private-gate-candidate-lane.ts";
 
 type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1];
 type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
@@ -71,12 +74,30 @@ export function createPrivateGateController(
   deps: PrivateGateControllerDeps,
 ):
   & PrivateGateDeliveryPortV1
-  & Required<Pick<PrivateGateDeliveryPortV1, "evaluateBase">> {
+  & Required<
+    Pick<
+      PrivateGateDeliveryPortV1,
+      "evaluateBase" | "candidateOwner" | "retireCandidate"
+    >
+  > {
   return new PrivateGateController(deps);
 }
 
 class PrivateGateController implements PrivateGateDeliveryPortV1 {
-  constructor(private readonly deps: PrivateGateControllerDeps) {}
+  private readonly candidates: ReturnType<
+    typeof createPrivateGateCandidateLane
+  >;
+  constructor(private readonly deps: PrivateGateControllerDeps) {
+    this.candidates = createPrivateGateCandidateLane(deps);
+  }
+
+  candidateOwner(baseRef: string) {
+    return this.candidates.owner(baseRef);
+  }
+
+  retireCandidate(subject: PrivateGateSubjectV1) {
+    return this.candidates.retire(subject);
+  }
 
   async evaluate(
     subject: PrivateGateSubjectV1,
@@ -298,7 +319,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         const mayReuse = generation === 0 && request.binding.kind === "base";
         return mode === "advance" || mayReuse
           ? await this.openRequest(subject, plan, mode, mayReuse, closed)
-          : waiting("private gate request is absent");
+          : waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
       }
       if (!isGitSha(revision) || !sameGateValue(value.request, request)) {
         return waiting("private gate request does not match saved state");
@@ -389,10 +410,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           return previous.value;
         }
       }
-      if (mode === "verify") return waiting("private gate request is absent");
+      if (mode === "verify") return waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
-      const started = await this.save(null, initial);
+      const started = await this.save(null, initial, true);
       return started.ok
         ? await this.send(subject, started.value, plan)
         : waiting(started.error.detail);
@@ -436,7 +457,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       canonical,
       receipt,
       ...(unproven === undefined ? {} : { unproven }),
-    });
+    }, true);
     if (!adopted.ok) return waiting(adopted.error.detail);
     if (result.kind === "unproven") {
       return unprovenDecision(adopted.value.value, result.reason);
@@ -477,6 +498,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
     const current = await validate(subject);
     if (!current.ok) return waiting(current.error.detail);
+    const ownership = await this.candidates.beforeStage(value.request);
+    if (!ownership.ok) return waiting(ownership.error.detail);
     const staged = await git.stage(
       enrollment,
       plan,
@@ -489,10 +512,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return waiting("private gate clock precedes this request");
     }
     const intent = { passId: pass.id, at, runId: null };
+    const { candidateRetired: _retired, ...active } = value;
     const admitted = await this.save(revision, {
-      ...value,
+      ...active,
       sends: [...value.sends, intent],
-    });
+    }, true);
     if (!admitted.ok) return waiting(admitted.error.detail);
     const discovered: { runs?: ObservedRuns } = {};
     const ownsIntent = async () => {
@@ -824,9 +848,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async save(
     expectedRevision: GitSha | null,
     value: GateState,
+    claimCandidate = false,
   ): Promise<PortResultV1<SavedRequest>> {
     const { store } = this.deps;
-    const written = await store.write(expectedRevision, value);
+    const written = await store.write(expectedRevision, value, claimCandidate);
     if (!written.ok) return written;
     if (written.value !== "applied") {
       return portError(

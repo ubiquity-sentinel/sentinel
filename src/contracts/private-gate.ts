@@ -202,7 +202,13 @@ export interface PrivateGateMergeProofV1 {
   reference?: PrivateGateMergeReceiptReferenceV1;
 }
 
+export const PRIVATE_GATE_CANDIDATE_ABSENT = "private gate request is absent";
+
 export interface PrivateGateDeliveryPortV1 {
+  candidateOwner?(
+    baseRef: string,
+  ): Promise<PortResultV1<PrivateGateSubjectV1 | null>>;
+  retireCandidate?(subject: PrivateGateSubjectV1): Promise<PortResultV1<void>>;
   /** Only advance may stage, dispatch or publish a comment. Verify is read-only. */
   evaluate(
     subject: PrivateGateSubjectV1,
@@ -239,6 +245,8 @@ export interface PrivateGateStateV1<
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1<Binding> | null;
   landing?: PrivateGateLandingV1;
+  /** A proven obsolete or parked repair released this candidate lane. */
+  candidateRetired?: true;
   /** The first repair that requested this base attribution, for accounting. */
   attributionWorkId?: string;
   commentId: number | null;
@@ -276,6 +284,14 @@ export interface PrivateGateRevisionV1<T> {
 type PrivateGateWriteV1 = "applied" | "conflict" | "ambiguous";
 
 export interface PrivateGateStoreV1 {
+  readCandidate(
+    targetId: number,
+    baseRef: string,
+  ): Promise<
+    PortResultV1<
+      PrivateGateRevisionV1<PrivateGateStateV1<PrivateGateExecutionBindingV1>>
+    >
+  >;
   read(key: string): Promise<
     PortResultV1<
       PrivateGateRevisionV1<PrivateGateStateV1<PrivateGateExecutionBindingV1>>
@@ -284,6 +300,7 @@ export interface PrivateGateStoreV1 {
   write(
     expectedRevision: GitSha | null,
     next: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+    claimCandidate?: boolean,
   ): Promise<PortResultV1<PrivateGateWriteV1>>;
   listForTree(
     targetId: number,

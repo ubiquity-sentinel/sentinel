@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
-import { type MergeRequestV1, portOk } from "../../src/contracts/ports.ts";
 import {
+  type Clock,
+  type MergeRequestV1,
+  portOk,
+} from "../../src/contracts/ports.ts";
+import {
+  PRIVATE_GATE_CANDIDATE_ABSENT,
   type PrivateGateBindingV1,
   type PrivateGateDecisionV1,
   type PrivateGateDeliveryPortV1,
@@ -115,17 +120,24 @@ async function fixture(options: {
   lowBase?: GitSha;
   lowReview?: boolean;
   lowFailedCheck?: boolean;
+  lowNativeState?: "unreadable" | "pending";
   lowIssue?: "edited" | "opted_out";
   unapproved?: number;
   intents?: Record<number, number>;
   highBase?: GitSha;
+  count?: number;
+  candidateLane?: (clock: Clock) => PrivateGateDeliveryPortV1;
   gateOutcome?: (issue: number, mode: "advance" | "verify") => GateOutcome;
 } = {}) {
-  const queue = await queueRig(2, {
+  const count = options.count ?? 2;
+  const queue = await queueRig(count, {
     repository: REPOSITORY,
     reviewer: APP,
     reviews: [
       await reviewed(HIGH, options.highBase),
+      ...await Promise.all(
+        Array.from({ length: count - 2 }, (_, index) => reviewed(index + 3)),
+      ),
       ...(options.lowReview === false
         ? []
         : [await reviewed(LOW, options.lowBase)]),
@@ -183,6 +195,18 @@ async function fixture(options: {
       },
     ]);
   }
+  if (options.lowNativeState !== undefined) {
+    const head = candidateHead(LOW);
+    github.checksByHead.set(head, [
+      options.lowNativeState === "unreadable"
+        ? {
+          ...check("validate", head, "failure"),
+          app: "github-actions",
+          actionsJob: { kind: "unreadable" },
+        }
+        : check("validate", head, null, "in_progress"),
+    ]);
+  }
   const calls: { issue: number; mode: "advance" | "verify" }[] = [];
   const landings: PrivateGateLandingV1[] = [];
   const gate: PrivateGateDeliveryPortV1 = {
@@ -201,6 +225,7 @@ async function fixture(options: {
       return Promise.resolve(portOk(undefined));
     },
   };
+  const connectedGate = options.candidateLane?.(queue.clock) ?? gate;
   const launcherSurface = github.launcherSurface.bind(github);
   github.launcherSurface = () => {
     const ordinary = launcherSurface();
@@ -220,7 +245,7 @@ async function fixture(options: {
         };
       },
       ...(options.enroll === false ? {} : {
-        privateGate: gate,
+        privateGate: connectedGate,
         privateGateChecks: async (head) => {
           const result = await github.readChecks(head as GitSha);
           return result.ok ? result.value.checks : null;
@@ -229,7 +254,7 @@ async function fixture(options: {
     };
   };
   if (options.enroll !== false) {
-    Object.defineProperty(github, "privateGate", { value: gate });
+    Object.defineProperty(github, "privateGate", { value: connectedGate });
     const read = github.readPullRequest.bind(github);
     Object.assign(github, {
       publicationIdentity: APP,
@@ -454,4 +479,134 @@ Deno.test("an on-tip intent without approval does not hold the enrolled refresh 
   assert.ok(
     high?.intent?.kind === "base_refresh" || high?.target.base === SHA1,
   );
+});
+
+function observedCandidateLane() {
+  const requests: {
+    subject: PrivateGateSubjectV1;
+    settlesAt: number;
+    landed: boolean;
+  }[] = [];
+  let maxInFlight = 0;
+  const same = (left: PrivateGateSubjectV1, right: PrivateGateSubjectV1) =>
+    left.workId === right.workId && left.base === right.base &&
+    left.head === right.head && left.taskDigest === right.taskDigest;
+  return {
+    requests,
+    maxInFlight: () => maxInFlight,
+    connect(clock: Clock): PrivateGateDeliveryPortV1 {
+      return {
+        async evaluate(subject, mode) {
+          const existing = requests.find((row) => same(row.subject, subject));
+          if (existing !== undefined) {
+            return clock.now() < existing.settlesAt
+              ? { kind: "waiting", reason: "fixture run in progress" }
+              : await gateDecision(subject, "passed");
+          }
+          if (mode === "verify") {
+            return { kind: "waiting", reason: PRIVATE_GATE_CANDIDATE_ABSENT };
+          }
+          requests.push({
+            subject,
+            settlesAt: clock.now() + 20 * MINUTE,
+            landed: false,
+          });
+          maxInFlight = Math.max(
+            maxInFlight,
+            requests.filter((row) => !row.landed).length,
+          );
+          return { kind: "waiting", reason: "fixture run in progress" };
+        },
+        candidateOwner(baseRef) {
+          const owner = requests.find((row) =>
+            row.subject.baseRef === baseRef && !row.landed
+          );
+          return Promise.resolve(portOk(owner?.subject ?? null));
+        },
+        recordLanding(landing, observation) {
+          const landed = requests.find((row) =>
+            row.subject.workId === landing.workId &&
+            row.subject.head === landing.head &&
+            row.subject.base === landing.base
+          );
+          assert.ok(landed);
+          assert.equal(observation.baseRef, landed.subject.baseRef);
+          assert.deepEqual(observation.parents, [landing.base, landing.head]);
+          landed.landed = true;
+          return Promise.resolve(portOk(undefined));
+        },
+      };
+    },
+  };
+}
+
+Deno.test("four ready private repairs land with four serialized candidate gate requests", async () => {
+  const lane = observedCandidateLane();
+  const rig = await fixture({ count: 4, candidateLane: lane.connect });
+  // A concurrent maintenance pass can observe, but never owns a paid start.
+  await Promise.all([rig.launcher(), rig.runtime()]);
+  await rig.drive(35, { launcher: true });
+  assert.equal(lane.maxInFlight(), 1);
+  assert.deepEqual(lane.requests.map(({ subject }) => subject.issueNumber), [
+    1,
+    2,
+    3,
+    4,
+  ]);
+  assert.deepEqual(rig.github.merged, [1, 2, 3, 4].map(pullNumber));
+  assert.deepEqual(lane.requests.map(({ subject }) => subject.base), [
+    SHA1,
+    ...rig.github.merged.slice(0, -1).map((pr) =>
+      rig.github.pulls.get(pr)!.mergeSha!
+    ),
+  ]);
+  assert.ok(lane.requests.every(({ landed }) => landed));
+});
+
+Deno.test("a later lower issue cannot displace an in-flight private candidate", async () => {
+  const lane = observedCandidateLane();
+  const rig = await fixture({ candidateLane: lane.connect });
+  let lowerReady = false;
+  const readIssue = rig.github.readIssue.bind(rig.github);
+  rig.github.readIssue = async (issue) => {
+    const read = await readIssue(issue);
+    return lowerReady || issue !== LOW || !read.ok || read.value === null
+      ? read
+      : portOk({ ...read.value, labels: ["sentinel:skip"] });
+  };
+  await rig.runtime();
+  assert.deepEqual(lane.requests.map(({ subject }) => subject.issueNumber), [
+    HIGH,
+  ]);
+  lowerReady = true;
+  await rig.drive(1, { launcher: true });
+  assert.deepEqual(lane.requests.map(({ subject }) => subject.issueNumber), [
+    HIGH,
+  ]);
+  await rig.drive(20, { launcher: true });
+  assert.deepEqual(lane.requests.map(({ subject }) => subject.issueNumber), [
+    HIGH,
+    LOW,
+  ]);
+  assert.equal(lane.maxInFlight(), 1);
+  assert.deepEqual(rig.github.merged, [HIGH, LOW].map(pullNumber));
+});
+
+Deno.test("unreadable native evidence cannot win or advance a private candidate request", async (t) => {
+  for (
+    const [state, expected] of [["unreadable", HIGH], ["pending", LOW]] as const
+  ) {
+    await t.step(state, async () => {
+      const lane = observedCandidateLane();
+      const rig = await fixture({
+        candidateLane: lane.connect,
+        lowNativeState: state,
+      });
+      await rig.drive(1);
+      assert.deepEqual(
+        lane.requests.map(({ subject }) => subject.issueNumber),
+        [expected],
+      );
+    });
+  }
 });

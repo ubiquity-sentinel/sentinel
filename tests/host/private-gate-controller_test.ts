@@ -100,6 +100,8 @@ class Fixture {
   observeAtAcknowledgement = false;
 
   readonly store: PrivateGateStoreV1 = {
+    readCandidate: () =>
+      Promise.resolve(portOk({ value: null, revision: null })),
     listForTree: (targetId, workflowBlob, tree) =>
       Promise.resolve(
         portOk(

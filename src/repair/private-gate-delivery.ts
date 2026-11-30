@@ -1,6 +1,8 @@
 /** Gate admission for a reviewed, published issue candidate on an enrolled target. */
 import type { GitSha } from "../contracts/brands.ts";
-import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
+import { canonicalStringify } from "../contracts/canonical.ts";
+import { PRIVATE_GATE_CANDIDATE_ABSENT } from "../contracts/private-gate.ts";
+import type { GitHubCheckV1, GitHubPullRequestV1 } from "../contracts/ports.ts";
 import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type {
   PrivateGateDeliveryPortV1,
@@ -371,6 +373,98 @@ export function deliveryRefreshQueueDeferral(
     : privateGateDeliveryOrder(gate, deps, context, record, observedBase);
 }
 
+function targetJobEvidenceUnavailable(
+  checks: readonly GitHubCheckV1[],
+): boolean {
+  return checks.some((check) =>
+    check.neverStarted !== true && check.actionsJob?.kind === "unreadable"
+  );
+}
+
+/** A request can be elected only after its exact live subject and gate are readable. */
+async function privateGateCandidateReady(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  peer: WorkRecordV1,
+): Promise<boolean> {
+  const review = await currentMergeReviewReceipt(context.snapshot, peer);
+  if (review === null) return false;
+  const live = await readPrivateGateSubject(deps, peer);
+  if (
+    live.kind !== "current" ||
+    !reviewAuthorizesMerge(
+      review,
+      peer,
+      deps.github.reviewerIdentity,
+      live.task,
+    )
+  ) return false;
+  if (
+    await checkExistingPrCustody(deps, context, peer, "merge") !== null ||
+    await headCiChange(deps, peer) !== "none"
+  ) return false;
+  const checks = await deps.github.readChecks(live.subject.head, undefined, {
+    includeAllRuns: true,
+  });
+  if (
+    !checks.ok || checks.value.head !== live.subject.head ||
+    targetJobEvidenceUnavailable(checks.value.checks) ||
+    privateGateTargetCheckState(peer.repository, checks.value.checks).kind ===
+      "failed"
+  ) return false;
+  const decision = await evaluatePrivateGate(
+    gate,
+    live.subject,
+    "verify",
+    peer.repository,
+  );
+  if (decision.kind === "passed") {
+    return verifiedPrivateGatePeer(gate, deps, context, peer);
+  }
+  return decision.kind === "waiting" &&
+    decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT;
+}
+
+/** A durable incumbent retains its slot through a green result until it lands. */
+async function candidateGateHold(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  subject: PrivateGateSubjectV1,
+): Promise<string | null> {
+  if (gate.candidateOwner === undefined) return null;
+  const observed = await gate.candidateOwner(subject.baseRef).catch(() => null);
+  if (!observed?.ok) return "candidate request ownership is unavailable";
+  const owner = observed.value;
+  if (owner !== null) {
+    if (canonicalStringify(owner) === canonicalStringify(subject)) return null;
+    const prior = context.snapshot.work.find((row) =>
+      row.id === owner.workId &&
+      sameRepositoryIdentity(row.repository, record.repository)
+    );
+    const retired = owner.base !== subject.base ||
+      owner.workId === subject.workId ||
+      (prior !== undefined &&
+        (prior.nextStep === "done" || prior.nextStep === "blocked" ||
+          prior.target.pr !== owner.pullNumber ||
+          prior.target.head !== owner.head ||
+          prior.target.base !== owner.base));
+    if (!retired) return "another private candidate still owns this base";
+    const settled = await gate.retireCandidate?.(owner).catch(() => null);
+    if (!settled?.ok) return "the previous private candidate has not settled";
+  }
+  const ahead = await privateGateQueueAhead(
+    context.snapshot,
+    record,
+    subject.base,
+    () => deps.clock.now() >= context.bounds.runDeadline,
+    (peer) => privateGateCandidateReady(gate, deps, context, peer),
+  );
+  return ahead === null ? null : `candidate request for ${ahead.id} goes first`;
+}
+
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */
 export async function gateReviewedDelivery(
   gate: PrivateGateDeliveryPortV1,
@@ -463,10 +557,27 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
+  const candidateHold = target.kind === "failed"
+    ? null
+    : targetJobEvidenceUnavailable(result.value.checks)
+    ? "target Actions job evidence is unavailable"
+    : await candidateGateHold(
+      gate,
+      deps,
+      context,
+      record,
+      live.subject,
+    );
+  if (deps.clock.now() >= context.bounds.runDeadline) {
+    return step({
+      kind: "margin",
+      detail: "private gate crossed the run deadline",
+    });
+  }
   const decision = await evaluatePrivateGate(
     gate,
     live.subject,
-    target.kind === "failed" ? "verify" : "advance",
+    target.kind === "failed" || candidateHold !== null ? "verify" : "advance",
     record.repository,
   );
   if (
@@ -488,7 +599,7 @@ export async function gateReviewedDelivery(
     case "changed_ci":
       return decision;
     case "waiting":
-      return wait(decision.reason);
+      return wait(candidateHold ?? decision.reason);
     case "parked":
       return park(decision.reason);
     case "failed":
