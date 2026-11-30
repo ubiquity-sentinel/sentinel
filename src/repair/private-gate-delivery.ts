@@ -355,7 +355,7 @@ export async function gateReviewedDelivery(
     case "parked":
       return park(decision.reason);
     case "failed":
-      return step(await routeGateFailure(deps, context, record));
+      return step(await routeGateFailure(deps, context, record, live.subject));
     case "passed": {
       if (target.kind === "waiting") return wait("target checks still running");
       const deliveryOrder = () =>

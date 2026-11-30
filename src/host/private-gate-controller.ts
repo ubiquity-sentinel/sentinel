@@ -6,10 +6,12 @@ import {
   type PortResultV1,
 } from "../contracts/ports.ts";
 import type {
+  PrivateGateBaseDecisionV1,
   PrivateGateCommentStateV1,
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
+  PrivateGateExecutionBindingV1,
   PrivateGateGitV1,
   PrivateGateListedRunV1,
   PrivateGatePlanV1,
@@ -38,7 +40,10 @@ import {
 } from "../state/private-gate-store.ts";
 
 type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1];
-type GateResult = Extract<PrivateGateDecisionV1, { kind: "passed" | "failed" }>;
+type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
+type GateDecision = PrivateGateDecisionV1<PrivateGateExecutionBindingV1>;
+type GateRequest = PrivateGateRequestV1<PrivateGateExecutionBindingV1>;
+type GateResult = Extract<GateDecision, { kind: "passed" | "failed" }>;
 
 interface ObservedRuns {
   canonical: PrivateGateRunV1 | null;
@@ -47,7 +52,7 @@ interface ObservedRuns {
 
 interface SavedRequest {
   revision: GitSha;
-  value: PrivateGateStateV1;
+  value: GateState;
 }
 
 export interface PrivateGateControllerDeps {
@@ -64,7 +69,9 @@ export interface PrivateGateControllerDeps {
 /** A pass admits at most one POST per request and never waits for a gate run. */
 export function createPrivateGateController(
   deps: PrivateGateControllerDeps,
-): PrivateGateDeliveryPortV1 {
+):
+  & PrivateGateDeliveryPortV1
+  & Required<Pick<PrivateGateDeliveryPortV1, "evaluateBase">> {
   return new PrivateGateController(deps);
 }
 
@@ -75,8 +82,34 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: Mode,
   ): Promise<PrivateGateDecisionV1> {
+    const result = await this.evaluateKind(subject, mode, "candidate");
+    if (
+      (result.kind === "passed" || result.kind === "failed") &&
+      result.receipt.request.binding.kind === "base"
+    ) return waiting("private gate result does not bind the candidate");
+    return result as PrivateGateDecisionV1;
+  }
+
+  async evaluateBase(
+    subject: PrivateGateSubjectV1,
+    mode: Mode,
+  ): Promise<PrivateGateBaseDecisionV1> {
+    const result = await this.evaluateKind(subject, mode, "base");
+    if (result.kind === "passed" || result.kind === "failed") {
+      return { kind: result.kind };
+    }
+    return result.kind === "changed_ci"
+      ? waiting("private gate base workflow is unqualified")
+      : result;
+  }
+
+  private async evaluateKind(
+    subject: PrivateGateSubjectV1,
+    mode: Mode,
+    kind: "candidate" | "base",
+  ): Promise<GateDecision> {
     try {
-      return await this.step(subject, mode);
+      return await this.step(subject, mode, kind);
     } catch {
       return waiting("private gate evidence unavailable");
     }
@@ -85,7 +118,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async step(
     subject: PrivateGateSubjectV1,
     mode: Mode,
-  ): Promise<PrivateGateDecisionV1> {
+    kind: "candidate" | "base",
+  ): Promise<GateDecision> {
     const { enrollment, remote, git, pass } = this.deps;
     if (!enrollment.dispatchCoversPullRequest) {
       return waiting("private gate dispatch coverage is unqualified");
@@ -99,6 +133,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       enrollment,
       subject,
       checked.value.workflowId,
+      kind,
     );
     if (!plan.ok) {
       const { kind, detail, changedPaths } = plan.error;
@@ -110,21 +145,69 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const { request } = plan.value;
     if (
       !await isGateRequest(request) ||
-      !matchesPlan(request, enrollment, subject, checked.value.workflowId)
+      !matchesPlan(request, enrollment, subject, checked.value.workflowId, kind)
     ) {
       return waiting(
         "private gate plan does not match the live delivery inputs",
       );
     }
 
+    if (kind === "base") {
+      const previous = await this.reuseBaseReceipt(request);
+      if (!previous.ok) return waiting(previous.error.detail);
+      if (previous.value !== null) {
+        const live = await this.deps.validate(subject);
+        return live.ok ? previous.value : waiting(live.error.detail);
+      }
+    }
     return this.processRequests(subject, mode, plan.value);
+  }
+
+  private async reuseBaseReceipt(
+    request: GateRequest,
+  ): Promise<PortResultV1<GateResult | null>> {
+    const { store, remote } = this.deps;
+    const binding = request.binding;
+    const states = await store.listForTree(
+      binding.target.id,
+      binding.workflowBlob,
+      binding.tree,
+    );
+    if (!states.ok) return states;
+    let reused: GateResult | null = null;
+    for (const state of states.value) {
+      const { receipt, canonical } = state;
+      const tested = state.request.binding;
+      if (
+        receipt === null || canonical === null ||
+        !sameGateWorkflow(binding, tested) || binding.tree !== tested.tree
+      ) continue;
+      const observed = await remote.verify(state.request, canonical);
+      if (observed.kind !== "passed" && observed.kind !== "failed") continue;
+      if (
+        !sameGateValue(
+          terminalReceipt(observed, state.request, canonical),
+          receipt,
+        )
+      ) {
+        continue;
+      }
+      if (reused !== null && reused.kind !== observed.kind) {
+        return portError(
+          "conflict",
+          "private gate base tree has contradictory verdicts",
+        );
+      }
+      reused ??= observed;
+    }
+    return portOk(reused);
   }
 
   private async processRequests(
     subject: PrivateGateSubjectV1,
     mode: Mode,
     firstPlan: PrivateGatePlanV1,
-  ): Promise<PrivateGateDecisionV1> {
+  ): Promise<GateDecision> {
     const { store, pass } = this.deps;
     for (
       let generation = 0;
@@ -177,14 +260,14 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async startRequest(
     subject: PrivateGateSubjectV1,
     plan: PrivateGatePlanV1,
-  ): Promise<PrivateGateDecisionV1> {
+  ): Promise<GateDecision> {
     const { clock, pass, remote, validate } = this.deps;
     const { request } = plan;
     const requestedAt = clock.now();
     if (!isGateTime(requestedAt) || requestedAt < pass.startedAt) {
       return waiting("private gate clock precedes this pass");
     }
-    const initial: PrivateGateStateV1 = {
+    const initial: GateState = {
       version: 1,
       request,
       requestedAt,
@@ -193,6 +276,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       duplicates: [],
       receipt: null,
       commentId: null,
+      ...(request.binding.kind === "base"
+        ? { attributionWorkId: subject.workId }
+        : {}),
     };
     const [staged, runs] = await Promise.all([
       remote.stageState(request),
@@ -245,13 +331,16 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ...(unproven === undefined ? {} : { unproven }),
     });
     if (!adopted.ok) return waiting(adopted.error.detail);
-    return result.kind === "unproven"
-      ? unprovenDecision(adopted.value.value, result.reason)
+    if (result.kind === "unproven") {
+      return unprovenDecision(adopted.value.value, result.reason);
+    }
+    return request.binding.kind === "base"
+      ? result
       : await this.comment(subject, adopted.value, result);
   }
 
   private async readRuns(
-    state: PrivateGateStateV1,
+    state: GateState,
   ): Promise<PortResultV1<ObservedRuns>> {
     const { remote } = this.deps;
     const ids = new Set(
@@ -289,7 +378,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     plan: PrivateGatePlanV1,
-  ): Promise<PrivateGateDecisionV1> {
+  ): Promise<GateDecision> {
     const { enrollment, git, remote, pass, clock, validate } = this.deps;
     const { value, revision } = saved;
     const last = value.sends.at(-1);
@@ -433,7 +522,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     saved: SavedRequest,
     canonical: PrivateGateRunV1,
     duplicates: readonly number[],
-  ): Promise<PrivateGateDecisionV1> {
+  ): Promise<GateDecision> {
     const { validate, remote, store, clock } = this.deps;
     const { value } = saved;
     const matchesRun = sameGateValue(canonical, value.canonical);
@@ -455,13 +544,15 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (knownReceipt === null) {
         return waiting("private gate result awaits durable settlement");
       }
-      const comment = await store.readComment(value.request.binding);
-      if (!comment.ok) return waiting(comment.error.detail);
-      const row = comment.value.value;
-      if (
-        !row?.settled || value.commentId !== row.commentId ||
-        !matchesComment(row, value.request, canonical)
-      ) return commentPending();
+      if (value.request.binding.kind !== "base") {
+        const comment = await store.readComment(value.request.binding);
+        if (!comment.ok) return waiting(comment.error.detail);
+        const row = comment.value.value;
+        if (
+          !row?.settled || value.commentId !== row.commentId ||
+          !matchesComment(row, value.request, canonical)
+        ) return commentPending();
+      }
       const fresh = await validate(subject);
       return fresh.ok ? result : waiting(fresh.error.detail);
     }
@@ -475,7 +566,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     ) {
       return waiting("private gate clock precedes this request");
     }
-    const next: PrivateGateStateV1 = {
+    const next: GateState = {
       ...value,
       ...(unproven === undefined ? {} : { unproven }),
       canonical,
@@ -499,17 +590,23 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
     const fresh = await validate(subject);
     if (!fresh.ok) return waiting(fresh.error.detail);
-    return await this.comment(subject, observed.value, result);
+    return value.request.binding.kind === "base"
+      ? result
+      : await this.comment(subject, observed.value, result);
   }
 
   private async comment(
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     result: GateResult,
-  ): Promise<PrivateGateDecisionV1> {
+  ): Promise<GateDecision> {
     const { store, remote, pass, clock, validate } = this.deps;
-    const { request, receipt, commentId } = saved.value;
-    if (receipt === null) return commentPending();
+    const { request: planned, receipt, commentId } = saved.value;
+    if (
+      receipt === null || planned.binding.kind === "base" ||
+      receipt.request.binding.kind === "base"
+    ) return commentPending();
+    const request = planned as PrivateGateRequestV1;
     const { binding } = request;
     const read = await store.readComment(binding);
     if (!read.ok) return waiting(read.error.detail);
@@ -560,7 +657,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       const active = claim;
       const published = await remote.publishComment(
         request,
-        receipt,
+        receipt as PrivateGateReceiptV1,
         active.commentId,
         async () => {
           const current = acquired ? await store.readComment(binding) : null;
@@ -599,7 +696,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
   private async save(
     expectedRevision: GitSha | null,
-    value: PrivateGateStateV1,
+    value: GateState,
   ): Promise<PortResultV1<SavedRequest>> {
     const { store } = this.deps;
     const written = await store.write(expectedRevision, value);
@@ -629,12 +726,14 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 }
 
 function matchesPlan(
-  request: PrivateGateRequestV1,
+  request: GateRequest,
   enrollment: PrivateGateEnrollmentV1,
   subject: PrivateGateSubjectV1,
   workflow: number,
+  purpose: "candidate" | "base",
 ): boolean {
   const {
+    kind,
     target,
     gate,
     workflowId,
@@ -645,7 +744,11 @@ function matchesPlan(
     tree: _tree,
     ...plannedSubject
   } = request.binding;
-  return sameGateValue(plannedSubject, subject) &&
+  const expectedSubject = purpose === "base"
+    ? { base: subject.base, baseRef: subject.baseRef }
+    : subject;
+  return (kind ?? "candidate") === purpose &&
+    sameGateValue(plannedSubject, expectedSubject) &&
     sameGateValue(target, enrollment.target) &&
     sameGateValue(gate, enrollment.gate) &&
     workflowId === workflow && workflowPath === enrollment.workflowPath &&
@@ -655,6 +758,21 @@ function matchesPlan(
         [...expectedJobs].sort(),
         [...enrollment.expectedJobs].sort(),
       ));
+}
+
+function sameGateWorkflow(
+  left: PrivateGateExecutionBindingV1,
+  right: PrivateGateExecutionBindingV1,
+): boolean {
+  return sameGateValue(left.target, right.target) &&
+    sameGateValue(left.gate, right.gate) &&
+    left.workflowId === right.workflowId &&
+    left.workflowPath === right.workflowPath &&
+    left.workflowBlob === right.workflowBlob && left.event === right.event &&
+    sameGateValue(
+      [...left.expectedJobs].sort(),
+      [...right.expectedJobs].sort(),
+    );
 }
 
 /** GitHub's workflow run number advances on creation and is stable on rerun. */
@@ -711,10 +829,10 @@ function orderRuns(
 }
 
 function terminalReceipt(
-  result: PrivateGateVerificationV1,
-  request: PrivateGateRequestV1,
+  result: PrivateGateVerificationV1<PrivateGateExecutionBindingV1>,
+  request: GateRequest,
   run: PrivateGateRunV1,
-): PrivateGateReceiptV1 | "invalid" | null {
+): PrivateGateReceiptV1<PrivateGateExecutionBindingV1> | "invalid" | null {
   if (result.kind === "waiting" || result.kind === "unproven") return null;
   if (
     result.receipt.outcome !== result.kind ||
@@ -739,27 +857,27 @@ function terminalReceipt(
 }
 
 function unprovenDecision(
-  value: PrivateGateStateV1,
+  value: GateState,
   reason: string,
-): PrivateGateDecisionV1 {
+): GateDecision {
   const detail = `private gate finished without a verdict: ${reason}`;
   return (value.request.generation ?? 0) + 1 >= REPEAT_FAILURE_PARK_THRESHOLD
     ? { kind: "parked", reason: detail }
     : waiting(detail);
 }
 
-function waiting(reason: string): PrivateGateDecisionV1 {
+function waiting(reason: string): Extract<GateDecision, { kind: "waiting" }> {
   return { kind: "waiting", reason };
 }
 
 function matchesComment(
   comment: PrivateGateCommentStateV1,
-  request: PrivateGateRequestV1,
+  request: GateRequest,
   run: PrivateGateRunV1,
 ): boolean {
   return comment.key === request.key && sameGateValue(comment.run, run);
 }
 
-function commentPending(): PrivateGateDecisionV1 {
+function commentPending(): Extract<GateDecision, { kind: "waiting" }> {
   return waiting("private gate result comment is unconfirmed");
 }

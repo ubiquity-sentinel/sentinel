@@ -75,6 +75,7 @@ function enroll(
   ) => PrivateGateDecisionV1,
   recordLanding: NonNullable<PrivateGateDeliveryPortV1["recordLanding"]> = () =>
     Promise.resolve(portOk(undefined)),
+  evaluateBase?: PrivateGateDeliveryPortV1["evaluateBase"],
 ) {
   const calls: { mode: "advance" | "verify"; subject: PrivateGateSubjectV1 }[] =
     [];
@@ -89,6 +90,7 @@ function enroll(
             return Promise.resolve(response(subject, mode));
           },
           recordLanding,
+          ...(evaluateBase === undefined ? {} : { evaluateBase }),
         }
         : undefined,
   });
@@ -396,10 +398,20 @@ Deno.test("private gate can retry a verified red candidate without native base C
     ...ready,
     checks: noCi(),
   });
-  const enrollment = enroll(rig, (subject) => ({
-    kind: "failed",
-    receipt: receipt(subject, "failed", "validation fixture failed"),
-  }));
+  const baseModes: string[] = [];
+  const enrollment = enroll(
+    rig,
+    (subject) => ({
+      kind: "failed",
+      receipt: receipt(subject, "failed", "validation fixture failed"),
+    }),
+    undefined,
+    (subject, mode) => {
+      assert.equal(subject.base, SHA1);
+      baseModes.push(mode);
+      return Promise.resolve({ kind: "passed" });
+    },
+  );
   try {
     const before = await rig.snapshot();
     const result = await rig.entry();
@@ -410,6 +422,7 @@ Deno.test("private gate can retry a verified red candidate without native base C
     ]);
     assert.equal(rig.model.requests.length, 1);
     const request = rig.model.requests[0]!;
+    assert.deepEqual(baseModes, ["advance", "verify"]);
     assert.equal(request.checkoutBase, SHA3);
     assert.equal(request.base, SHA1);
     assert.equal(request.reviewFindings?.[0]?.origin, "private_gate");
@@ -430,6 +443,46 @@ Deno.test("private gate can retry a verified red candidate without native base C
     assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
+  for (const kind of ["failed", "waiting"] as const) {
+    await t.step(kind, async () => {
+      const { rig } = await ciFirstRig("gate-base-attribution-hold", {
+        ...ready,
+        checks: noCi(),
+      });
+      const modes: string[] = [];
+      enroll(
+        rig,
+        (subject) => ({ kind: "failed", receipt: receipt(subject, "failed") }),
+        undefined,
+        (subject, mode) => {
+          assert.equal(subject.base, SHA1);
+          modes.push(mode);
+          return Promise.resolve(
+            kind === "failed"
+              ? { kind }
+              : { kind, reason: "base gate unproven" },
+          );
+        },
+      );
+      try {
+        const before = modelCharges(await rig.snapshot());
+        await rig.entry();
+        const snapshot = await rig.snapshot();
+        assert.deepEqual(modelCharges(snapshot), before);
+        assert.equal(rig.model.requests.length, 0);
+        assert.deepEqual(modes, ["advance"]);
+        assert.equal(
+          taskRecord(snapshot).wait?.reason,
+          kind === "failed" ? "backoff" : "ci_pending",
+        );
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
   }
 });
 

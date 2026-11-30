@@ -1,4 +1,5 @@
 import {
+  type PrivateGateExecutionBindingV1,
   type PrivateGateJobV1,
   type PrivateGateRequestV1,
   privateGateRunUrl,
@@ -51,7 +52,7 @@ export function gateRunPath(run: PrivateGateRunV1): string {
 
 export async function requireCurrentGateRun(
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   run: PrivateGateRunV1,
   conclusion: unknown,
 ): Promise<void> {
@@ -100,7 +101,7 @@ export function hasExecutedGateStep(job: Record<string, unknown>): boolean {
 
 function verifyJobs(
   rows: unknown[],
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   run: PrivateGateRunV1,
 ): JobsResult {
   const expected = new Set(request.binding.expectedJobs);
@@ -254,12 +255,14 @@ function unprovenRunReason(conclusion: unknown): PrivateGateUnprovenReasonV1 {
   }
 }
 
-export async function verifyGateAttempt(
+export async function verifyGateAttempt<
+  Binding extends PrivateGateExecutionBindingV1,
+>(
   gate: PrivateGateRepoRead,
   http: HttpTransportV1,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<Binding>,
   run: PrivateGateRunV1,
-): Promise<PrivateGateVerificationV1> {
+): Promise<PrivateGateVerificationV1<Binding>> {
   const attemptPath = `${gateRunPath(run)}/attempts/${run.attempt}`;
   const native = parseNativeGateRun(await gate.json(attemptPath), request);
   if (!sameGateRun(native.identity, run)) gateFailure("run_mismatch");

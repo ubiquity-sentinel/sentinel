@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
-  type PrivateGateBindingV1,
   type PrivateGateCommentStateV1,
   type PrivateGateEnrollmentV1,
+  type PrivateGateExecutionBindingV1,
   type PrivateGateGitV1,
   privateGateKey,
   type PrivateGateReceiptV1,
@@ -55,7 +55,7 @@ class Fixture {
   now = STARTED_AT;
   readonly evidence = new Map<string, {
     revision: GitSha;
-    value: PrivateGateStateV1;
+    value: PrivateGateStateV1<PrivateGateExecutionBindingV1>;
   }>();
   readonly commentJournal = new Map<string, {
     revision: GitSha;
@@ -99,6 +99,17 @@ class Fixture {
   observeAtAcknowledgement = false;
 
   readonly store: PrivateGateStoreV1 = {
+    listForTree: (targetId, workflowBlob, tree) =>
+      Promise.resolve(
+        portOk(
+          [...this.evidence.values()].map(({ value }) => value).filter((
+            { request: { binding } },
+          ) =>
+            binding.target.id === targetId &&
+            binding.workflowBlob === workflowBlob && binding.tree === tree
+          ),
+        ),
+      ),
     readComment: ({ target, pullNumber, head }) =>
       Promise.resolve(portOk(structuredClone(
         this.commentJournal.get(`${target.id}/${pullNumber}/${head}`) ??
@@ -162,7 +173,7 @@ class Fixture {
   };
 
   readonly git: PrivateGateGitV1 = {
-    prepare: async (enrollment, subject, workflowId) => {
+    prepare: async (enrollment, subject, workflowId, kind = "candidate") => {
       if (this.changedCi) {
         return {
           ok: false,
@@ -173,8 +184,7 @@ class Fixture {
           },
         };
       }
-      const binding: PrivateGateBindingV1 = {
-        ...subject,
+      const workflow = {
         target: enrollment.target,
         gate: enrollment.gate,
         workflowId,
@@ -184,6 +194,9 @@ class Fixture {
         event: enrollment.event,
         tree: TREE,
       };
+      const binding: PrivateGateExecutionBindingV1 = kind === "base"
+        ? { kind, base: subject.base, baseRef: subject.baseRef, ...workflow }
+        : { ...subject, ...workflow };
       const key = await privateGateKey(binding);
       return portOk({
         request: {
@@ -194,12 +207,14 @@ class Fixture {
           commit: COMMIT,
         },
         defaultTip: { branch: "gate-default", commit: COMMIT },
+        ...(kind === "base" ? { subject } : {}),
       });
     },
     stage: async (enrollment, { request }, beforeWrite) => {
       const valid = await beforeWrite();
       if (!valid.ok) return valid;
-      assert.deepEqual(enrollment, ENROLLMENT);
+      assert.deepEqual(enrollment.target, ENROLLMENT.target);
+      assert.deepEqual(enrollment.gate, ENROLLMENT.gate);
       assert.deepEqual(this.state(request.key).request, request);
       this.stageCalls++;
       this.staged.add(request.ref);
@@ -265,8 +280,8 @@ class Fixture {
           reason: "fixture run is pending",
         });
       }
-      const receipt: PrivateGateReceiptV1 = {
-        version: 1,
+      const receipt = {
+        version: 1 as const,
         request: this.badReceipt ? { ...request, commit: HEAD } : request,
         run,
         outcome,
@@ -332,7 +347,7 @@ class Fixture {
     });
   }
 
-  state(key?: string): PrivateGateStateV1 {
+  state(key?: string): PrivateGateStateV1<PrivateGateExecutionBindingV1> {
     const value = key === undefined
       ? [...this.evidence.values()].at(-1)
       : this.evidence.get(key);
@@ -340,7 +355,7 @@ class Fixture {
     return value.value;
   }
 
-  request(): PrivateGateRequestV1 {
+  request(): PrivateGateRequestV1<PrivateGateExecutionBindingV1> {
     return this.state().request;
   }
 }
@@ -850,4 +865,72 @@ Deno.test("private gate makes no request for unqualified enrollment or changed C
   assert.equal(rig.writes, 0);
   assert.equal(rig.stageCalls, 0);
   assert.deepEqual(rig.sends, []);
+});
+
+Deno.test("private gate tests the base once across repairs and reuses an exact tree receipt without commenting", async (t) => {
+  const sibling = {
+    ...SUBJECT,
+    workId: "another-repair",
+    issueNumber: 9,
+    pullNumber: 10,
+  };
+  await t.step(
+    "one separate base request across admitted repairs",
+    async () => {
+      const rig = new Fixture();
+      const started = await rig.pass("start-base").evaluateBase?.(
+        SUBJECT,
+        "advance",
+      );
+      assert.equal(started?.kind, "waiting");
+      const request = rig.request();
+      assert.equal(request.binding.kind, "base");
+      assert.equal(rig.state().attributionWorkId, SUBJECT.workId);
+      assert.deepEqual(rig.sends, [request.ref]);
+
+      rig.verdicts.set(RUN_1.id, "passed");
+      const complete = await rig.pass("base-result").evaluateBase?.(
+        sibling,
+        "advance",
+      );
+      assert.deepEqual(complete, { kind: "passed" });
+      assert.deepEqual(rig.sends, [request.ref]);
+      assert.equal(rig.commentCreates, 0);
+      assert.equal(rig.evidence.size, 1);
+    },
+  );
+
+  await t.step(
+    "prior candidate receipt on the same qualified tree",
+    async () => {
+      const rig = new Fixture();
+      await rig.pass("start-candidate").evaluate(SUBJECT, "advance");
+      const candidate = rig.request();
+      rig.verdicts.set(RUN_1.id, "passed");
+      assert.equal(
+        (await rig.pass("finish-candidate").evaluate(SUBJECT, "advance")).kind,
+        "passed",
+      );
+      assert.deepEqual(
+        await rig.pass("reuse-tree").evaluateBase?.(sibling, "advance"),
+        { kind: "passed" },
+      );
+      assert.deepEqual(rig.sends, [candidate.ref]);
+      assert.equal(rig.commentCreates, 1);
+
+      rig.nextRun = RUN_2;
+      const changedCoverage = {
+        ...ENROLLMENT,
+        workflowBlob: asGitSha("f".repeat(40)),
+      };
+      const newBase = await rig.pass(
+        "different-workflow",
+        rig.now,
+        changedCoverage,
+      ).evaluateBase?.(sibling, "advance");
+      assert.equal(newBase?.kind, "waiting");
+      assert.equal(rig.sends.length, 2);
+      assert.notEqual(rig.request().ref, candidate.ref);
+    },
+  );
 });

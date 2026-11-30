@@ -261,6 +261,11 @@ export function createPrivateGateHostV1(
             subject,
             input.mode === "verify" ? "verify" : mode,
           ),
+        evaluateBase: (subject, mode) =>
+          coordinator.evaluateBase(
+            subject,
+            input.mode === "verify" ? "verify" : mode,
+          ),
         recordLanding: (landing) =>
           recordPrivateGateLanding(journal, enrollment, landing),
       },

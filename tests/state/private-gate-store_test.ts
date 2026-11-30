@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { asGitSha } from "../../src/contracts/brands.ts";
 import {
+  type PrivateGateBaseBindingV1,
   type PrivateGateBindingV1,
   privateGateKey,
   privateGateRef,
@@ -352,6 +353,79 @@ Deno.test("private gate journal isolates corrupt rows and reads only the selecte
       await store.write(await revision(store, initial), next),
       APPLIED,
     );
+  });
+});
+
+Deno.test("private gate journal indexes base attribution separately from candidate delivery", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const candidate = await rowFor();
+    const {
+      base,
+      baseRef,
+      target,
+      gate,
+      workflowId,
+      workflowPath,
+      workflowBlob,
+      event,
+      expectedJobs,
+      tree,
+      workId,
+    } = candidate.request.binding;
+    const binding: PrivateGateBaseBindingV1 = {
+      kind: "base",
+      base,
+      baseRef,
+      target,
+      gate,
+      workflowId,
+      workflowPath,
+      workflowBlob,
+      event,
+      expectedJobs,
+      tree,
+    };
+    const key = await privateGateKey(binding);
+    const attribution: PrivateGateStateV1<PrivateGateBaseBindingV1> = {
+      ...candidate,
+      request: {
+        version: 1,
+        binding,
+        key,
+        ref: privateGateRef(key),
+        commit: SHA3,
+      },
+      receipt: null,
+      attributionWorkId: workId,
+    };
+    assert.deepEqual(await store.write(null, candidate), APPLIED);
+    assert.deepEqual(await store.write(null, attribution), APPLIED);
+    const read = await store.read(key);
+    assert(read.ok && read.value.revision !== null);
+    assert.deepEqual(read.value.value, attribution);
+    assert.equal(
+      (await store.write(read.value.revision, {
+        ...attribution,
+        attributionWorkId: "other-work",
+      })).ok,
+      false,
+    );
+    assert.deepEqual(await store.listForRepair(target.id, workId), {
+      ok: true,
+      value: [candidate],
+    });
+    assert.deepEqual(await store.listAttributionForRepair(target.id, workId), {
+      ok: true,
+      value: [attribution],
+    });
+    const hits = await store.listForTree(target.id, workflowBlob, tree);
+    assert(hits.ok);
+    assert.deepEqual(new Set(hits.value), new Set([attribution, candidate]));
+    assert.deepEqual(await store.listForTree(target.id, workflowBlob, SHA2), {
+      ok: true,
+      value: [],
+    });
   });
 });
 

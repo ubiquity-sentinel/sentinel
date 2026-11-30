@@ -3,6 +3,7 @@ import { canonicalStringify } from "../contracts/canonical.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
   PrivateGateEnrollmentV1,
+  PrivateGateExecutionBindingV1,
   PrivateGateLandingV1,
   PrivateGateRepositoryV1,
   PrivateGateStateV1,
@@ -10,7 +11,7 @@ import type {
 } from "../contracts/private-gate.ts";
 
 export function matchesPrivateGateLanding(
-  state: PrivateGateStateV1,
+  state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
   proof: unknown,
 ): proof is PrivateGateLandingV1 {
   if (proof === null || typeof proof !== "object" || Array.isArray(proof)) {
@@ -19,7 +20,8 @@ export function matchesPrivateGateLanding(
   const landing = proof as Partial<PrivateGateLandingV1>;
   const { binding, key } = state.request;
   const run = state.canonical;
-  return run !== null && state.receipt?.outcome === "passed" &&
+  return binding.kind !== "base" && run !== null &&
+    state.receipt?.outcome === "passed" &&
     state.receipt.request.key === key &&
     state.receipt.run.id === run.id &&
     state.receipt.run.attempt === run.attempt &&

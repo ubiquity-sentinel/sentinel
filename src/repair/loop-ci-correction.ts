@@ -21,6 +21,7 @@
 import { ownBaseRed } from "./base-repair.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
 import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
+import type { PrivateGateSubjectV1 } from "../contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   attributeFailedChecks,
@@ -241,10 +242,11 @@ export async function routeFailedDeliveryChecks(
 }
 
 /** A verified gate failure is attributed to this candidate's exact tested tree. */
-export function routeGateFailure(
+export async function routeGateFailure(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,
+  subject: PrivateGateSubjectV1,
 ): Promise<StepResultV1> {
   const now = deps.clock.now();
   const ready = clearIntent(record, now);
@@ -260,7 +262,53 @@ export function routeGateFailure(
       now,
     );
   }
+  const hold = await holdForPrivateGateBase(
+    deps,
+    context,
+    ready,
+    subject,
+    "advance",
+  );
+  if (hold !== null) return hold;
   return persistWork(deps, context, advanceToCorrection(ready, now));
+}
+
+async function holdForPrivateGateBase(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  subject: PrivateGateSubjectV1,
+  mode: "advance" | "verify",
+): Promise<StepResultV1 | null> {
+  if (deps.clock.now() >= context.bounds.runDeadline) {
+    return {
+      kind: "margin",
+      detail: "private gate base attribution crossed the run deadline",
+    };
+  }
+  const result = await deps.github.privateGate?.evaluateBase?.(subject, mode)
+    .catch(() => undefined);
+  if (result?.kind === "passed") return null;
+  if (result?.kind === "parked") {
+    return parkUnprovenPrivateGate(deps, context, record, result.reason);
+  }
+  const now = deps.clock.now();
+  const red = result?.kind === "failed";
+  const reason = red ? "backoff" : "ci_pending";
+  const wait = {
+    reason,
+    since: waitSince(record, reason, now),
+    until: now + (red ? RED_BASE_RECHECK_MS : CHECK_POLL_MS),
+  } as const;
+  return persistWork(
+    deps,
+    context,
+    setWait(
+      advanceToDelivery(clearIntent(record, now), now),
+      red ? causedWait(deps, wait, BASE_RED_WAIT_CAUSE) : wait,
+      now,
+    ),
+  );
 }
 
 export function parkUnprovenPrivateGate(
@@ -361,6 +409,14 @@ export async function confirmCiCorrection(
       return parkUnprovenPrivateGate(deps, context, record, verified.reason);
     }
     if (verified.kind === "failed") {
+      const hold = await holdForPrivateGateBase(
+        deps,
+        context,
+        record,
+        live.subject,
+        "verify",
+      );
+      if (hold !== null) return hold;
       return {
         kind: "confirmed",
         finding: privateGateCorrectionFinding(verified.receipt),

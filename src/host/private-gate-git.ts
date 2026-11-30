@@ -13,8 +13,8 @@ import { canonicalStringify } from "../contracts/canonical.ts";
 import { isProvenPrivateRepositoryV1 } from "../contracts/hosted-controller-deployment.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
-  type PrivateGateBindingV1,
   type PrivateGateEnrollmentV1,
+  type PrivateGateExecutionBindingV1,
   type PrivateGateGitResultV1,
   type PrivateGateGitV1,
   privateGateKey,
@@ -150,6 +150,7 @@ export function createPrivateGateGitV1(
     enrollment: PrivateGateEnrollmentV1,
     subject: PrivateGateSubjectV1,
     workflowId: number,
+    kind: "candidate" | "base",
     use: (plan: Prepared) => Promise<PortResultV1<T>>,
   ): Promise<PrivateGateGitResultV1<T>> => {
     let root: string | undefined;
@@ -232,27 +233,39 @@ export function createPrivateGateGitV1(
       ) {
         return portError("invalid", "gate_binding_invalid");
       }
-      if (
-        !await source.readRefs(githubRemote(enrollment.target), targetToken, [
+      const refs = [`refs/heads/${subject.baseRef}:${BASE_REF}`];
+      if (kind === "candidate") {
+        refs.push(
           `refs/pull/${subject.pullNumber}/merge:${PREVIEW_REF}`,
-          `refs/heads/${subject.baseRef}:${BASE_REF}`,
           `refs/heads/${subject.headRef}:${HEAD_REF}`,
-        ])
-      ) return portError("unavailable", "gate_merge_preview_unavailable");
-
-      const [preview, base, head] = await Promise.all([
-        source.ref(PREVIEW_REF),
-        source.ref(BASE_REF),
-        source.ref(HEAD_REF),
-      ]);
-      const merge = preview === null ? null : await source.commit(preview);
+        );
+      }
       if (
-        preview === null || merge === null || base !== subject.base ||
-        head !== subject.head ||
-        merge.parents.length !== 2 || merge.parents[0] !== base ||
-        merge.parents[1] !== head
+        !await source.readRefs(
+          githubRemote(enrollment.target),
+          targetToken,
+          refs,
+        )
       ) {
+        return portError(
+          "unavailable",
+          kind === "base"
+            ? "gate_base_unavailable"
+            : "gate_merge_preview_unavailable",
+        );
+      }
+      const base = await source.ref(BASE_REF);
+      const tested = kind === "base" ? base : await source.ref(PREVIEW_REF);
+      const snapshot = tested === null ? null : await source.commit(tested);
+      if (base !== subject.base || tested === null || snapshot === null) {
         return portError("conflict", "gate_merge_preview_stale");
+      }
+      if (kind === "candidate") {
+        const head = await source.ref(HEAD_REF);
+        if (
+          head !== subject.head || snapshot.parents.length !== 2 ||
+          snapshot.parents[0] !== base || snapshot.parents[1] !== head
+        ) return portError("conflict", "gate_merge_preview_stale");
       }
       if (
         await source.workflowBlob(base, enrollment.workflowPath) !==
@@ -260,7 +273,9 @@ export function createPrivateGateGitV1(
       ) {
         return portError("invalid", "gate_workflow_blob_changed");
       }
-      const paths = await source.changedPaths(base, preview);
+      const paths = kind === "base"
+        ? []
+        : await source.changedPaths(base, tested);
       if (paths === null) {
         return portError("unavailable", "gate_ci_paths_unproven");
       }
@@ -273,7 +288,7 @@ export function createPrivateGateGitV1(
           error: { kind: "invalid", detail: "gate_changed_ci", changedPaths },
         };
       }
-      const workflows = await source.workflows(preview);
+      const workflows = await source.workflows(tested);
       if (workflows === null) {
         return portError("invalid", "gate_workflow_unreadable");
       }
@@ -290,15 +305,7 @@ export function createPrivateGateGitV1(
         enrollment.expectedJobs,
       );
       if (!safety.ok) return portError("invalid", safety.reason);
-      const binding: PrivateGateBindingV1 = {
-        workId: subject.workId,
-        issueNumber: subject.issueNumber,
-        pullNumber: subject.pullNumber,
-        taskDigest: subject.taskDigest,
-        base: subject.base,
-        head: subject.head,
-        baseRef: subject.baseRef,
-        headRef: subject.headRef,
+      const workflow = {
         target: enrollment.target,
         gate: enrollment.gate,
         workflowId,
@@ -306,10 +313,23 @@ export function createPrivateGateGitV1(
         workflowBlob: enrollment.workflowBlob,
         event: enrollment.event,
         expectedJobs: safety.expectedJobs,
-        tree: merge.tree,
+        tree: snapshot.tree,
       };
+      const binding: PrivateGateExecutionBindingV1 = kind === "base"
+        ? { kind, base, baseRef: subject.baseRef, ...workflow }
+        : {
+          workId: subject.workId,
+          issueNumber: subject.issueNumber,
+          pullNumber: subject.pullNumber,
+          taskDigest: subject.taskDigest,
+          base,
+          head: subject.head,
+          baseRef: subject.baseRef,
+          headRef: subject.headRef,
+          ...workflow,
+        };
       const key = await privateGateKey(binding);
-      const commit = await source.parentless(merge.tree);
+      const commit = await source.parentless(snapshot.tree);
       if (commit === null) {
         return portError("unavailable", "gate_git_unavailable");
       }
@@ -320,6 +340,7 @@ export function createPrivateGateGitV1(
         outbound,
         gateToken,
         defaultTip: { branch: defaultBranch, commit: defaultCommit },
+        ...(kind === "base" ? { subject } : {}),
       });
     } catch {
       return portError("unavailable", "gate_git_unavailable");
@@ -329,20 +350,35 @@ export function createPrivateGateGitV1(
   };
 
   return {
-    prepare(enrollment, subject, workflowId) {
+    prepare(enrollment, subject, workflowId, kind = "candidate") {
       return withPrepared(
         enrollment,
         subject,
         workflowId,
-        ({ request, defaultTip }) =>
-          Promise.resolve(portOk({ request, defaultTip })),
+        kind,
+        ({ request, defaultTip, subject }) =>
+          Promise.resolve(
+            portOk({
+              request,
+              defaultTip,
+              ...(subject === undefined ? {} : { subject }),
+            }),
+          ),
       );
     },
-    stage(enrollment, { request, defaultTip }, beforeWrite) {
+    stage(enrollment, { request, defaultTip, subject }, beforeWrite) {
+      const binding = request.binding;
+      const admitted = binding.kind === "base" ? subject : binding;
+      if (admitted === undefined) {
+        return Promise.resolve(
+          portError("invalid", "gate_base_admission_unavailable"),
+        );
+      }
       return withPrepared(
         enrollment,
-        request.binding,
-        request.binding.workflowId,
+        admitted,
+        binding.workflowId,
+        binding.kind ?? "candidate",
         async (plan) => {
           if (
             canonicalStringify(

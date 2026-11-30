@@ -559,3 +559,60 @@ Deno.test("private gate checks both repo identities and default triggers before 
     }
   }
 });
+
+Deno.test("private gate base attribution stages the exact base tree independently of a candidate", async () => {
+  const fixture = await rig();
+  try {
+    const planned = await fixture.staging.prepare(
+      fixture.enrollment,
+      fixture.subject,
+      WORKFLOW_ID,
+      "base",
+    );
+    assert(planned.ok);
+    const { request } = planned.value;
+    const baseTree = await fixtureGit(fixture.target.remote, [
+      "rev-parse",
+      `${fixture.subject.base}^{tree}`,
+    ]);
+    assert.equal(request.binding.kind, "base");
+    assert.equal(request.binding.tree, baseTree);
+    assert.notEqual(request.binding.tree, fixture.tree);
+
+    const other = {
+      ...fixture.subject,
+      workId: "another-repair",
+      issueNumber: 23,
+      pullNumber: 24,
+    };
+    const reused = await fixture.staging.prepare(
+      fixture.enrollment,
+      other,
+      WORKFLOW_ID,
+      "base",
+    );
+    assert(reused.ok);
+    assert.deepEqual(reused.value.request, request);
+    assert.deepEqual(
+      await fixture.staging.stage(fixture.enrollment, reused.value, allowStage),
+      { ok: true, value: undefined },
+    );
+    assert.equal(
+      await fixtureGit(fixture.gate.remote, [
+        "rev-parse",
+        `${request.commit}^{tree}`,
+      ]),
+      baseTree,
+    );
+    assert.equal(
+      await fixtureGit(fixture.gate.remote, [
+        "rev-list",
+        "--parents",
+        request.commit,
+      ]),
+      request.commit,
+    );
+  } finally {
+    await fixture.close();
+  }
+});

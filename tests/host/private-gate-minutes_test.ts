@@ -10,6 +10,7 @@ import {
   verifyPrivateGateLanding,
 } from "../../ops/private-gate-minutes-finalize.ts";
 import {
+  type PrivateGateBaseBindingV1,
   type PrivateGateReceiptV1,
   privateGateRef,
   type PrivateGateStateV1,
@@ -274,7 +275,11 @@ function state(
   };
 }
 
-function gateRun(state: PrivateGateStateV1, id: number, attempts = 1) {
+function gateRun(
+  state: { request: { ref: string } },
+  id: number,
+  attempts = 1,
+) {
   return run(id, attempts, {
     path: WORKFLOW,
     head_branch: state.request.ref,
@@ -282,6 +287,58 @@ function gateRun(state: PrivateGateStateV1, id: number, attempts = 1) {
     event: "workflow_dispatch",
   });
 }
+
+Deno.test("cycle usage attributes shared base runs once and preserves measured partial usage", async () => {
+  const candidate = state("repair-a", "3", 95, "passed");
+  const placeholder = state("repair-a", "4", 97, "passed", [98, 99]);
+  const {
+    workId,
+    pullNumber: _pull,
+    issueNumber: _issue,
+    taskDigest: _digest,
+    head: _head,
+    headRef: _ref,
+    ...workflow
+  } = placeholder.request.binding;
+  const attribution: PrivateGateStateV1<PrivateGateBaseBindingV1> = {
+    ...placeholder,
+    request: { ...placeholder.request, binding: { ...workflow, kind: "base" } },
+    attributionWorkId: workId,
+    receipt: null,
+    commentId: null,
+  };
+  const { open } = fixture({
+    [candidate.request.ref]: [gateRun(candidate, 95)],
+    [attribution.request.ref]: [
+      gateRun(attribution, 97),
+      gateRun(attribution, 98),
+    ],
+    "/actions/runs/95/attempts/1/jobs": [job(95, 1, 1, 60)],
+    "/actions/runs/97/attempts/1/jobs": [job(97, 1, 2, 120)],
+    "/actions/runs/98/attempts/1/jobs": [job(98, 1, 3, 180)],
+  });
+  const measured = await readPrivateGateCycleMinutes({
+    delivered: [{
+      receipt: candidate.receipt!,
+      readRequests: () => Promise.resolve([candidate]),
+    }],
+    attributionRequests: [attribution, attribution],
+    open,
+  });
+  assert.deepEqual(measured.attribution, {
+    requests: 1,
+    runs: 2,
+    minutes: 5,
+    complete: false,
+  });
+  assert.equal(measured.deliveredMinutes, 6);
+  assert.equal(measured.measuredRepairs, 0);
+  assert.equal(measured.duplicateRuns, 1);
+  assert.match(
+    renderPrivateGateMinutesSummary(measured),
+    /Base attribution used at least 2 runs across at least 1 request \(at least 5 estimated minutes\)/,
+  );
+});
 
 Deno.test("private gate cycle counts a delivered repair once with the cost of correction, refresh and duplicate dispatches", async () => {
   const red = state("repair-a", "1", 90, "failed");

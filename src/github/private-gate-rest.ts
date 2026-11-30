@@ -1,6 +1,7 @@
 import { isGitSha } from "../contracts/brands.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
+  PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
 } from "../contracts/private-gate.ts";
@@ -54,7 +55,9 @@ export function createPrivateGateRestV1(
 ): PrivateGateRemoteV1 {
   const { open, http } = privateGateRead(options);
 
-  async function openRequest(request: PrivateGateRequestV1) {
+  async function openRequest(
+    request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+  ) {
     await requirePrivateGateRequest(request);
     const { binding } = request;
     const [target, gate] = await Promise.all([
@@ -95,7 +98,9 @@ export function createPrivateGateRestV1(
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
         await requireGateDefaultTip(gate, defaultTip);
-        await requireGateOpenPull(target, request.binding);
+        if (request.binding.kind !== "base") {
+          await requireGateOpenPull(target, request.binding);
+        }
         const ready = await beforeWrite();
         if (!ready.ok) return ready;
         // The 2026-03-10 wire replies with a run id. A lost or unreadable

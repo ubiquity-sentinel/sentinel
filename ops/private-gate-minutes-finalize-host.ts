@@ -60,6 +60,8 @@ export async function emitHostedPrivateGateMinutes(input: {
     enrollments,
     state: input.state,
     listForRepair: (targetId, workId) => store.listForRepair(targetId, workId),
+    listAttributionForRepair: (targetId, workId) =>
+      store.listAttributionForRepair(targetId, workId),
     verifyLanding: (receipt, mergeSha) =>
       verifyPrivateGateLanding(target.open, receipt, mergeSha),
     verifyUncreditedLanding: (repository, work) =>

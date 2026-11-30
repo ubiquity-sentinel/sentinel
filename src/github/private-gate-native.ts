@@ -2,6 +2,7 @@ import { type GitSha, isGitSha } from "../contracts/brands.ts";
 import {
   type PrivateGateBindingV1,
   type PrivateGateDefaultTipV1,
+  type PrivateGateExecutionBindingV1,
   privateGateKey,
   privateGateRef,
   type PrivateGateRequestV1,
@@ -21,20 +22,21 @@ export function gateWorkflowPath(path: string): boolean {
 }
 
 export async function requirePrivateGateRequest(
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<void> {
   const { binding } = request;
   if (
     request.version !== 1 || !gatePositiveId(binding.workflowId) ||
-    !gatePositiveId(binding.pullNumber) ||
-    !gatePositiveId(binding.issueNumber) ||
+    (binding.kind !== "base" &&
+      (!gatePositiveId(binding.pullNumber) ||
+        !gatePositiveId(binding.issueNumber) ||
+        !isGitSha(binding.head))) ||
     binding.target.id === binding.gate.id ||
     binding.event !== "workflow_dispatch" ||
     !gateWorkflowPath(binding.workflowPath) ||
     ![
       request.commit,
       binding.base,
-      binding.head,
       binding.tree,
       binding.workflowBlob,
     ]
@@ -80,7 +82,7 @@ async function readCommit(
 async function requireWorkflowBlob(
   scope: PrivateGateRepoRead,
   root: GitSha,
-  binding: PrivateGateBindingV1,
+  binding: PrivateGateExecutionBindingV1,
 ): Promise<void> {
   let current = root;
   const parts = binding.workflowPath.split("/");
@@ -115,14 +117,17 @@ async function requireWorkflowBlob(
 export async function requireGateGitBinding(
   target: PrivateGateRepoRead,
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<void> {
   const { binding } = request;
   const [base, staged] = await Promise.all([
     readCommit(target, binding.base),
     readCommit(gate, request.commit),
   ]);
-  if (staged.parents.length !== 0 || staged.tree !== binding.tree) {
+  if (
+    staged.parents.length !== 0 || staged.tree !== binding.tree ||
+    (binding.kind === "base" && base.tree !== binding.tree)
+  ) {
     gateFailure("commit_mismatch");
   }
   await Promise.all([
@@ -153,7 +158,7 @@ export async function requireGateDefaultTip(
 
 export async function readGateStagedRef(
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<"absent" | "exact"> {
   const response = await gate.request(
     "GET",
@@ -172,7 +177,7 @@ export async function readGateStagedRef(
 
 export async function requireGateStagedRef(
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<void> {
   if (await readGateStagedRef(gate, request) !== "exact") {
     gateFailure("ref_mismatch");
@@ -215,7 +220,7 @@ export interface NativePrivateGateRun {
 
 export function parseNativeGateRun(
   input: unknown,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   requireBoundHead = true,
 ): NativePrivateGateRun {
   const { binding } = request;

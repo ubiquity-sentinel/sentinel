@@ -1,6 +1,7 @@
 import { type GitSha, isGitSha } from "../src/contracts/brands.ts";
 import type { PortResultV1, StateReadView } from "../src/contracts/ports.ts";
 import type {
+  PrivateGateBaseBindingV1,
   PrivateGateEnrollmentV1,
   PrivateGateReceiptV1,
   PrivateGateRepositoryV1,
@@ -97,6 +98,9 @@ export interface PrivateGateFinalizeMinutesV1 {
     targetId: number,
     workId: string,
   ): Promise<PortResultV1<readonly PrivateGateStateV1[]>>;
+  listAttributionForRepair?(targetId: number, workId: string): Promise<
+    PortResultV1<readonly PrivateGateStateV1<PrivateGateBaseBindingV1>[]>
+  >;
   verifyLanding(
     receipt: PrivateGateReceiptV1,
     mergeSha: GitSha,
@@ -112,6 +116,7 @@ interface FinalizedGateMinutesInput
   incompleteDeliveries: boolean;
   incompleteRequests: boolean;
   landedWithoutReceipt?: number;
+  incompleteAttribution?: boolean;
 }
 
 function receiptMatches(
@@ -143,6 +148,10 @@ export async function readFinalizedPrivateGateMinutes(
     incompleteRequests: false,
   };
   if (input.enrollments.length === 0) return result;
+  const attribution: PrivateGateStateV1<PrivateGateBaseBindingV1>[] = [];
+  if (input.listAttributionForRepair !== undefined) {
+    result.attributionRequests = attribution;
+  }
   const current = await input.state.readRepair();
   if (!current.ok || current.value.status !== "found") throw new Error();
   if (current.value.head === input.startHead) return result;
@@ -174,6 +183,14 @@ export async function readFinalizedPrivateGateMinutes(
       `${work.repository.owner}/${work.repository.name}`.toLowerCase(),
     );
     if (target === undefined) continue;
+    if (input.listAttributionForRepair !== undefined) {
+      const bases = await input.listAttributionForRepair(target.id, work.id)
+        .catch(() => null);
+      if (!bases?.ok) {
+        result.incompleteAttribution = true;
+        result.incompleteDeliveries ||= closing;
+      } else attribution.push(...bases.value);
+    }
     const history = await input.listForRepair(target.id, work.id).catch(() =>
       null
     );
