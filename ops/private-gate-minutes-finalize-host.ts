@@ -1,5 +1,5 @@
 import type { HostedControllerProfileV1 } from "../src/contracts/hosted-controller-deployment.ts";
-import type { Clock, StateReadView } from "../src/contracts/ports.ts";
+import type { Clock } from "../src/contracts/ports.ts";
 import {
   PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
   PRIVATE_GATE_ENROLLMENT_VARIABLE,
@@ -11,7 +11,11 @@ import {
   PRIVATE_GATE_TOKEN_FILE_ENV,
 } from "../src/host/private-gate-token.ts";
 import { FINALIZE_METRICS_BUDGET_MS } from "../src/host/throughput-metrics-finalize.ts";
-import { GitPrivateGateStore } from "../src/state/private-gate-store.ts";
+import { createReleaseStateStore } from "../src/state/mod.ts";
+import {
+  GitPrivateGateStore,
+  privateGateDeadlineRunner,
+} from "../src/state/private-gate-store.ts";
 import type { GitStateStoreOptions } from "../src/state/state-git.ts";
 import {
   emitFinalizedPrivateGateMinutes,
@@ -26,7 +30,6 @@ export async function emitHostedPrivateGateMinutes(input: {
   clock: Clock;
   env(name: string): string | undefined;
   stepSummaryPath: string | undefined;
-  state: Pick<StateReadView, "readRepair" | "readRepairAt">;
   gateStore: Omit<GitStateStoreOptions, "role">;
 }): Promise<void> {
   if (!input.profile.privateGate || !input.stepSummaryPath) {
@@ -46,10 +49,16 @@ export async function emitHostedPrivateGateMinutes(input: {
   }
   if (enrollments.length === 0) return;
   const deadline = input.clock.now() + FINALIZE_METRICS_BUDGET_MS;
-  const store = new GitPrivateGateStore({
-    ...input.gateStore,
-    remainingMs: () => deadline - input.clock.now(),
+  const runner = privateGateDeadlineRunner(
+    input.gateStore,
+    () => deadline - input.clock.now(),
+  );
+  const state = createReleaseStateStore({
+    remoteUrl: input.gateStore.remoteUrl,
+    scratchDir: `${input.gateStore.scratchDir}/repair-state`,
+    runner,
   });
+  const store = new GitPrivateGateStore({ ...input.gateStore, runner });
   const tokens = consumePrivateGateTokenFileV1(
     input.env(PRIVATE_GATE_TOKEN_FILE_ENV),
   );
@@ -64,7 +73,7 @@ export async function emitHostedPrivateGateMinutes(input: {
     stepSummaryPath: input.stepSummaryPath,
     open: gate.open,
     enrollments,
-    state: input.state,
+    state,
     listForRepair: (targetId, workId) => store.listForRepair(targetId, workId),
     listAttributionForRepair: (targetId, workId) =>
       store.listAttributionForRepair(targetId, workId),

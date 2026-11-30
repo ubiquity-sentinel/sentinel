@@ -606,7 +606,6 @@ export async function main(): Promise<void> {
         }
       },
       stepSummaryPath: runSummary?.stepSummaryPath,
-      state,
       gateStore: {
         scratchDir: joinPath(sentinelDir, "private-gate-minutes"),
         remoteUrl: REMOTE_URL,

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { emitHostedPrivateGateMinutes } from "../../ops/private-gate-minutes-finalize-host.ts";
 import { PRIVATE_GATE_START_HEAD_ENV } from "../../ops/private-gate-minutes-finalize.ts";
-import { portOk } from "../../src/contracts/ports.ts";
+import { PRIVATE_GATE_STATE_REF } from "../../src/state/private-gate-store.ts";
+import {
+  createRepairStateStore,
+  DenoGitRunner,
+  type GitRunnerV1,
+  REPAIR_STATE_REF,
+} from "../../src/state/mod.ts";
 import { FINALIZE_METRICS_BUDGET_MS } from "../../src/host/throughput-metrics-finalize.ts";
 import {
   HOSTED_CONTROLLER_PROFILES,
@@ -14,7 +20,7 @@ import { createPrivateGateHostV1 } from "../../src/host/private-gate-host.ts";
 import { carriedMergeMarker } from "../../src/repair/carried-review.ts";
 import { mergeIntentKey } from "../../src/repair/keys.ts";
 import { check, ciFirstRig } from "../repair/ci-first-rig.ts";
-import { SHA1, SHA3, T0 } from "../state/helpers.ts";
+import { makeRemoteCtx, SHA1, SHA3, T0 } from "../state/helpers.ts";
 import { makeTrainWorld } from "./delivery-train-rig.ts";
 import {
   BASE,
@@ -253,8 +259,11 @@ Deno.test("malformed enrollment finalizer appends one fixed line with no eligibl
         assert.equal(name, PRIVATE_GATE_ENROLLMENT_VARIABLE);
         return "{unstructured fixture text";
       },
-      state: { readRepair: forbidden, readRepairAt: forbidden },
-      gateStore: { scratchDir: "unused", remoteUrl: "unused" },
+      gateStore: {
+        scratchDir: "unused",
+        remoteUrl: "unused",
+        runner: { runGit: forbidden },
+      },
     });
     assert.deepEqual((await Deno.readTextFile(path)).trim().split("\n"), [
       "Invalid private gate enrollment document. Private target merges are on hold.",
@@ -264,19 +273,14 @@ Deno.test("malformed enrollment finalizer appends one fixed line with no eligibl
   }
 });
 
-Deno.test("private gate billing finalization passes one remaining deadline to each journal Git command", async () => {
+Deno.test("private gate billing finalization passes one remaining deadline to snapshot and journal Git commands", async () => {
   const dir = await Deno.makeTempDir({
-    dir: ".",
+    dir: Deno.cwd(),
     prefix: "gate-finalizer-deadline-",
   });
   const stepSummaryPath = `${dir}/summary`;
   const record = foreignRecord();
   const initial = repairSnapshot([record], []);
-  const current = {
-    ...initial,
-    sequence: initial.sequence + 1,
-    work: [{ ...record, updatedAt: record.updatedAt + 1 }],
-  };
   const enrollment = JSON.stringify({
     version: 1,
     targets: [{
@@ -292,60 +296,73 @@ Deno.test("private gate billing finalization passes one remaining deadline to ea
       ciPaths: [],
     }],
   });
-  let now = T0;
-  const timeouts: (number | undefined)[] = [];
-  const input = {
-    profile,
-    clock: { now: () => now },
-    stepSummaryPath,
-    env(name: string) {
-      if (name === PRIVATE_GATE_START_HEAD_ENV) return SHA1;
-      if (name === PRIVATE_GATE_ENROLLMENT_VARIABLE) return enrollment;
-      return undefined;
-    },
-    state: {
-      readRepair: () =>
-        Promise.resolve(
-          portOk({
-            status: "found" as const,
-            head: SHA3,
-            snapshot: current,
-            ref: null,
-          }),
-        ),
-      readRepairAt: () =>
-        Promise.resolve(
-          portOk({
-            status: "found" as const,
-            head: SHA1,
-            snapshot: initial,
-            ref: null,
-          }),
-        ),
-    },
-    gateStore: {
-      scratchDir: `${dir}/journal`,
-      remoteUrl: "fixture-remote",
-      runner: {
-        runGit(_args: string[], options: { timeoutMs?: number }) {
-          timeouts.push(options.timeoutMs);
-          now += 25;
-          return Promise.resolve({
-            ok: false,
-            code: 1,
-            stdout: "",
-            stderr: "",
-          });
-        },
-      },
-    },
-  };
   try {
+    const { remoteUrl } = await makeRemoteCtx(dir, {
+      PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+    });
+    const real = new DenoGitRunner(`${dir}/git-home`);
+    const writer = createRepairStateStore({
+      scratchDir: `${dir}/writer`,
+      remoteUrl,
+      runner: real,
+    });
+    const saved = await writer.writeRepair(initial, null);
+    assert.ok(saved.ok && saved.value.status === "applied");
+    const start = saved.value.head;
+    const next = await writer.writeRepair({
+      ...initial,
+      stateHead: start,
+      updatedAt: T0 + 1,
+      sequence: initial.sequence + 1,
+      work: [{ ...record, updatedAt: record.updatedAt + 1 }],
+    }, start);
+    assert.ok(next.ok && next.value.status === "applied");
+
+    let now = T0;
+    const commands: Array<
+      { args: string[]; timeout: number | undefined; at: number }
+    > = [];
+    const runner: GitRunnerV1 = {
+      runGit(args, options) {
+        commands.push({ args, timeout: options.timeoutMs, at: now });
+        now += 25;
+        return real.runGit(args, options);
+      },
+    };
+    const input = {
+      profile,
+      clock: { now: () => now },
+      stepSummaryPath,
+      env(name: string) {
+        if (name === PRIVATE_GATE_START_HEAD_ENV) return start;
+        if (name === PRIVATE_GATE_ENROLLMENT_VARIABLE) return enrollment;
+        return undefined;
+      },
+      gateStore: { scratchDir: `${dir}/journal`, remoteUrl, runner },
+    };
     await emitHostedPrivateGateMinutes(input);
-    assert.deepEqual(timeouts, [
-      FINALIZE_METRICS_BUDGET_MS,
-      FINALIZE_METRICS_BUDGET_MS - 25,
-    ]);
+    assert.equal(
+      commands.filter(({ args }) =>
+        args[0] === "fetch" &&
+        args.some((arg) => arg.includes(REPAIR_STATE_REF))
+      ).length,
+      2,
+    );
+    assert.ok(
+      commands.some(({ args }) =>
+        args[0] === "merge-base" && args.includes(start)
+      ),
+    );
+    assert.ok(
+      commands.some(({ args }) =>
+        args[0] === "ls-remote" && args.includes(PRIVATE_GATE_STATE_REF)
+      ),
+    );
+    for (const { args, timeout, at } of commands) {
+      assert.equal(timeout, FINALIZE_METRICS_BUDGET_MS - (at - T0), args[0]);
+    }
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

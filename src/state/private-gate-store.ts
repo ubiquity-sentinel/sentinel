@@ -28,6 +28,7 @@ import {
 import { matchesPrivateGateLanding } from "./private-gate-landing.ts";
 import {
   DenoGitRunner,
+  type GitRunnerV1,
   type GitStateStoreOptions,
   type OpContext,
   randomHex,
@@ -48,32 +49,41 @@ export interface PrivateGateStoreOptions
   remainingMs?: () => number;
 }
 
+export function privateGateDeadlineRunner(
+  options: Pick<GitStateStoreOptions, "scratchDir" | "runner">,
+  remainingMs: () => number,
+): GitRunnerV1 {
+  let runner = options.runner;
+  return {
+    runGit(args, opts) {
+      const remaining = remainingMs();
+      if (!(remaining > 0)) {
+        return Promise.resolve({
+          ok: false,
+          code: -1,
+          stdout: "",
+          stderr: "",
+        });
+      }
+      runner ??= new DenoGitRunner(`${options.scratchDir}/state-git-home`);
+      return runner.runGit(args, {
+        ...opts,
+        timeoutMs: Math.min(opts.timeoutMs ?? remaining, remaining),
+      });
+    },
+  };
+}
+
 /** Only the requested file is decoded. A damaged peer cannot poison this row. */
 export class GitPrivateGateStore extends StateGitTransport
   implements PrivateGateStoreV1 {
   constructor({ remainingMs, ...options }: PrivateGateStoreOptions) {
-    let runner = options.runner;
     super({
       ...options,
       role: "repair",
-      runner: remainingMs === undefined ? runner : {
-        runGit(args, opts) {
-          const remaining = remainingMs();
-          if (!(remaining > 0)) {
-            return Promise.resolve({
-              ok: false,
-              code: -1,
-              stdout: "",
-              stderr: "",
-            });
-          }
-          runner ??= new DenoGitRunner(`${options.scratchDir}/state-git-home`);
-          return runner.runGit(args, {
-            ...opts,
-            timeoutMs: Math.min(opts.timeoutMs ?? remaining, remaining),
-          });
-        },
-      },
+      runner: remainingMs === undefined
+        ? options.runner
+        : privateGateDeadlineRunner(options, remainingMs),
     });
   }
 
