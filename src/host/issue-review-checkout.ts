@@ -28,6 +28,16 @@ export function shareCandidateReviewCheckout(
     ordinaryOwners--;
     available();
   };
+  const holdOrdinary = () => {
+    ordinaryOwners++;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        releaseOrdinary();
+      }
+    };
+  };
   const snapshot: GitReviewSnapshotCaptureV1 = {
     async capture(input) {
       if (candidateOwner) return reviewCheckoutBusyRefusal();
@@ -42,14 +52,7 @@ export function shareCandidateReviewCheckout(
     },
     acquirePreparation(digest) {
       if (candidateOwner || !captured.has(digest)) return null;
-      ordinaryOwners++;
-      let released = false;
-      return () => {
-        if (!released) {
-          released = true;
-          releaseOrdinary();
-        }
-      };
+      return holdOrdinary();
     },
   };
   const reviewer: CodexReviewPrepareCapabilityV1 = {
@@ -94,6 +97,13 @@ export function shareCandidateReviewCheckout(
   return {
     snapshot,
     reviewer,
+    acquireOrdinary(): Disposable | null {
+      if (candidateOwner) {
+        waiting = true;
+        return null;
+      }
+      return { [Symbol.dispose]: holdOrdinary() };
+    },
     acquireCandidate(): (() => void) | null {
       if (candidateOwner || ordinaryOwners) {
         waiting = true;

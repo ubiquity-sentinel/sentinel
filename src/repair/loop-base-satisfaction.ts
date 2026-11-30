@@ -43,7 +43,7 @@ import {
   persistWork,
   replaceWorkMutation,
 } from "./loop-state.ts";
-import { configFor } from "./loop-records.ts";
+import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
 import { readBase } from "./loop-task-context.ts";
 import type {
   LoopContextV1,
@@ -102,6 +102,7 @@ export async function resumeBaseSatisfaction(
   if (record.nextStep === "blocked") {
     return persistWork(deps, context, holdNoChange(record, deps.clock.now()));
   }
+  let priorCheckoutRefund = false;
   if (record.intent?.kind === "issue_closure") {
     const admission = record.intent.requestId;
     if (!admission) {
@@ -127,6 +128,16 @@ export async function resumeBaseSatisfaction(
       if (settled.kind !== "progress") return settled;
       return { kind: "progress" };
     }
+    priorCheckoutRefund = charge?.outcome === "confirmed_not_submitted" &&
+      charge.proofRef === reviewCheckoutBusyProofRef(admission) &&
+      charge.purpose === "review_request" && charge.taskId === record.id &&
+      sameRepositoryIdentity(charge.repository, record.repository) &&
+      charge.attempt === record.counters.reviewRounds &&
+      charge.head === record.target.base &&
+      charge.head === record.intent.expectedHead &&
+      charge.head === record.intent.observedBase &&
+      record.intent.branch === null && record.intent.pr === null &&
+      record.intent.resultId === null;
   }
   // A hold written before the bound existed gets its full window now; every
   // hold then ends here once its bound passes without a completed review.
@@ -191,7 +202,8 @@ export async function resumeBaseSatisfaction(
   // A re-arm over an older review preserves that intent and moves wait.since.
   const retryWindow = record.intent?.failure;
   const retried = retryWindow !== undefined && retryWindow.attempts > 1;
-  const retryUsed = retried && record.intent?.kind === "issue_closure" &&
+  const retryUsed = retried && !priorCheckoutRefund &&
+    record.intent?.kind === "issue_closure" &&
     record.intent.startedAt === record.wait?.since;
   if (expired || retryUsed) {
     return persistWork(
@@ -249,6 +261,10 @@ export async function resumeBaseSatisfaction(
   }
   if (deps.clock.now() >= latestStartAt) {
     return { kind: "deferred", detail: "base review start deadline reached" };
+  }
+  using checkout = deps.github.tryAcquireOrdinaryReviewCheckout?.();
+  if (checkout === null) {
+    return { kind: "deferred", detail: "independent review checkout is in use" };
   }
   const round = Math.max(
     record.counters.reviewRounds,
@@ -343,6 +359,8 @@ export async function resumeBaseSatisfaction(
       reviewCheckoutBusyProofRef(admission),
     );
     if (refunded.kind !== "progress") return refunded;
+    // On replay the new refunded intent identifies the unused retry.
+    if (priorCheckoutRefund) return refunded;
     // Retain the producing admission and the existing window. The refunded
     // ordinal is still occupied, so the next exam has a distinct reservation.
     return persistAfterSettlement(

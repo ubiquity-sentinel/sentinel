@@ -1,6 +1,7 @@
 import { AUTHOR_NOT_ADMITTED_PARK } from "./issue-admission.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: review request. */
+import { canonicalStringify } from "../contracts/canonical.ts";
 import type { ReviewObservationV1 } from "../contracts/ports.ts";
 import { REVIEW_TASK_SHAPE_DETAIL } from "../contracts/review-receipt.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
@@ -13,6 +14,7 @@ import {
 } from "../github/reviewer-policy.ts";
 import {
   persistAfterSettlement,
+  reconcileRefundedReviewIntent,
   settleReviewCharge,
 } from "./loop-accounting.ts";
 import {
@@ -70,16 +72,25 @@ async function deferUnsubmittedReview(
     proofRef,
   );
   if (refunded.kind !== "progress") return refunded;
-  const now = deps.clock.now();
-  const cleared = countReviewRound(clearIntent(record, now), now);
-  const persisted = await persistAfterSettlement(
-    deps,
-    context.bounds,
-    replaceWorkMutation(cleared),
-  );
-  return persisted.kind === "progress"
-    ? { kind: "deferred", detail }
-    : persisted;
+  const fresh = await loadSnapshot(deps, context.bounds);
+  if (fresh === null) {
+    return { kind: "state_error", detail: "repair state unavailable" };
+  }
+  const current = fresh.snapshot.work.find((work) => work.id === record.id);
+  if (
+    current === undefined ||
+    canonicalStringify(current.intent) !== canonicalStringify(record.intent)
+  ) {
+    return { kind: "deferred", detail: "review intent moved after refund" };
+  }
+  const cleanup = await reconcileRefundedReviewIntent(deps, fresh, current);
+  if (cleanup === null) {
+    return {
+      kind: "state_error",
+      detail: "review refund settlement unconfirmed",
+    };
+  }
+  return cleanup.kind === "progress" ? { kind: "deferred", detail } : cleanup;
 }
 
 export async function requestReviewFor(
@@ -277,6 +288,13 @@ export async function requestReviewFor(
     "resume",
   );
   if (queueBeforeAdmission !== null) return queueBeforeAdmission;
+  using checkout = deps.github.tryAcquireOrdinaryReviewCheckout?.();
+  if (checkout === null) {
+    return {
+      kind: "deferred",
+      detail: "independent review checkout is in use",
+    };
+  }
   const reservation = await deps.budget.reserveModelStart({
     repository: record.repository,
     taskId: record.id,
@@ -367,8 +385,8 @@ export async function requestReviewFor(
       ),
     );
   }
-  // admitted, or duplicate whose prior reservation is still reserved: the
-  // identical admission is completed exactly once, never charged twice.
+  // A duplicate may have started earlier. Its saved intent enables
+  // observation, and only a fresh admission reaches any start or refund.
   const reservationId = reservation.reservation.id;
 
   // The admission write moved the state head; reload before persisting intent.
@@ -418,6 +436,9 @@ export async function requestReviewFor(
     "resume",
   );
   if (intendedGuard !== null) return intendedGuard;
+  if (reservation.status === "duplicate") {
+    return settleReviewCharge(deps, fresh, reservationId, "ambiguous");
+  }
 
   // Recheck the shared gate immediately before the requestReview call: the
   // reservation and intent writes were awaited wall-clock work. A cooldown

@@ -655,6 +655,7 @@ export function composeLocalGitHub(
       ...(custody instanceof ReviewOwnerChannelClient ? { custody } : {}),
     });
     const port: GitHubPort = host.port;
+    port.tryAcquireOrdinaryReviewCheckout = checkoutOwnership.acquireOrdinary;
     if (input.priorIssuePublicationIdentity !== undefined) {
       Object.assign(port, {
         priorIssuePublicationIdentity: input.priorIssuePublicationIdentity,
