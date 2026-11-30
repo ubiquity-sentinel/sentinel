@@ -210,7 +210,10 @@ Deno.test("review-first scheduling: hosted fanout keeps pending, reviewing and l
   });
   const state = stateWith([pending, reviewing, legacy, unrelated]);
   const run = { runId: 41, runAttempt: 1 };
-  const root = await Deno.makeTempDir({ prefix: "review-first-fanout-" });
+  const root = await Deno.makeTempDir({
+    dir: Deno.cwd(),
+    prefix: "review-first-fanout-",
+  });
   try {
     const artifactRoot = root + "/.sentinel-matrix";
     const output = root + "/output";
