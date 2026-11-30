@@ -275,6 +275,12 @@ export interface IssueCandidateReviewStoreV1 {
 }
 
 export interface IssueCandidateReviewPortV1 {
+  /** Hosted starts return through the verified owner's existing completion and drain lifecycle. */
+  submit?(
+    input: Parameters<IssueCandidateReviewPortV1["run"]>[0],
+  ): Promise<PortResultV1<"submitted" | "pending">>;
+  nextCompletion?(): Promise<void> | null;
+  owns?(requestId: string): boolean;
   /** Persist a terminal result retained by the original owner; never starts a review. */
   recover?(
     input: { running: IssueCandidateRunningV1; deadline: number },

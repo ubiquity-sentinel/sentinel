@@ -14,6 +14,8 @@ import {
   portError,
   portOk,
   type PortResultV1,
+  type ReviewDrainReportV1,
+  type ReviewDrainRequestV1,
   type StateReadView,
 } from "../contracts/ports.ts";
 import {
@@ -30,6 +32,10 @@ import {
   isIssueCandidateHeld,
 } from "../repair/issue-candidate-markers.ts";
 import { completeNonPullReview } from "./base-review-native.ts";
+import {
+  CandidateReviewLifecycle,
+  type CandidateReviewOperation,
+} from "./candidate-review-lifecycle.ts";
 import type { CandidateReviewOwnerCustodyV1 } from "./candidate-review-owner.ts";
 import type { GitHubApiClient } from "./client.ts";
 import { reviewResultDigest } from "./review-result-parser.ts";
@@ -65,13 +71,47 @@ export interface CandidateReviewServiceOptionsV1 {
   }): Promise<PortResultV1<void>>;
   custody?: CandidateReviewOwnerCustodyV1;
   pauseBeforeRetry?: (milliseconds: number) => Promise<void>;
+  acquireReviewCheckout?: () => (() => void) | null;
 }
 
 /** Native issue review of the exact preserved candidate before it is published. */
 export class CandidateReviewService implements CandidateReviewRuntime {
   private readonly pendingReady = new Map<string, IssueCandidateReadyV1>();
+  private readonly lifecycle: CandidateReviewLifecycle;
 
-  constructor(private readonly options: CandidateReviewServiceOptionsV1) {}
+  constructor(private readonly options: CandidateReviewServiceOptionsV1) {
+    this.lifecycle = new CandidateReviewLifecycle(
+      options.clock,
+      (input, operation) => this.runCandidate(input, operation),
+      options.acquireReviewCheckout,
+    );
+  }
+
+  submit(
+    input: Parameters<CandidateReviewRuntime["run"]>[0],
+  ): Promise<PortResultV1<"submitted" | "pending">> {
+    return this.lifecycle.submit(input);
+  }
+
+  onCompletion(listener: (requestId: string) => void): () => void {
+    return this.lifecycle.onCompletion(listener);
+  }
+
+  active(): boolean {
+    return this.lifecycle.active();
+  }
+
+  owns(requestId: string): boolean {
+    return this.lifecycle.owns(requestId);
+  }
+
+  nextCompletion(): Promise<void> | null {
+    return this.lifecycle.nextCompletion();
+  }
+
+  drain(input: ReviewDrainRequestV1): Promise<ReviewDrainReportV1> {
+    return this.lifecycle.drain(input);
+  }
 
   async restore(record: WorkRecordV1): Promise<PortResultV1<void>> {
     const { base, head, candidateState } = record.target;
@@ -165,6 +205,9 @@ export class CandidateReviewService implements CandidateReviewRuntime {
   async run(
     input: Parameters<CandidateReviewRuntime["run"]>[0],
   ): ReturnType<CandidateReviewRuntime["run"]> {
+    if (this.options.acquireReviewCheckout !== undefined) {
+      return await this.lifecycle.run(input);
+    }
     try {
       return await this.runCandidate(input);
     } catch {
@@ -176,6 +219,7 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     { record, intent, task, latestStartAt, settleBy }: Parameters<
       CandidateReviewRuntime["run"]
     >[0],
+    operation?: CandidateReviewOperation,
   ): ReturnType<CandidateReviewRuntime["run"]> {
     const { options } = this;
     const { binding, requestId } = intent;
@@ -206,6 +250,7 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     if (canonicalStringify(claimed.value) !== canonicalStringify(intent)) {
       return portError("invalid", "candidate review intent is not durable");
     }
+    if (operation !== undefined) operation.phase = "intent";
     const prior = await options.store.read(options.repository, key, "ready");
     if (!prior.ok) return prior;
     if (prior.value !== null) return await this.reuse(prior.value, intent);
@@ -242,6 +287,9 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     if (!admitted.ok) return admitted;
     const source = await this.currentTask(checkedTask.statement);
     if (!source.ok) return source;
+    if (operation !== undefined && !operation.admitsStart()) {
+      return portError("unavailable", "candidate review admission is closed");
+    }
     const restored = await this.restore(record);
     if (!restored.ok) return restored;
     const observedTree = await options.client.readCommitTree(binding.head);
@@ -266,7 +314,7 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     const completed = await completeNonPullReview({
       label: "candidate review",
       clock: options.clock,
-      reviewer: options.reviewer,
+      reviewer: operation?.wrap(options.reviewer) ?? options.reviewer,
       snapshot,
       task: checkedTask.statement,
       requestId,
@@ -275,6 +323,12 @@ export class CandidateReviewService implements CandidateReviewRuntime {
       latestStartAt,
       settleBy,
       beforeStart: async (execution) => {
+        if (operation !== undefined && !operation.admitsStart()) {
+          return portError(
+            "unavailable",
+            "candidate review admission is closed",
+          );
+        }
         const freshSource = await this.currentTask(checkedTask.statement);
         if (!freshSource.ok) return freshSource;
         const freshPull = await this.currentPull(record);
@@ -311,6 +365,15 @@ export class CandidateReviewService implements CandidateReviewRuntime {
             "unavailable",
             "candidate review start claim is not durable",
           );
+        }
+        if (operation !== undefined) {
+          operation.phase = "running";
+          if (!operation.admitsStart()) {
+            return portError(
+              "unavailable",
+              "candidate review admission is closed",
+            );
+          }
         }
         await options.custody?.armCandidateReview({ requestId, execution });
         return portOk(undefined);
