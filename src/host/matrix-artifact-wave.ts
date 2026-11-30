@@ -24,6 +24,8 @@ import {
 import { candidateBranch } from "../repair/keys.ts";
 import { isCiCorrectionFinding } from "../repair/ci-rejection.ts";
 import { conflictResolutionInFlight } from "../repair/conflict-resolution.ts";
+import { candidateCorrectionAnchor } from "../repair/issue-candidate-markers.ts";
+import { matchesUnpublishedCorrectionRequest } from "../repair/unpublished-correction.ts";
 import { resolvedConflictCandidate } from "./matrix-conflict-candidate.ts";
 import {
   MATRIX_CELL_LOG_SETTLE_MS,
@@ -261,6 +263,13 @@ export async function recoverMatrixArtifactWaves(context: {
         ) refuse();
       }
       if (
+        task.intent?.kind === "implementation" &&
+        candidateCorrectionAnchor(task) !== null
+      ) {
+        if (!await matchesUnpublishedCorrectionRequest(task, cell.request)) {
+          refuse();
+        }
+      } else if (
         task.intent?.kind === "implementation" &&
         cell.request.checkoutBase !== undefined &&
         (task.source.kind !== "issue" ||

@@ -25,6 +25,11 @@ import {
   implementationReceiptFailureDetail,
 } from "../repair/attempt-policy.ts";
 import { isProviderThrottledReceiptV1 } from "../repair/model-port-retry.ts";
+import { candidateCorrectionAnchor } from "../repair/issue-candidate-markers.ts";
+import {
+  heldCorrectionBase,
+  matchesUnpublishedCorrectionRequest,
+} from "../repair/unpublished-correction.ts";
 import type { MatrixBundleExporterV1 } from "./matrix-git.ts";
 import { sameRepository } from "./matrix-identity.ts";
 import type { CiEvidenceReaderV1 } from "../repair/ci-evidence-types.ts";
@@ -242,6 +247,14 @@ export async function runMatrixCell(
   ) {
     return refuse("not_started", "planned reservation is not reserved");
   }
+  const exactCheckoutBase = candidateCorrectionAnchor(record) !== null ||
+    heldCorrectionBase(record, cell.request) !== undefined;
+  if (
+    exactCheckoutBase &&
+    !await matchesUnpublishedCorrectionRequest(record, cell.request)
+  ) {
+    return refuse("not_started", "planned unpublished correction changed");
+  }
 
   // A CI correction's failure evidence is read now, after the admission is
   // verified and within the time the start can spare (never a refusal);
@@ -275,10 +288,13 @@ export async function runMatrixCell(
   // checkout and validates the request against its configured model/effort.
   let receipt: PortResultV1<ModelRunReceiptV1>;
   try {
-    receipt = ciEvidence === undefined
+    receipt = ciEvidence === undefined && !exactCheckoutBase
       ? await deps.model.runModel(cell.request)
       : await deps.model.runModel(cell.request, {
-        untrustedCiEvidence: ciEvidence,
+        ...(exactCheckoutBase ? { exactCheckoutBase } : {}),
+        ...(ciEvidence === undefined
+          ? {}
+          : { untrustedCiEvidence: ciEvidence }),
       });
   } catch {
     // A thrown port error is not proof of non-start. Emit the same bounded

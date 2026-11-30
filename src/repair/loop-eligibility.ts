@@ -1,3 +1,7 @@
+import {
+  candidateCorrectionAnchor,
+  isIssueCandidateMode,
+} from "./issue-candidate-markers.ts";
 /** Repair loop internals: eligibility. */
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
@@ -203,6 +207,11 @@ export function isMatrixImplementationReadyV1(
   }
   if (record.target.branch === null) return false;
   if (config.sessionBound === null) return false;
+  if (isIssueCandidateMode(record)) {
+    return record.intent === null &&
+      candidateCorrectionAnchor(record) !== null &&
+      candidateState?.preserved?.head === record.target.head;
+  }
   return record.target.head === null ||
     // A dead worker-local candidate has no publishable artifact, so its fresh
     // base start overwrites nothing (see `unpublishedLocalCandidateShape`).

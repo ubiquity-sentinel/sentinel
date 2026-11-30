@@ -1,3 +1,4 @@
+import { isIssueCandidateMode } from "../repair/issue-candidate-markers.ts";
 import { reconcileExistingPrs } from "../repair/loop-existing-pr.ts";
 /** Trusted serialized planning, decomposition and admission diagnostics. */
 import { deriveReservationId } from "../budget/mod.ts";
@@ -758,6 +759,7 @@ export async function planMatrixWave(
     // A pending conflict resolution continues one published candidate and is
     // never decomposed.
     if (
+      !isIssueCandidateMode(record) &&
       pendingConflictResolution(record.intent) === null &&
       isDecompositionEligible(record, context.snapshot)
     ) {

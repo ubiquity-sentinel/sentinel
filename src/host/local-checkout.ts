@@ -27,6 +27,7 @@ export async function ensureTaskCheckout(input: {
   sourcePath: string;
   scratch: string;
   trustedPath: string;
+  requireExactBase?: boolean;
 }): Promise<
   { ok: true; checkout: string; commitBase: GitSha } | { ok: false }
 > {
@@ -121,6 +122,18 @@ export async function ensureTaskCheckout(input: {
   });
   const head = headRead.code === 0 ? headRead.stdout.trim() : "";
   if (!isGitSha(head)) return { ok: false };
+  if (input.requireExactBase === true) {
+    if (head !== input.base) return { ok: false };
+    const status = await runTrustedGitResult({
+      args: ["-C", checkout, "status", "--porcelain", "--untracked-files=all"],
+      cwd: input.stateRoot,
+      scratch: input.scratch,
+      trustedPath: input.trustedPath,
+    });
+    return status.code === 0 && status.stdout === ""
+      ? { ok: true, checkout, commitBase: head }
+      : { ok: false };
+  }
   const ancestor = await runTrustedGitResult({
     args: ["-C", checkout, "merge-base", "--is-ancestor", input.base, head],
     cwd: input.stateRoot,

@@ -1,3 +1,7 @@
+import {
+  afterIssueCandidatePreservation,
+  isIssueCandidateHeld,
+} from "./issue-candidate-markers.ts";
 import { PUSH_GUARD_REFUSALS } from "../github/push-content-guard.ts";
 import {
   guardQueueOperation,
@@ -245,6 +249,15 @@ export async function executeCandidatePreservation(
       };
       return persistWork(deps, context, recovered);
     }
+    // The indefinite compatibility wait already preserves this operation.
+    // Leave the record for the next ordinary cycle, without spending another
+    // step immediately replaying an ambiguous write in this one.
+    if (isIssueCandidateHeld(record)) {
+      return {
+        kind: "deferred",
+        detail: "candidate preservation acknowledgement unavailable",
+      };
+    }
     // A generic transport/CAS/permission failure is not permanent loss: keep
     // the same intent/head/accounting and reconcile the same operation later.
     return persistWork(
@@ -260,12 +273,16 @@ export async function executeCandidatePreservation(
   return persistWork(
     deps,
     context,
-    setCandidateState(
-      clearIntent(record, at),
-      {
-        preserved: candidate,
-        publishedHead,
-      },
+    afterIssueCandidatePreservation(
+      record,
+      setCandidateState(
+        clearIntent(record, at),
+        {
+          preserved: candidate,
+          publishedHead,
+        },
+        at,
+      ),
       at,
     ),
   );

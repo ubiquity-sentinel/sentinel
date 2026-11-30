@@ -1,3 +1,4 @@
+import { isIssueCandidateHeld } from "./issue-candidate-markers.ts";
 /**
  * m04-repair: deterministic selection. Pure ranking of eligible work records
  * into the plan's fixed priority order: delivery bookkeeping first, then
@@ -164,6 +165,7 @@ export interface RankedWorkV1 {
  */
 export function isWaiting(record: WorkRecordV1, now: number): boolean {
   if (record.wait === null) return false;
+  if (isIssueCandidateHeld(record)) return false;
   if (record.wait.until === null || baseReviewHeld(record)) return true;
   return now < record.wait.until;
 }

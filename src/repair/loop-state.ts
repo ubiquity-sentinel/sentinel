@@ -1,3 +1,8 @@
+import {
+  candidateHoldReason,
+  isIssueCandidateMode,
+  pendingIssueCandidatePreservation,
+} from "./issue-candidate-markers.ts";
 /** Repair loop internals: state. */
 import type { GitSha } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
@@ -270,6 +275,28 @@ async function persistTransitionOnce(
     lessons: [...base.lessons],
   };
   mutate(draft);
+  // V1 controllers skip a held candidate. A transient helper can change its
+  // wait while preserving the mode marker, so maintain the hold in the same
+  // CAS as that transition until exact COMMENT readback clears the marker.
+  for (let i = 0; i < draft.work.length; i++) {
+    const work = draft.work[i]!;
+    if (work === base.work[i]) continue;
+    if (
+      work.nextStep !== "work" ||
+      (!isIssueCandidateMode(work) &&
+        !pendingIssueCandidatePreservation(work)) ||
+      (work.wait?.reason === candidateHoldReason(work) &&
+        work.wait?.until === null)
+    ) continue;
+    draft.work[i] = {
+      ...work,
+      wait: {
+        reason: candidateHoldReason(work),
+        since: work.wait?.since ?? work.updatedAt,
+        until: null,
+      },
+    };
+  }
   // Settled step stamps of this pass ride along in this write (issue #326):
   // only on records the mutation left untouched and whose content is still
   // exactly the content they settled with.

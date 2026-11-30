@@ -203,7 +203,10 @@ export class LocalCheckoutModelPort implements ImplementationPort {
       return portError("unavailable", STATIC_MODEL_INPUT);
     }
     const checkoutBase = request.checkoutBase ?? request.base;
-    if (!isGitSha(checkoutBase)) {
+    if (
+      !isGitSha(checkoutBase) ||
+      (options?.exactCheckoutBase === true && checkoutBase === request.base)
+    ) {
       return portError("unavailable", STATIC_MODEL_INPUT);
     }
     // A conflict resolution merges a distinct new base into the published
@@ -287,6 +290,7 @@ export class LocalCheckoutModelPort implements ImplementationPort {
       sourcePath,
       scratch: this.input.scratch,
       trustedPath: this.input.trustedPath,
+      requireExactBase: options?.exactCheckoutBase,
     });
     if (!prepared.ok) return await failCheckout();
     // A conflict resolution starts from the exact published candidate with

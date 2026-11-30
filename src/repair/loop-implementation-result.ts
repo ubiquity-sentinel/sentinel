@@ -27,6 +27,12 @@ import { unappliedPatchOnly } from "./candidate-shape.ts";
 import { conflictResolutionInFlight } from "./conflict-resolution.ts";
 import { isProviderThrottledReceiptV1 } from "./model-port-retry.ts";
 import {
+  candidateCorrectionAnchor,
+  holdIssueCandidate,
+  isIssueCandidateHeld,
+  issueReviewFirstEnabled,
+} from "./issue-candidate-markers.ts";
+import {
   candidateBranch,
   candidatePreservationRef,
   implementationIntentKey,
@@ -72,13 +78,28 @@ async function guardedSettlement(
   context: LoopContextV1,
   record: WorkRecordV1,
   mutation: Parameters<typeof persistTransition>[2],
+  yieldAfterWrite = false,
 ): Promise<StepResultV1> {
   const fresh = await loadSnapshot(deps, context.bounds);
   if (fresh === null) {
     return { kind: "state_error", detail: "repair state unavailable" };
   }
   const guard = await guardQueueOperation(deps, fresh, record, "resume");
-  return guard ?? await persistTransition(deps, fresh, mutation);
+  if (guard !== null) return guard;
+  const result = await persistTransition(deps, fresh, mutation);
+  return yieldAfterWrite && result.kind === "progress"
+    ? { ...result, yield: true }
+    : result;
+}
+
+/** Keep the rejected head and its feedback when the replacement failed. */
+function holdFailedCorrection(
+  record: WorkRecordV1,
+  now: number,
+): WorkRecordV1 | null {
+  return candidateCorrectionAnchor(record) === null
+    ? null
+    : holdIssueCandidate(clearIntent(record, now), now);
 }
 
 /**
@@ -110,8 +131,7 @@ export async function settleFailedImplementation(
     now,
   );
   if (blocked.kind === "state_error") return blocked;
-  // The attempt-memory entry is persisted in the SAME state commit as the
-  // blocker it describes (atomic memory + outcome, never a torn pair).
+  // Persist the attempt memory and its outcome atomically.
   const memory = await attemptMemorySettlementMutationV1({
     record,
     detail,
@@ -119,15 +139,17 @@ export async function settleFailedImplementation(
     runtimeSha: deps.controllerSha,
     ...(classification === undefined ? {} : { classification }),
   });
+  const held = holdFailedCorrection(record, now);
   return guardedSettlement(deps, context, record, (draft) => {
     replaceWorkMutation(
-      detail === ATTEMPT_DETAIL_NO_CHANGE && noChangeIssue(record) &&
-        record.intent?.kind === "implementation"
-        ? holdNoChange(record, now)
-        : blocked,
+      held ??
+        (detail === ATTEMPT_DETAIL_NO_CHANGE && noChangeIssue(record) &&
+            record.intent?.kind === "implementation"
+          ? holdNoChange(record, now)
+          : blocked),
     )(draft);
     memory(draft);
-  });
+  }, held !== null);
 }
 
 /**
@@ -176,12 +198,17 @@ export async function handleModelReceipt(
   if (queueGuard !== null) return queueGuard;
   const now = deps.clock.now();
   const candidate = receipt.candidate;
+  const correction = candidateCorrectionAnchor(record);
+  const reviewFirst = record.source.kind === "issue" &&
+    (issueReviewFirstEnabled(deps) ||
+      isIssueCandidateHeld(record));
   // A conflict resolution's change set is read against the merged base, and
   // its merge must be a new commit over the published candidate.
   const conflictBase = conflictResolutionInFlight(record.intent);
   const completed = receipt.outcome === "completed" && candidate !== null &&
     candidate.head !== null && candidate.head !== record.target.base &&
     (conflictBase === null || candidate.head !== record.target.head) &&
+    (correction === null || candidate.head !== correction.head) &&
     candidate.changedPaths.length > 0 &&
     // A nonempty diff is not a repair: a candidate whose ENTIRE change set is
     // obvious generated/cache output (build products, logs, caches, OS junk)
@@ -243,9 +270,11 @@ export async function handleModelReceipt(
     // A session the configured duration bound cut off proves the whole task
     // does not fit one session: it counts toward decomposition exactly like a
     // matrix host timeout, so the planner splits it instead of replaying it.
-    const blocked = sessionBoundExhausted(receipt, config)
-      ? countSessionTimeout(settled, now)
-      : settled;
+    const held = holdFailedCorrection(record, now);
+    const next = held ??
+      (sessionBoundExhausted(receipt, config)
+        ? countSessionTimeout(settled, now)
+        : settled);
     const memory = await attemptMemorySettlementMutationV1({
       record,
       detail: incompleteMessage,
@@ -253,9 +282,9 @@ export async function handleModelReceipt(
       runtimeSha: deps.controllerSha,
     });
     return guardedSettlement(deps, context, record, (draft) => {
-      replaceWorkMutation(blocked)(draft);
+      replaceWorkMutation(next)(draft);
       memory(draft);
-    });
+    }, held !== null);
   }
   const head = candidate!.head!;
   if (conflictBase !== null) {
@@ -317,7 +346,7 @@ export async function handleModelReceipt(
   // intent bound, so the consumer re-ingests the same artifact later.
   if (
     priorPublished.kind === "unavailable" &&
-    deps.externalImplementations === true
+    (deps.externalImplementations === true || reviewFirst)
   ) return MATRIX_PREDECESSOR_DEFERRED;
   // A verified bad candidate stays charged (submitted) but never publishes.
   const settled = await deps.budget.settleModelStart({
@@ -419,11 +448,12 @@ export async function handleModelReceipt(
     producedHead: head,
   });
   return persistTransition(deps, afterSettlement, (draft) => {
-    replaceWorkMutation(
-      withCandidate.target.candidateState === undefined
-        ? withCandidate
-        : setIntent(withCandidate, preservationIntent, now),
-    )(draft);
+    const next = withCandidate.target.candidateState === undefined
+      ? withCandidate
+      : setIntent(withCandidate, preservationIntent, now);
+    replaceWorkMutation(reviewFirst ? holdIssueCandidate(next, now) : next)(
+      draft,
+    );
     successMemory(draft);
   });
 }
@@ -454,10 +484,12 @@ export async function handleImplementationUncertainty(
   // so the block is applied against the reread head exactly like the adjacent
   // settled-budget paths (a pre-settlement CAS is refused as state_error).
   const now = deps.clock.now();
-  const blocked = markBlocked(record, "other", ATTEMPT_DETAIL_UNCERTAIN, now);
+  const held = holdFailedCorrection(record, now);
+  const blocked = held ??
+    markBlocked(record, "other", ATTEMPT_DETAIL_UNCERTAIN, now);
   // The saved intent has no authenticated producing runtime. Preserve its
   // charge and blocked custody without fabricating a new memory outcome.
   return guardedSettlement(deps, context, record, (draft) => {
     replaceWorkMutation(blocked)(draft);
-  });
+  }, held !== null);
 }

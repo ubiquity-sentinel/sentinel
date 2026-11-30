@@ -18,7 +18,15 @@ import {
 } from "./loop-existing-pr.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
 import { settleReviewCharge } from "./loop-accounting.ts";
+import {
+  isIssueCandidateMode,
+  issueReviewFirstEnabled,
+} from "./issue-candidate-markers.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
+import {
+  guardCandidatePublication,
+  isOwnCandidatePull,
+} from "./loop-candidate-review-publication.ts";
 import {
   continuePublication,
   createPullRequestFor,
@@ -29,6 +37,7 @@ import {
   withPublishedHead,
 } from "./loop-records.ts";
 import { observeReview } from "./loop-review-observation.ts";
+import { needsReviewFirstMigration } from "./loop-review-first-migration.ts";
 import { requestReviewFor } from "./loop-review-request.ts";
 import { loadSnapshot, persistWork } from "./loop-state.ts";
 import type {
@@ -95,6 +104,13 @@ export async function executePublishStep(
   if (record.intent !== null) {
     return reconcilePublishIntent(deps, context, record, config);
   }
+  const accepted = await guardCandidatePublication(
+    deps,
+    context,
+    record,
+    config,
+  );
+  if (accepted !== null) return accepted;
 
   // A new-format record publishes only a durably preserved candidate: with no
   // descriptor and no pending preservation intent it stops safely instead of
@@ -273,6 +289,13 @@ export async function executePublishStep(
       detail: "existing PR publication custody unavailable",
     };
   }
+  const acceptedAtPush = await guardCandidatePublication(
+    deps,
+    context,
+    withIntent,
+    config,
+  );
+  if (acceptedAtPush !== null) return acceptedAtPush;
   const push = await deps.github.pushHead(
     `refs/heads/${branch}`,
     head,
@@ -498,6 +521,9 @@ export async function reconcilePublishIntent(
     // exact ref observation above is the publication proof; continue the same
     // publication sequence now so a bounded run does not leave a pushed branch
     // without its PR (or its next review request).
+    if (isIssueCandidateMode(proved)) {
+      return continuePublication(deps, context, proved, config);
+    }
     if (proved.target.pr !== null) {
       return requestReviewFor(deps, context, proved, proved.target.pr);
     }
@@ -542,6 +568,22 @@ export async function reconcilePublishIntent(
           ),
         );
       }
+      if (isIssueCandidateMode(record)) {
+        // The head-ref listing may omit terminal metadata. Adopt only after
+        // reading the exact numbered PR, including a close or human merge.
+        const exact = await deps.github.readPullRequest(pr.value.number);
+        if (
+          !exact.ok || exact.value === null ||
+          exact.value.number !== pr.value.number ||
+          exact.value.head !== intent.expectedHead ||
+          !isOwnCandidatePull(deps, record, config, exact.value)
+        ) {
+          return {
+            kind: "deferred",
+            detail: "candidate pull request ownership unproved",
+          };
+        }
+      }
       const updated = clearIntent(
         { ...record, target: { ...record.target, pr: pr.value.number } },
         now,
@@ -568,6 +610,11 @@ export async function reconcilePublishIntent(
         kind: "margin",
         detail: "PR reconciliation crossed the total run deadline",
       };
+    }
+    if (isIssueCandidateMode(record)) {
+      // The previous create did not apply. Clear that proved-absent effect so
+      // the current task and review tuple can be evaluated before any retry.
+      return persistWork(deps, context, clearIntent(record, now));
     }
     return createPullRequestFor(
       deps,
@@ -665,6 +712,11 @@ export async function reconcileOrphanPublication(
   for (const record of context.snapshot.work) {
     if (record.nextStep !== "work") continue;
     if (record.target.pr !== null) continue;
+    if (
+      isIssueCandidateMode(record) ||
+      (issueReviewFirstEnabled(deps) &&
+        needsReviewFirstMigration(record))
+    ) continue;
     if (!hasPublishedIdentity(record)) continue;
     const branch = record.target.branch;
     const head = record.target.head;
