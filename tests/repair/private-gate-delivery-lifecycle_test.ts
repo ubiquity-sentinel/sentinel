@@ -397,11 +397,14 @@ Deno.test("private gate preserves a red target job when another job and status u
 
 async function assertPrivateGateRedCorrection(
   legacy?: ReturnType<typeof completedReceipt>,
+  nativeFailure = false,
 ) {
   const { rig } = await ciFirstRig("gate-red-correction", {
     ...ready,
     ...(legacy === undefined ? {} : { reviewRounds: 2, reviews: [legacy] }),
-    checks: noCi(),
+    checks: nativeFailure
+      ? { [SHA1]: [], [SHA3]: [check("native-validation", SHA3, "failure")] }
+      : noCi(),
   });
   const baseModes: string[] = [];
   const enrollment = enroll(
@@ -422,7 +425,7 @@ async function assertPrivateGateRedCorrection(
     const result = await rig.entry();
     assert.equal(result.status, "idle", JSON.stringify(result));
     assert.deepEqual(enrollment.calls.map((call) => call.mode), [
-      "advance",
+      nativeFailure ? "verify" : "advance",
       "verify",
     ]);
     assert.equal(rig.model.requests.length, 1);
@@ -469,6 +472,9 @@ Deno.test("the standing task-bound review lets a red private gate reach correcti
   });
   await assertPrivateGateRedCorrection(legacy);
 });
+
+Deno.test("a red private gate gets base attribution before a coexisting native failure can reserve correction", () =>
+  assertPrivateGateRedCorrection(undefined, true));
 
 Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
   for (const kind of ["failed", "waiting"] as const) {

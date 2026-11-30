@@ -470,6 +470,35 @@ Deno.test("enrolled launcher persists the owner handoff with the exact changed C
   }
 });
 
+Deno.test("the launcher returns a verified red private gate to runtime despite native failure", async () => {
+  const fixture = await enrolledFixture(
+    "private-gate-launcher-red-attribution",
+  );
+  try {
+    fixture.fixtures.checks = [targetFailure()];
+    fixture.fixtures.verify = async (subject) => {
+      const result = await passed(subject);
+      assert.equal(result.kind, "passed");
+      return {
+        kind: "failed",
+        receipt: {
+          ...result.receipt,
+          outcome: "failed",
+          jobs: result.receipt.jobs.map((job) => ({
+            ...job,
+            conclusion: "failure",
+          })),
+        },
+      };
+    };
+    const result = await fixture.run();
+    assert.match(result.actions.join("\n"), /private_gate_failed/);
+    assert.equal(fixture.rig.merges, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 Deno.test("enrolled launcher only reports an untagged landing after exact tree proof", async () => {
   const fixture = await enrolledFixture("private-gate-landing-tree");
   try {

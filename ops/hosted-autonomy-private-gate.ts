@@ -422,6 +422,9 @@ async function readPrivateGateMerge(
         paths: verified.paths,
       };
     }
+    if (verified.kind === "failed") {
+      return { kind: "runtime", reason: "private_gate_failed" };
+    }
     if (target === null) {
       return { kind: "refused", reason: "target_checks_unavailable" };
     }
@@ -438,9 +441,6 @@ async function readPrivateGateMerge(
         kind: "runtime",
         reason: `private_gate_wait:${verified.reason}`,
       };
-    }
-    if (verified.kind === "failed") {
-      return { kind: "runtime", reason: "private_gate_failed" };
     }
     const reference = privateGateReceiptReference(verified.receipt);
     const intentKey = record.intent?.key;

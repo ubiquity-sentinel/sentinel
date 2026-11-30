@@ -442,8 +442,8 @@ export async function gateReviewedDelivery(
     record.repository,
   );
   if (
-    target.kind === "failed" && decision.kind !== "changed_ci" &&
-    decision.kind !== "parked"
+    target.kind === "failed" &&
+    (decision.kind === "passed" || decision.kind === "waiting")
   ) {
     return step(
       await routeFailedDeliveryChecks(
