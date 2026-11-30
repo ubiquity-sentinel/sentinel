@@ -469,6 +469,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     workflowBlob: HEAD,
     event: "workflow_dispatch" as const,
     dispatchCoversPullRequest: true,
+    exclusiveBaseWriterWindow: true,
   };
   const result = await readFinalizedPrivateGateMinutes({
     startHead: start,
@@ -538,7 +539,7 @@ Deno.test("private gate landing binds the App, PR refs and exact landed commit",
   const receipt = stateRow.receipt!;
   const binding = stateRow.request.binding;
   const landed = "7".repeat(40) as GitSha;
-  const repo = { id: TARGET.id };
+  const repo = { id: TARGET.id, full_name: TARGET.fullName, private: true };
   const pull = {
     number: binding.pullNumber,
     merged: true,

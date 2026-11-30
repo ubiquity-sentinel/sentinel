@@ -116,6 +116,7 @@ export function delegableRecordV1(
 
 export async function planRepairFanoutV1(input: {
   issueReviewFirst?: boolean;
+  keepWithTrustedRepair?: (repository: RepositoryIdentityV1) => boolean;
   snapshot: RepairStateSnapshotV1;
   head: GitSha;
   configs: readonly RepositoryConfigV1[];
@@ -128,6 +129,7 @@ export async function planRepairFanoutV1(input: {
   const seen = new Set<string>();
   for (const config of input.configs) {
     const repository = config.repository;
+    if (input.keepWithTrustedRepair?.(repository) === true) continue;
     const cellId = await repairFanoutCellIdV1(repository);
     if (seen.has(cellId)) continue;
     seen.add(cellId);
@@ -200,8 +202,15 @@ export function repairFanoutMatrixV1(
 }
 
 /** Every record id the plan delegates, across all cells. */
-export function delegatedRecordsV1(plan: RepairFanoutPlanV1): Set<string> {
-  return new Set(plan.cells.flatMap((cell) => cell.records));
+export function delegatedRecordsV1(
+  plan: RepairFanoutPlanV1,
+  keepWithTrustedRepair?: (repository: RepositoryIdentityV1) => boolean,
+): Set<string> {
+  return new Set(
+    plan.cells.flatMap((cell) =>
+      keepWithTrustedRepair?.(cell.repository) === true ? [] : cell.records
+    ),
+  );
 }
 
 const PLAN_KEYS = [

@@ -25,7 +25,7 @@ export async function emitHostedPrivateGateMinutes(input: {
   state: Pick<StateReadView, "readRepair" | "readRepairAt">;
   gateStore: Omit<GitStateStoreOptions, "role">;
 }): Promise<void> {
-  if (HOSTED_CONTROLLER_PROFILE.role !== "private" || !input.stepSummaryPath) {
+  if (!HOSTED_CONTROLLER_PROFILE.privateGate || !input.stepSummaryPath) {
     return;
   }
   const { enrollments } = readPrivateGateEnrollmentV1(

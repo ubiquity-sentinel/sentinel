@@ -151,6 +151,7 @@ export async function runActionsMatrixHost(
         phaseStarted = performance.now();
         await publishRepairFanoutOrNone({
           issueReviewFirst: input.issueReviewFirst,
+          keepWithTrustedRepair: input.keepWithTrustedRepair,
           state: input.state,
           configs: pooled.configs,
           run: host.run,

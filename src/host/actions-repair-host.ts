@@ -558,10 +558,15 @@ export async function runActionsRepairHost(
   };
   const nativeReviewOwner = identity.job === "repair" &&
     execution.purpose === "ordinary";
-  const privateGateHost = nativeReviewOwner
+  const gateMode = nativeReviewOwner
+    ? "advance"
+    : identity.job === "matrix_plan" && execution.purpose === "ordinary"
+    ? "verify"
+    : null;
+  const privateGateHost = gateMode !== null
     ? createPrivateGateHostV1({
       ...readPrivateGateHostSettingsV1(HOSTED_CONTROLLER_PROFILE, readEnv),
-      mode: "advance",
+      mode: gateMode,
       cooldownGate: gate,
       clock,
       pass: {
@@ -864,6 +869,7 @@ export async function runActionsRepairHost(
           modelStartsEnabled: startupReady && healthyOrdinaryExecution,
           externalImplementations: deps.job !== undefined,
           issueReviewFirst: true,
+          keepWithTrustedRepair: privateGateHost?.claimsTarget,
           // The legacy review class's cutoff, handed over by the launcher that
           // pinned it for exactly this runtime (`review-round-cap.ts`); a missing
           // or malformed value grants no legacy round (fails closed).

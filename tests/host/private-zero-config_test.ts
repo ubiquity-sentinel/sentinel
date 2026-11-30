@@ -200,7 +200,7 @@ Deno.test("private zero config: two required secrets; the DeepSeek key is only a
         read.path.endsWith(".with.private-key") ||
           /^(agent-jobs|agent-jobs-cleanup)\.yml\.jobs\.plan\.steps\[\d+\]\.env\.AGENT_JOBS_APP_PRIVATE_KEY$/
             .test(read.path) ||
-          /^supervisor\.yml\.jobs\.(maintenance|repair|finalize)\.steps\[\d+\]\.env\.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY$/
+          /^supervisor\.yml\.jobs\.(maintenance|matrix_plan|repair|finalize)\.steps\[\d+\]\.env\.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY$/
             .test(read.path) ||
           /^private-daily\.yml\.jobs\.daily\.steps\[\d+\]\.env\.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY$/
             .test(read.path),

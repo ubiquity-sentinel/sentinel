@@ -2,7 +2,6 @@
 import { SystemClock } from "../contracts/ports.ts";
 import {
   HOSTED_CONTROLLER_PROFILE,
-  type HostedControllerRoleV1,
   PRIVATE_GATE_ENROLLMENT_VARIABLE,
 } from "../contracts/hosted-controller-deployment.ts";
 import { DenoReplayRuntime } from "../replay/runtime.ts";
@@ -114,7 +113,7 @@ export async function runHostedRuntimeMain(): Promise<
       readJobScopedLauncherEnv(
         job,
         (name) => Deno.env.get(name),
-        HOSTED_CONTROLLER_PROFILE.role,
+        HOSTED_CONTROLLER_PROFILE.privateGate,
       ),
     );
     const stdin = job === "matrix_plan"
@@ -158,7 +157,7 @@ export async function runHostedRuntimeMain(): Promise<
 export function readJobScopedLauncherEnv(
   job: "repair" | "matrix_plan" | "matrix_cell" | "repair_cell",
   read: (name: string) => string | undefined,
-  gateRole?: HostedControllerRoleV1,
+  privateGate?: boolean,
 ): Record<string, string | undefined> {
   if (job === "repair" || job === "matrix_plan") {
     const inputs: Record<string, string | undefined> = {
@@ -168,14 +167,14 @@ export function readJobScopedLauncherEnv(
       [APP_TOKEN_MINTED_NOT_BEFORE_ENV]: read(APP_TOKEN_MINTED_NOT_BEFORE_ENV),
       [HOSTED_APP_MINT_GRANT_ENV]: read(HOSTED_APP_MINT_GRANT_ENV),
     };
-    if (job === "repair" && gateRole !== undefined) {
+    if (privateGate !== undefined) {
       try {
         const enrollment = read(PRIVATE_GATE_ENROLLMENT_VARIABLE);
         if (isNonEmptyText(enrollment)) {
-          inputs[PRIVATE_GATE_ENROLLMENT_VARIABLE] = gateRole === "private"
+          inputs[PRIVATE_GATE_ENROLLMENT_VARIABLE] = privateGate
             ? enrollment
             : "present";
-          if (gateRole === "private") {
+          if (privateGate) {
             const tokenFile = read(PRIVATE_GATE_TOKEN_FILE_ENV);
             if (isNonEmptyText(tokenFile)) {
               inputs[PRIVATE_GATE_TOKEN_FILE_ENV] = tokenFile;

@@ -26,14 +26,14 @@ export async function readEnrolledPrivateGateMinutes(
   month: string,
 ): Promise<EnrolledGateMinutes> {
   if (!raw?.trim()) return { minutes: 0, partial: false };
-  if (profile.role !== "private") {
+  if (!profile.privateGate) {
     throw new Error("public controller refused private gate enrollment");
   }
   const { enrollments, errors } = readPrivateGateEnrollmentV1(profile, raw);
   const { open } = privateGateRead({
     tokenFor: async (gate) => {
       const enrollment = enrollments.find((entry) => entry.gate.id === gate.id);
-      const token = enrollment === undefined
+      const token = enrollment?.exclusiveBaseWriterWindow !== true
         ? null
         : await mintPrivateGateAppTokenV1(
           profile,

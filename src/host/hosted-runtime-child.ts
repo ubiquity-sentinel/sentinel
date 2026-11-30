@@ -157,17 +157,17 @@ export function buildChildEnvironment(
     child.GITHUB_OUTPUT = output;
   }
   if (
-    identity.job === "repair" &&
+    (identity.job === "repair" || identity.job === "matrix_plan") &&
     Object.hasOwn(env, PRIVATE_GATE_ENROLLMENT_VARIABLE)
   ) {
     const enrollment = env[PRIVATE_GATE_ENROLLMENT_VARIABLE];
     if (isNonEmptyText(enrollment)) {
       child[PRIVATE_GATE_ENROLLMENT_VARIABLE] =
-        HOSTED_CONTROLLER_PROFILE.role === "private" ? enrollment : "present";
+        HOSTED_CONTROLLER_PROFILE.privateGate ? enrollment : "present";
     }
   }
   if (
-    HOSTED_CONTROLLER_PROFILE.role === "private" &&
+    HOSTED_CONTROLLER_PROFILE.privateGate &&
     child[PRIVATE_GATE_ENROLLMENT_VARIABLE] !== undefined &&
     Object.hasOwn(env, PRIVATE_GATE_TOKEN_FILE_ENV)
   ) {

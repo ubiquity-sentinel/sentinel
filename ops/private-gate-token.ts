@@ -12,17 +12,21 @@ import {
 
 function trustedMintJob(mode: PrivateGateTokenModeV1): boolean {
   const profile = HOSTED_CONTROLLER_PROFILE;
-  if (profile.role !== "private") return false;
+  if (!profile.privateGate) return false;
   const read = (name: string) => Deno.env.get(name);
   const ref = read("GITHUB_REF");
   const workflow = read("GITHUB_WORKFLOW_REF");
   const job = read("GITHUB_JOB");
   const supervisorRef = `refs/heads/${profile.deployment.supervisorBranch}`;
-  const jobs = { read: "finalize", verify: "maintenance", write: "repair" };
+  const jobs = {
+    read: ["finalize"],
+    verify: ["maintenance", "matrix_plan"],
+    write: ["repair"],
+  };
   return ref === supervisorRef &&
     workflow ===
       `${profile.repository}/${profile.deployment.supervisorWorkflowPath}@${ref}` &&
-    job === jobs[mode];
+    job !== undefined && jobs[mode].includes(job);
 }
 
 async function mintPrivateGateWorkflowTokens(
@@ -33,7 +37,11 @@ async function mintPrivateGateWorkflowTokens(
     HOSTED_CONTROLLER_PROFILE,
     Deno.env.get(PRIVATE_GATE_ENROLLMENT_VARIABLE),
   );
-  if (registry.enrollments.length === 0) return;
+  const eligible = registry.enrollments.filter((entry) =>
+    entry.exclusiveBaseWriterWindow === true &&
+    (mode === "read" || entry.dispatchCoversPullRequest)
+  );
+  if (eligible.length === 0) return;
   const key = Deno.env.get("SENTINEL_SUPERVISOR_APP_PRIVATE_KEY");
   const temp = Deno.env.get("RUNNER_TEMP");
   const output = Deno.env.get("GITHUB_OUTPUT");
@@ -42,8 +50,7 @@ async function mintPrivateGateWorkflowTokens(
   }
   const tokens: Record<string, string> = {};
   let unavailable = false;
-  for (const enrollment of registry.enrollments) {
-    if (mode !== "read" && !enrollment.dispatchCoversPullRequest) continue;
+  for (const enrollment of eligible) {
     const token = await mintPrivateGateAppTokenV1(
       HOSTED_CONTROLLER_PROFILE,
       enrollment,

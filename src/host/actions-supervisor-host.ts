@@ -592,7 +592,7 @@ export async function main(): Promise<void> {
       identity,
     }),
   });
-  if (job === "finalize" && HOSTED_CONTROLLER_PROFILE.role === "private") {
+  if (job === "finalize" && HOSTED_CONTROLLER_PROFILE.privateGate) {
     await emitHostedPrivateGateMinutes({
       env: (name) => {
         try {

@@ -29,6 +29,7 @@ import {
   type HttpTransportV1,
 } from "../github/http.ts";
 import { closingIssueNumber } from "../github/port-merge-policy.ts";
+import { sameGateRepository } from "../github/private-gate-read.ts";
 import { createPrivateGateRestV1 } from "../github/private-gate-rest.ts";
 import { classifyGitHubRateLimit } from "../github/rate-limit.ts";
 import { parseIssueWire, parsePullWire } from "../github/wire.ts";
@@ -57,6 +58,7 @@ export interface PrivateGateTargetV1 {
 }
 
 export interface PrivateGateHostV1 {
+  claimsTarget(repository: RepositoryIdentityV1): boolean;
   forTarget(
     repository: RepositoryIdentityV1,
     targetToken: string | undefined,
@@ -97,8 +99,11 @@ export function readPrivateGateHostSettingsV1(
     optional(PRIVATE_GATE_ENROLLMENT_VARIABLE),
   );
   for (const error of registry.errors) console.warn(error);
-  const tokens = profile.role === "private" &&
-      registry.enrollments.some((entry) => entry.dispatchCoversPullRequest)
+  const tokens = profile.privateGate &&
+      registry.enrollments.some((entry) =>
+        entry.dispatchCoversPullRequest &&
+        entry.exclusiveBaseWriterWindow === true
+      )
     ? consumePrivateGateTokenFileV1(optional(PRIVATE_GATE_TOKEN_FILE_ENV))
     : null;
   return { profile, registry, gateToken: (id) => tokens?.[String(id)] };
@@ -114,11 +119,14 @@ export function createPrivateGateHostV1(
     targetToken: string | undefined,
   ): PrivateGateTargetV1 | undefined => {
     const installation = input.profile.selfInstallationId;
-    if (input.profile.role !== "private") return undefined;
+    if (!input.profile.privateGate) return undefined;
     const enrollment = input.registry.lookup(repository);
     if (enrollment === null) return undefined;
     if (enrollment === "invalid") {
       return held("private gate enrollment invalid");
+    }
+    if (enrollment.exclusiveBaseWriterWindow !== true) {
+      return held("private gate exclusive base-writer window unconfirmed");
     }
     if (!enrollment.dispatchCoversPullRequest) {
       return held("private gate dispatch coverage is unqualified");
@@ -254,7 +262,11 @@ export function createPrivateGateHostV1(
       },
     };
   };
-  return { forTarget };
+  return {
+    claimsTarget: (repository) =>
+      input.profile.privateGate && input.registry.lookup(repository) !== null,
+    forTarget,
+  };
 }
 
 function held(reason: string): PrivateGateTargetV1 {
@@ -281,11 +293,7 @@ function pullRepository(
   target: PrivateGateRepositoryV1,
   side: unknown,
 ): boolean {
-  const repository = object(object(side)?.repo);
-  return repository?.id === target.id &&
-    typeof repository.full_name === "string" &&
-    repository.full_name.toLowerCase() === target.fullName.toLowerCase() &&
-    repository.private === true;
+  return sameGateRepository(object(side)?.repo, target);
 }
 
 function gitRefMatches(wire: unknown, ref: string, sha: GitSha): boolean {

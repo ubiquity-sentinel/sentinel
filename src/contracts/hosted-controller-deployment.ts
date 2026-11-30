@@ -902,7 +902,14 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       admission: "both",
       if: "${{ " + SUPERVISOR_RUN +
         " && needs.prepare.outputs.modelStartsEnabled == 'true' }}",
-      repositoryFields: SUPERVISOR_REPOSITORIES,
+      repositoryFields: {
+        ...SUPERVISOR_REPOSITORIES,
+        ...PRIVATE_GATE_MINT_INPUTS,
+        "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
+          " && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
+        "steps[matrix_plan].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
+      },
     },
     matrix_cell: {
       admission: "both",

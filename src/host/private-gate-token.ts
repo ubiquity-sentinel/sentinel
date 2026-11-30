@@ -14,6 +14,7 @@ import {
   headerMap,
   type HttpTransportV1,
 } from "../github/http.ts";
+import { sameGateRepository } from "../github/private-gate-read.ts";
 import { SENTINEL_APP_ID } from "./hosted-app-grant.ts";
 
 export const PRIVATE_GATE_TOKEN_FILE_ENV = "SENTINEL_PRIVATE_GATE_TOKEN_FILE";
@@ -89,7 +90,8 @@ export async function mintPrivateGateAppTokenV1(
   const installation = profile.selfInstallationId;
   const gateName = gate.fullName.toLowerCase();
   if (
-    profile.role !== "private" || installation === null ||
+    !profile.privateGate || installation === null ||
+    enrollment.exclusiveBaseWriterWindow !== true ||
     !gateName.startsWith(`${profile.selfTokenOwner.toLowerCase()}/`) ||
     gateName === profile.repository.toLowerCase() ||
     gateName === target.fullName.toLowerCase() || gate.id === target.id ||
@@ -153,13 +155,7 @@ export async function mintPrivateGateAppTokenV1(
       listing.repositories.length !== 1
     ) return null;
     const repository = listing.repositories[0];
-    return repository?.id === gate.id &&
-        typeof repository.full_name === "string" &&
-        repository.full_name.toLowerCase() === gate.fullName.toLowerCase() &&
-        repository.private === true &&
-        repository.visibility === "private"
-      ? token
-      : null;
+    return sameGateRepository(repository, gate, "complete") ? token : null;
   } catch {
     return null;
   }

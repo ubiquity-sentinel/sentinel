@@ -201,7 +201,7 @@ export async function runHostedAutonomyMain(
   await writeTierCountsOutput(env("GITHUB_OUTPUT"), null);
   const result = await runHostedAutonomyMainResult(input, env);
   if (
-    HOSTED_CONTROLLER_PROFILE.role === "private" &&
+    HOSTED_CONTROLLER_PROFILE.privateGate &&
     readPrivateGateEnrollmentV1(
         HOSTED_CONTROLLER_PROFILE,
         env(PRIVATE_GATE_ENROLLMENT_VARIABLE),

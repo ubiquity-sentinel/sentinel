@@ -12,15 +12,31 @@ import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
 import { type GitHubCheckV1, portOk } from "../../src/contracts/ports.ts";
 import { parseRepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
-import { planMatrixWave } from "../../src/host/matrix.ts";
+import {
+  type PrivateGateBindingV1,
+  privateGateKey,
+  privateGateRef,
+  type PrivateGateSubjectV1,
+} from "../../src/contracts/private-gate.ts";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
+import {
+  planMatrixWave,
+  runMatrixPlanEntrypoint,
+} from "../../src/host/matrix.ts";
 import {
   HOSTED_CI_CORRECTIONS,
   isCiCorrectionFinding,
 } from "../../src/repair/ci-rejection.ts";
 import { SHA2, T0, workRecord } from "../state/helpers.ts";
+import { exactOpenPr } from "../repair/loop-candidate-fixtures.ts";
 import { completedReceipt } from "../repair/loop-review-fixtures.ts";
 import { assertGeneration76Shapes } from "../repair/ci-correction-rig.ts";
-import { makeRig, seedSnapshot, snapshot } from "./matrix-runtime-fixtures.ts";
+import {
+  issueRow,
+  makeRig,
+  seedSnapshot,
+  snapshot,
+} from "./matrix-runtime-fixtures.ts";
 
 function check(
   name: string,
@@ -37,7 +53,10 @@ function check(
   };
 }
 
-async function reviewedRig(baseConclusion: GitHubCheckV1["conclusion"]) {
+async function reviewedRig(
+  baseConclusion: GitHubCheckV1["conclusion"],
+  taskDigest?: string,
+) {
   const rig = await makeRig([401], 1);
   const record = workRecord("issue-401", {
     source: { kind: "issue", id: "401", revision: rig.base },
@@ -55,7 +74,21 @@ async function reviewedRig(baseConclusion: GitHubCheckV1["conclusion"]) {
   });
   const seeded = parseRepairStateSnapshotV1({
     ...seedSnapshot([record]),
-    reviews: [completedReceipt(7, SHA2, rig.base)],
+    reviews: [
+      completedReceipt(
+        7,
+        SHA2,
+        rig.base,
+        taskDigest === undefined ? {} : {
+          taskAcceptance: {
+            issueNumber: 401,
+            taskDigest,
+            verdict: "fulfilled",
+            evidence: ["exact reviewed change"],
+          },
+        },
+      ),
+    ],
   });
   const written = await rig.store.writeRepair(seeded, null);
   assert.ok(written.ok && written.value.status === "applied");
@@ -125,6 +158,120 @@ Deno.test("matrix planner: a hosted run grants the CI correction cell its rollba
     assert.equal(after.reservations[0].purpose, "retry");
     assert.equal(after.reservations[0].outcome, "reserved");
     assertGeneration76Shapes([after]);
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+Deno.test("hosted matrix planner reserves one correction from the exact red private gate with no native jobs", async () => {
+  const { title, body } = issueRow(401);
+  const taskDigest = await reviewTaskStatementDigest({
+    issueNumber: 401,
+    title,
+    body,
+  });
+  const rig = await reviewedRig("success", taskDigest);
+  try {
+    const record = (await snapshot(rig)).work[0]!;
+    const branch = record.target.branch!;
+    const baseRef = rig.deps.configs[0]!.baseBranch;
+    const pr = {
+      ...exactOpenPr(7, SHA2, branch, rig.base),
+      baseRef,
+      body: "Resolves #401",
+    };
+    rig.github.candidatePullRequests.set(pr.number, pr);
+    rig.github.candidateRefs.set(`refs/heads/${branch}`, SHA2);
+    rig.github.candidateRefs.set(`refs/heads/${baseRef}`, rig.base);
+    rig.github.readChecks = (head) =>
+      Promise.resolve(portOk({ head, checks: [] }));
+    const observations: PrivateGateSubjectV1[] = [];
+    Object.assign(rig.github, {
+      privateGate: {
+        async evaluate(
+          subject: PrivateGateSubjectV1,
+          mode: "advance" | "verify",
+        ) {
+          assert.equal(mode, "verify");
+          observations.push(subject);
+          const binding: PrivateGateBindingV1 = {
+            ...subject,
+            target: {
+              fullName: `${record.repository.owner}/${record.repository.name}`,
+              id: 1,
+            },
+            gate: { fullName: "example-org/ci-gate", id: 2 },
+            workflowId: 3,
+            workflowPath: ".github/workflows/ci.yml",
+            workflowBlob: SHA2,
+            event: "workflow_dispatch",
+            expectedJobs: ["validate"],
+            tree: SHA2,
+          };
+          const key = await privateGateKey(binding);
+          return {
+            kind: "failed" as const,
+            receipt: {
+              version: 1 as const,
+              request: {
+                version: 1 as const,
+                binding,
+                key,
+                ref: privateGateRef(key),
+                commit: SHA2,
+              },
+              run: { id: 4, attempt: 1, runNumber: 5 },
+              outcome: "failed" as const,
+              jobs: [{
+                id: 6,
+                name: "validate",
+                runnerId: 7,
+                conclusion: "failure",
+              }],
+              url:
+                "https://github.com/example-org/ci-gate/actions/runs/4/attempts/1",
+              feedback: "fixture SQL assertion failed",
+            },
+          };
+        },
+      },
+    });
+    const planPath = `${rig.tmp}/gate-correction-plan.json`;
+    const report = await runMatrixPlanEntrypoint({
+      deps: { ...rig.deps, externalImplementations: true },
+      options: { ...rig.planOptions(), githubForRepository: () => rig.github },
+      planPath,
+    });
+    assert.equal(report.plan.cells.length, 1, JSON.stringify(report));
+    assert.deepEqual(observations, [{
+      workId: record.id,
+      pullNumber: 7,
+      issueNumber: 401,
+      taskDigest,
+      base: rig.base,
+      head: SHA2,
+      baseRef,
+      headRef: branch,
+    }]);
+    const request = report.plan.cells[0]!.request;
+    assert.equal(request.checkoutBase, SHA2);
+    assert.match(
+      request.reviewFindings![0]!.message,
+      /fixture SQL assertion failed/,
+    );
+    const artifact = await Deno.readTextFile(planPath);
+    assert.doesNotMatch(
+      artifact,
+      /example-org|SENTINEL_PRIVATE_GATE|workflow_dispatch/,
+    );
+    assert.equal(
+      (await snapshot(rig)).reservations.filter(({ purpose }) =>
+        purpose === "retry"
+      ).length,
+      1,
+    );
+    assert.deepEqual(rig.github.pushes, []);
+    assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.cleanup();
   }

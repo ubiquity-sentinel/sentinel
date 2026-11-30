@@ -1,4 +1,5 @@
 import type { PrivateGateRepositoryV1 } from "../src/contracts/private-gate.ts";
+import { sameGateRepository } from "../src/github/private-gate-read.ts";
 import { completedJobNeverStarted } from "../src/github/never-started-job.ts";
 
 export interface PrivateGateMinutesScopeV1 {
@@ -46,12 +47,9 @@ export function privateGateMinutesRun(
   gate: PrivateGateRepositoryV1,
 ): PrivateGateMinutesRunV1 {
   const run = gateMinutesObject(value);
-  const repository = gateMinutesObject(run.repository);
   const { head_sha: head, status } = run;
   if (
-    repository.id !== gate.id || repository.private !== true ||
-    typeof repository.full_name !== "string" ||
-    repository.full_name.toLowerCase() !== gate.fullName.toLowerCase() ||
+    !sameGateRepository(run.repository, gate) ||
     typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head) ||
     typeof status !== "string"
   ) return unreadable();

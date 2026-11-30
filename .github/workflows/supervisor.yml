@@ -413,6 +413,18 @@ jobs:
           private-key: ${{ secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY }}
           owner: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && 'ubiquity-sentinel-private' || 'ubiquity-sentinel' }}
           repositories: sentinel
+      - name: Mint read-only private gate planner credentials
+        if: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && needs.prepare.outputs.executionPurpose == 'ordinary' }}
+        id: private-gate-token
+        working-directory: launcher
+        env:
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}
+          SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
+        run: >-
+          deno run --frozen --no-prompt --allow-net=api.github.com
+          --allow-write="$RUNNER_TEMP,$GITHUB_OUTPUT"
+          --allow-env=GITHUB_REPOSITORY,GITHUB_REF,GITHUB_WORKFLOW_REF,GITHUB_JOB,RUNNER_TEMP,GITHUB_OUTPUT,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
+          ops/private-gate-token.ts verify
       - name: Plan isolated issue matrix
         id: matrix_plan
         working-directory: launcher
@@ -425,6 +437,8 @@ jobs:
           SENTINEL_SELF_INSTALLATION_ID: ${{ steps.self-token.outputs.installation-id }}
           SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE: ${{ steps.token-window.outputs.mintedNotBefore }}
           SENTINEL_SUPERVISOR_TOKEN_MINT_GRANT: ${{ steps.app-token.outputs.mint-grant }}
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || (vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && 'present' || '') }}
+          SENTINEL_PRIVATE_GATE_TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
           UOS_AI_TOKEN: ${{ secrets.UOS_AI_TOKEN }}
           # Installation scope of the `ubiquity-sentinel` App. A scope key, not
           # a secret: every committed target except the sentinel self-repository
@@ -454,8 +468,14 @@ jobs:
           --allow-write
           --allow-run
           --allow-net="api.github.com,*.blob.core.windows.net"
-          --allow-env=GITHUB_OUTPUT,HOME,PATH,GITHUB_TOKEN,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_TARGET_INSTALLATION_ID,SENTINEL_SELF_INSTALLATION_ID,SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE,SENTINEL_SUPERVISOR_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_REVIEW_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_DEEPSEEK_API_KEY,SENTINEL_APP_INSTALLATION_ID,UOS_AI_TOKEN,NODE_V8_COVERAGE,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB
+          --allow-env=GITHUB_OUTPUT,HOME,PATH,GITHUB_TOKEN,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_TARGET_INSTALLATION_ID,SENTINEL_SELF_INSTALLATION_ID,SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE,SENTINEL_SUPERVISOR_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_REVIEW_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_DEEPSEEK_API_KEY,SENTINEL_APP_INSTALLATION_ID,UOS_AI_TOKEN,NODE_V8_COVERAGE,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_PRIVATE_GATE_TOKEN_FILE
           src/host/hosted-runtime.ts
+
+      - name: Remove private gate planner credentials
+        if: ${{ always() && steps.private-gate-token.outputs.token-file != '' }}
+        env:
+          TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
+        run: rm -f -- "$TOKEN_FILE"
 
       - name: Upload immutable matrix plan
         id: plan_artifact

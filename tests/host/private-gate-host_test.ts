@@ -18,6 +18,7 @@ import { buildChildEnvironment } from "../../src/host/hosted-runtime-child.ts";
 import { readJobScopedLauncherEnv } from "../../src/host/hosted-runtime-main.ts";
 import {
   createPrivateGateHostV1,
+  readPrivateGateHostSettingsV1,
   validatePrivateGateSubjectV1,
 } from "../../src/host/private-gate-host.ts";
 import { PRIVATE_GATE_TOKEN_FILE_ENV } from "../../src/host/private-gate-token.ts";
@@ -38,6 +39,7 @@ const enrollment: PrivateGateEnrollmentV1 = {
   workflowBlob: head,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
+  exclusiveBaseWriterWindow: true,
 };
 const raw = JSON.stringify({ version: 1, targets: [enrollment] });
 const privateTokenFile = "/runner-temp/sentinel-private-gate-test";
@@ -162,6 +164,35 @@ Deno.test("host composition gives public and unenrolled peers no gate capability
       .forTarget(repository, "fixture-target-token"),
     undefined,
   );
+  for (const window of [undefined, false, "true"]) {
+    const heldConfig = JSON.stringify({
+      version: 1,
+      targets: [{ ...enrollment, exclusiveBaseWriterWindow: window }],
+    });
+    const reads: string[] = [];
+    const settings = readPrivateGateHostSettingsV1(profile, (key) => {
+      reads.push(key);
+      return heldConfig;
+    });
+    assert.deepEqual(reads, [PRIVATE_GATE_ENROLLMENT_VARIABLE]);
+    const heldHost = createPrivateGateHostV1({ ...bindings, ...settings });
+    assert.equal(heldHost.claimsTarget(repository), true);
+    assert.equal(
+      heldHost.claimsTarget({ ...repository, name: "example-peer" }),
+      false,
+    );
+    const heldPort = heldHost.forTarget(repository, "fixture-target-token");
+    const result = await heldPort?.delivery.evaluate(
+      await subject(),
+      "advance",
+    );
+    assert.deepEqual(result, {
+      kind: "waiting",
+      reason: window === "true"
+        ? "private gate enrollment invalid"
+        : "private gate exclusive base-writer window unconfirmed",
+    });
+  }
   const enrolledWithMissingTargetToken = privateHost.forTarget(
     repository,
     undefined,
@@ -209,25 +240,28 @@ Deno.test("native gate effect reads exact open App pull, source task, and both l
   assert.deepEqual(await validate(), portOk(undefined));
 });
 
-Deno.test("public launcher passes only enrollment presence, and every model job skips gate inputs", () => {
+Deno.test("only trusted repair and planning hosts may receive gate inputs", () => {
   const inputs = {
     [PRIVATE_GATE_ENROLLMENT_VARIABLE]: raw,
     [PRIVATE_GATE_TOKEN_FILE_ENV]: privateTokenFile,
   };
   const read = (name: string) =>
     Reflect.get(inputs, name) as string | undefined;
-  const publicHost = readJobScopedLauncherEnv("repair", read, "public");
+  const publicHost = readJobScopedLauncherEnv("repair", read, false);
   assert.equal(publicHost[PRIVATE_GATE_ENROLLMENT_VARIABLE], "present");
   assert.equal(Object.hasOwn(publicHost, PRIVATE_GATE_TOKEN_FILE_ENV), false);
-  const privateHost = readJobScopedLauncherEnv("repair", read, "private");
+  const privateHost = readJobScopedLauncherEnv("repair", read, true);
   assert.equal(privateHost[PRIVATE_GATE_ENROLLMENT_VARIABLE], raw);
   assert.equal(privateHost[PRIVATE_GATE_TOKEN_FILE_ENV], privateTokenFile);
-  for (const job of ["matrix_plan", "matrix_cell", "repair_cell"] as const) {
+  const plannerHost = readJobScopedLauncherEnv("matrix_plan", read, true);
+  assert.equal(plannerHost[PRIVATE_GATE_ENROLLMENT_VARIABLE], raw);
+  assert.equal(plannerHost[PRIVATE_GATE_TOKEN_FILE_ENV], privateTokenFile);
+  for (const job of ["matrix_cell", "repair_cell"] as const) {
     const scope = readJobScopedLauncherEnv(job, (name) => {
       assert.notEqual(name, PRIVATE_GATE_ENROLLMENT_VARIABLE);
       assert.notEqual(name, PRIVATE_GATE_TOKEN_FILE_ENV);
       return undefined;
-    }, "private");
+    }, true);
     assert.equal(Object.hasOwn(scope, PRIVATE_GATE_ENROLLMENT_VARIABLE), false);
     const child = buildChildEnvironment({
       PATH: "/usr/bin:/bin",

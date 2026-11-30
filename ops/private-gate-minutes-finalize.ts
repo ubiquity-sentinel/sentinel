@@ -7,6 +7,7 @@ import type {
   PrivateGateStateV1,
 } from "../src/contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../src/contracts/work-record.ts";
+import { sameGateRepository } from "../src/github/private-gate-read.ts";
 import { SENTINEL_APP_SLUG } from "../src/host/hosted-app-grant.ts";
 import {
   emitPrivateGateMinutesSummary,
@@ -56,8 +57,8 @@ export async function verifyPrivateGateLanding(
   if (
     merger.login !== `${SENTINEL_APP_SLUG}[bot]` || pullHead.sha !== head ||
     pullHead.ref !== headRef || pullBase.ref !== baseRef ||
-    gateMinutesObject(pullHead.repo).id !== target.id ||
-    gateMinutesObject(pullBase.repo).id !== target.id || !isGitSha(mergeSha)
+    !sameGateRepository(pullHead.repo, target) ||
+    !sameGateRepository(pullBase.repo, target) || !isGitSha(mergeSha)
   ) return false;
   const commit = gateMinutesObject(
     await scope.json(`/git/commits/${mergeSha}`),
