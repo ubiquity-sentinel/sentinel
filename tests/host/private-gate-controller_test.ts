@@ -1290,6 +1290,60 @@ Deno.test("private gate base reuse cannot bypass a closed earlier generation tha
   }
 });
 
+Deno.test("private gate base reuse rechecks predecessors of a newly green closed generation", async (t) => {
+  for (const mode of ["verify", "advance"] as const) {
+    await t.step(mode, async () => {
+      const rig = new Fixture();
+      rig.nextRun = RUN_2;
+      rig.dispatchInterrupted = true;
+      await rig.pass("first-lost").evaluate(SUBJECT, "advance");
+      const first = rig.request();
+      rig.unproven.set(RUN_2.id, "run_cancelled");
+      await rig.pass("first-closed").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(first.key).unproven?.reason, "run_cancelled");
+
+      rig.now += REVIEW_BOUND_MS;
+      const middleRun = { id: 23, attempt: 1, runNumber: 7 };
+      rig.nextRun = middleRun;
+      await rig.pass("middle-open").evaluate(SUBJECT, "advance");
+      const middle = rig.request();
+      rig.unproven.set(middleRun.id, "job_unproven");
+      await rig.pass("middle-closed").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(middle.key).unproven?.reason, "job_unproven");
+
+      rig.now += REVIEW_BOUND_MS;
+      const lastRun = { id: 24, attempt: 1, runNumber: 8 };
+      rig.nextRun = lastRun;
+      rig.dispatchInterrupted = false;
+      await rig.pass("last-open").evaluate(SUBJECT, "advance");
+      const last = rig.request();
+      rig.verdicts.set(lastRun.id, "passed");
+      assert.equal(
+        (await rig.pass("last-proved").evaluate(SUBJECT, "advance")).kind,
+        "passed",
+      );
+      assert.equal(last.generation, 2);
+
+      rig.unproven.delete(middleRun.id);
+      rig.verdicts.set(middleRun.id, "passed");
+      rig.beforeVerify = (run) => {
+        if (run.id !== middleRun.id) return;
+        const earlier = rig.runs.get(first.ref)!;
+        if (!earlier.some(({ id }) => id === RUN_1.id)) earlier.push(RUN_1);
+        rig.verdicts.set(RUN_1.id, "failed");
+      };
+      const before = [...rig.sends];
+      assert.deepEqual(
+        await rig.pass("base-reuse").evaluateBase(SUBJECT, mode),
+        { kind: "failed" },
+      );
+      assert.deepEqual(rig.verified.at(-1), RUN_1);
+      assert.deepEqual(rig.sends, before);
+      assert.equal(rig.state(middle.key).receipt, null);
+    });
+  }
+});
+
 Deno.test("private gate base reuse waits on unreadable candidate jobs before paying for attribution", async () => {
   const rig = new Fixture();
   rig.verdicts.set(RUN_1.id, "passed");

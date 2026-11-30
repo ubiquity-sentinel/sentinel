@@ -158,6 +158,11 @@ export async function readEarlierGateVerdict(
       if (result.kind === "waiting") {
         return portError("unavailable", result.reason);
       }
+      if (result.kind === "passed") {
+        // Verifying this pass may have revealed a strictly earlier result.
+        const earlier = await readEarlierGateVerdict(store, remote, request);
+        if (!earlier.ok || earlier.value !== null) return earlier;
+      }
       if (result.kind === "passed" || result.kind === "failed") {
         return portOk({ state, run, result });
       }
