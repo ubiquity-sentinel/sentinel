@@ -70,7 +70,7 @@ const SELF = {
  * unpublished exactly as before the directive: a pushed workflow would run
  * with Sentinel's own secrets before the owner saw it.
  */
-async function assertOwnerLandingCandidate(path: string) {
+async function assertOwnerLandingCandidate(path: string, waitForOwner = false) {
   const rig = await makeRepairRig("hosted-authority", {
     model: { changedPaths: [path] },
     github: { candidateLifecycle: positiveLifecycle() },
@@ -114,6 +114,17 @@ async function assertOwnerLandingCandidate(path: string) {
       `${path}: ${JSON.stringify(state.work[0].ownerLanding)}`,
     );
     assert.equal(rig.github.pushes.length, 1, path);
+    if (waitForOwner) {
+      assert.deepEqual(state.work[0].ownerLanding?.paths, [path]);
+      rig.clock.advance(100_000_001);
+      rig.github.completeReview([], rig.clock.now());
+      await rig.run();
+      const [reviewed] = (await rig.snapshot()).work;
+      assert.equal(reviewed.nextStep, "delivery", path);
+      assert.equal(reviewed.wait?.reason, "manual", path);
+      assert.equal(reviewed.intent, null, path);
+      assert.equal(rig.github.calls.includes("merge"), false, path);
+    }
   } finally {
     await rig.ctx.cleanup();
   }
@@ -150,6 +161,54 @@ Deno.test("hosted authority: the template protects exactly the reduced authority
     createLocalRepositoryConfig().protectedPaths,
     [...REDUCED_AUTHORITY_PATHS],
   );
+});
+
+const PRIVATE_GATE_AUTHORITY_PATHS = [
+  "ops/hosted-autonomy-private-gate.ts",
+  "ops/private-gate-minutes-finalize-host.ts",
+  "ops/private-gate-minutes-finalize.ts",
+  "ops/private-gate-minutes-main.ts",
+  "ops/private-gate-token.ts",
+  "src/contracts/private-gate-enrollment.ts",
+  "src/contracts/private-gate.ts",
+  "src/github/port-merge-private-gate.ts",
+  "src/github/private-gate-comment.ts",
+  "src/github/private-gate-native.ts",
+  "src/github/private-gate-read.ts",
+  "src/github/private-gate-rest.ts",
+  "src/github/private-gate-verification.ts",
+  "src/host/private-gate-controller.ts",
+  "src/host/private-gate-git-objects.ts",
+  "src/host/private-gate-git-workflows.ts",
+  "src/host/private-gate-git.ts",
+  "src/host/private-gate-host.ts",
+  "src/host/private-gate-token.ts",
+  "src/repair/private-gate-delivery.ts",
+  "src/repair/private-gate-target-checks.ts",
+  "src/state/private-gate-store.ts",
+];
+
+Deno.test("hosted authority: every private gate authority path requires owner landing", () => {
+  const protectedPaths = createLocalRepositoryConfig().protectedPaths;
+  for (const path of PRIVATE_GATE_AUTHORITY_PATHS) {
+    assert.equal(touchesProtected(protectedPaths, path), true, path);
+    assert.equal(neverMergedChange(SELF, [path]), true, path);
+  }
+});
+
+Deno.test("hosted authority: private gate authority edits require an owner merge in ordinary self-repair", async (t) => {
+  for (
+    const path of [
+      "ops/private-gate-token.ts",
+      "src/contracts/private-gate-enrollment.ts",
+      "src/github/private-gate-comment.ts",
+      "src/github/private-gate-verification.ts",
+      "src/host/private-gate-git-objects.ts",
+      "src/github/port-merge-private-gate.ts",
+    ]
+  ) {
+    await t.step(path, () => assertOwnerLandingCandidate(path, true));
+  }
 });
 
 /** Round-3 native review: predicate, auto-follow, credential/admission and promotion. */

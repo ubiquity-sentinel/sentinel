@@ -101,6 +101,21 @@ Deno.test("owner landing: the same record without the flag still merges", async 
   }
 });
 
+Deno.test("owner landing: the delivery pass checks gate authority files without a saved flag", async () => {
+  const { rig, github } = await deliverable(false);
+  try {
+    github.listPullFiles = () =>
+      Promise.resolve(["src/github/port-merge-private-gate.ts"]);
+    const result = await run(rig, github);
+    assert.equal(rig.merges, 0, JSON.stringify(result.actions));
+    assert.ok(
+      result.actions.some((action) => action.endsWith(":protected_path")),
+    );
+  } finally {
+    await Deno.remove(rig.tmp, { recursive: true });
+  }
+});
+
 Deno.test("owner landing: a train never admits it as a member", async () => {
   const record = {
     ...blockedRecord({ repository: SELF }),
