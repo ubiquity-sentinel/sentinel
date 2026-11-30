@@ -39,7 +39,10 @@ import { QUEUE_PROOF_ACTIVATED } from "../src/github/queue-runtime-policy.ts";
 import { queueDeliveryProvenanceRef } from "../src/github/queue-delivery-provenance.ts";
 import { isVerifiedDeliveryProof } from "./hosted-autonomy-queue-proof.ts";
 import { verifiedTrainDelivery } from "./hosted-autonomy-train-landing.ts";
-import { settleHostedPrivateGateLanding } from "./hosted-autonomy-private-gate.ts";
+import {
+  observesHostedPrivateGate,
+  settleHostedPrivateGateLanding,
+} from "./hosted-autonomy-private-gate.ts";
 
 export interface HostedDeliveryProof extends QueueBinding {
   readonly kind: "queue" | "direct" | "legacy";
@@ -203,11 +206,21 @@ export async function resolveHostedDelivery(
     (expectedRevision !== null && pull.mergeCommitSha !== expectedRevision)
   ) return null;
   const task = await readTrustedTask(scope.surface, record);
-  if (scope.surface?.privateGate !== undefined) {
-    if (authorizingReceipt(context.snapshot, record, task) === null) {
-      return null;
-    }
-    const landing = await settleHostedPrivateGateLanding(scope, record, pull);
+  if (observesHostedPrivateGate(scope)) {
+    const receipt = authorizingReceipt(context.snapshot, record, task);
+    if (receipt === null) return null;
+    // An ordinary train has its own immutable base and tested tree.
+    const priorTrain = record.intent === null && record.blocker === null &&
+      await verifiedTrainDelivery(
+          context.deps,
+          record,
+          pull,
+          scope.surface,
+          scope.baseBranch,
+        ) !== null;
+    const landing = priorTrain
+      ? "without_receipt"
+      : await settleHostedPrivateGateLanding(scope, record, pull);
     if (landing !== "gated") {
       const detail = landing === "without_receipt"
         ? "landed_without_gate_receipt"
@@ -216,6 +229,9 @@ export async function resolveHostedDelivery(
       if (!context.actions?.includes(action)) context.actions?.push(action);
     }
     if (landing === "off_tip" || landing === "unavailable") return null;
+    if (priorTrain) {
+      return mint("legacy", pull.mergeCommitSha, record, receipt, task);
+    }
   }
   if (isGatewayVpsRepository(record.repository)) {
     if (pull.number !== record.target.pr) return null;

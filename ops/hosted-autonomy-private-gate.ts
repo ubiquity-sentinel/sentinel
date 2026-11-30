@@ -201,6 +201,18 @@ type GateRead =
   | { kind: "owner"; reason: string; paths: readonly string[] }
   | { kind: "authorized"; reference: PrivateGateMergeReceiptReferenceV1 };
 
+const enrolledScopes = new WeakSet<HostedAutonomyScopeV1>();
+
+/** A positive binding remains authoritative for this pass if the port drops. */
+export function observesHostedPrivateGate(
+  scope: HostedAutonomyScopeV1,
+): boolean {
+  if (enrolledScopes.has(scope)) return true;
+  if (scope.surface?.privateGate === undefined) return false;
+  enrolledScopes.add(scope);
+  return true;
+}
+
 /** Verify an already-merged enrolled pull before the launcher can book it. */
 export async function settleHostedPrivateGateLanding(
   scope: HostedAutonomyScopeV1,

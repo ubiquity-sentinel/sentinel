@@ -44,6 +44,7 @@ import {
   trainMemberGate,
   trainShaped,
 } from "./hosted-autonomy-train-members.ts";
+import { observesHostedPrivateGate } from "./hosted-autonomy-private-gate.ts";
 import { mergeTrain } from "./hosted-autonomy-train-merge.ts";
 import {
   type DeliveryTrainPassInputV1,
@@ -522,7 +523,7 @@ export async function runDeliveryTrains(
       return { stop: input.defer(), held };
     }
     const scope = await context.scopeFor(group[0].repository);
-    const gateEnrolled = scope.surface?.privateGate !== undefined;
+    const gateEnrolled = observesHostedPrivateGate(scope);
     let composer: DeliveryTrainComposerV1 | null = null;
     try {
       composer = deps.composerFor(group[0].repository);

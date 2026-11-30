@@ -100,16 +100,18 @@ Deno.test("launcher excludes an enrolled repository from fresh trains and keeps 
 
 Deno.test("enrolled launcher retires resumed trains and books the exact applied prefix", async (t) => {
   for (
-    const { alreadyLanded, dropsBinding } of [
+    const { alreadyLanded, dropsBinding, wrongTree = false } of [
       { alreadyLanded: false, dropsBinding: false },
       { alreadyLanded: true, dropsBinding: false },
       { alreadyLanded: false, dropsBinding: true },
       { alreadyLanded: true, dropsBinding: true },
+      { alreadyLanded: true, dropsBinding: true, wrongTree: true },
     ]
   ) {
     await t.step(
       (alreadyLanded ? "applied pending merge" : "open pending merge") +
-        (dropsBinding ? " with binding dropped after classification" : ""),
+        (dropsBinding ? " with binding dropped after classification" : "") +
+        (wrongTree ? " and a mismatching tree" : ""),
       async () => {
         const tmp = await Deno.makeTempDir({
           prefix: "private-gate-resumed-train-",
@@ -146,7 +148,21 @@ Deno.test("enrolled launcher retires resumed trains and books the exact applied 
           const landing = alreadyLanded
             ? await surface.merge(first.pr, first.head)
             : null;
+          world.ci = () => true;
           const retirement = enrolled(surface);
+          let gatedLandings = 0;
+          retirement.privateGate!.recordLanding = () => {
+            gatedLandings++;
+            throw new Error(
+              "ordinary train settlement called the gated journal",
+            );
+          };
+          if (wrongTree) {
+            retirement.readCommitTree = (sha) =>
+              sha === landing?.sha
+                ? Promise.resolve(BASE)
+                : surface.readCommitTree!(sha);
+          }
           if (dropsBinding) {
             const gate = retirement.privateGate;
             let firstRead = true;
@@ -157,17 +173,36 @@ Deno.test("enrolled launcher retires resumed trains and books the exact applied 
                 return bound ? gate : undefined;
               },
             });
-            retirement.hasAllChecksGreen = () => Promise.resolve(false);
+            retirement.hasAllChecksGreen = (sha) =>
+              world.members.some((member) => member.head === sha)
+                ? Promise.resolve(false)
+                : surface.hasAllChecksGreen!(sha);
           }
-          await run(rig, retirement, { deliveryTrain: world.trainDeps });
+          const result = await run(rig, retirement, {
+            deliveryTrain: world.trainDeps,
+          });
           const settled = await world.ledger();
           assert.equal(settled.train, null);
           assert.deepEqual(await world.trainRefs(), []);
           assert.deepEqual(world.merges, alreadyLanded ? [first.pr] : []);
           assert.deepEqual(
             settled.landings.map((entry) => [entry.recordId, entry.revision]),
-            alreadyLanded ? [[first.id, landing?.sha]] : [],
+            alreadyLanded && !wrongTree ? [[first.id, landing?.sha]] : [],
           );
+          assert.equal(gatedLandings, 0);
+          assert.equal(
+            result.actions.includes(
+              `delivery:${first.id}:landed_without_gate_receipt`,
+            ),
+            alreadyLanded && !wrongTree,
+            result.actions.join("\n"),
+          );
+          if (wrongTree) {
+            assert(
+              result.actions.some((line) => line.includes("merged_off_train")),
+            );
+            assert.deepEqual(rig.closed, []);
+          }
         } finally {
           await Deno.remove(rig.tmp, { recursive: true });
           await Deno.remove(tmp, { recursive: true });
