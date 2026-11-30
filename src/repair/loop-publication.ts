@@ -555,8 +555,45 @@ export async function reconcilePublishIntent(
         ),
       );
     }
-    if (pr.value !== null && pr.value.head === intent.expectedHead) {
-      if (pr.value.baseRef !== config.baseBranch) {
+    let pull = pr.value;
+    if (pull !== null && pull.number === record.target.retiredOwnPr) {
+      // A head-ref listing can return the sole old closed PR when a replacement
+      // create did not apply. Authenticate that exact retirement before
+      // treating the lookup as confirmation that the replacement is absent.
+      const retired = await deps.github.readPullRequest(pull.number);
+      if (
+        !retired.ok || retired.value === null ||
+        retired.value.number !== pull.number ||
+        retired.value.state !== "closed" || retired.value.mergeSha !== null ||
+        retired.value.head !== pull.head ||
+        retired.value.headRef !== intent.branch ||
+        retired.value.baseRef !== config.baseBranch
+      ) {
+        return {
+          kind: "deferred",
+          detail: "known retired pull request is not proved closed",
+        };
+      }
+      if (isIssueCandidateMode(record)) {
+        const { retiredOwnPr: _, ...target } = record.target;
+        if (
+          !isOwnCandidatePull(
+            deps,
+            { ...record, target: { ...target, pr: pull.number } },
+            config,
+            retired.value,
+          )
+        ) {
+          return {
+            kind: "deferred",
+            detail: "known retired pull request ownership unproved",
+          };
+        }
+      }
+      pull = null;
+    }
+    if (pull !== null && pull.head === intent.expectedHead) {
+      if (pull.baseRef !== config.baseBranch) {
         return persistWork(
           deps,
           context,
@@ -571,10 +608,10 @@ export async function reconcilePublishIntent(
       if (isIssueCandidateMode(record)) {
         // The head-ref listing may omit terminal metadata. Adopt only after
         // reading the exact numbered PR, including a close or human merge.
-        const exact = await deps.github.readPullRequest(pr.value.number);
+        const exact = await deps.github.readPullRequest(pull.number);
         if (
           !exact.ok || exact.value === null ||
-          exact.value.number !== pr.value.number ||
+          exact.value.number !== pull.number ||
           exact.value.head !== intent.expectedHead ||
           !isOwnCandidatePull(deps, record, config, exact.value)
         ) {
@@ -585,12 +622,12 @@ export async function reconcilePublishIntent(
         }
       }
       const updated = clearIntent(
-        { ...record, target: { ...record.target, pr: pr.value.number } },
+        { ...record, target: { ...record.target, pr: pull.number } },
         now,
       );
       return persistWork(deps, context, updated);
     }
-    if (pr.value !== null) {
+    if (pull !== null) {
       return persistWork(
         deps,
         context,
@@ -708,6 +745,7 @@ export async function reconcileOrphanPublication(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   attempted: Set<string>,
+  migrationFallthrough?: ReadonlySet<string>,
 ): Promise<StepResultV1 | null> {
   for (const record of context.snapshot.work) {
     if (record.nextStep !== "work") continue;
@@ -715,7 +753,8 @@ export async function reconcileOrphanPublication(
     if (
       isIssueCandidateMode(record) ||
       (issueReviewFirstEnabled(deps) &&
-        needsReviewFirstMigration(record))
+        (needsReviewFirstMigration(record) &&
+          !migrationFallthrough?.has(record.id)))
     ) continue;
     if (!hasPublishedIdentity(record)) continue;
     const branch = record.target.branch;
@@ -747,6 +786,7 @@ export async function reconcileOrphanPublication(
     if (
       found.value === null || found.value.head !== head ||
       found.value.state !== "open" ||
+      found.value.number === record.target.retiredOwnPr ||
       found.value.baseRef !== config.baseBranch
     ) {
       continue;

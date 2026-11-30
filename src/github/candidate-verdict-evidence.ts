@@ -4,7 +4,8 @@ import {
   canonicalStringifySha256,
 } from "../contracts/canonical.ts";
 import {
-  issueCandidateKey,
+  issueCandidateAttemptKey,
+  type IssueCandidateBoundV1,
   type IssueCandidateReadyV1,
   type IssueCandidateReviewPortV1,
   type IssueCandidateReviewStoreV1,
@@ -58,11 +59,33 @@ export type PublicationOptions = {
   controllerRevision: GitSha;
   baseBranch: string;
   trustedPrAuthor: string;
+  priorIssuePublicationIdentity?: string;
+  readCommitAncestry?: (
+    ancestor: GitSha,
+    descendant: GitSha,
+    deadline: number,
+  ) => Promise<PortResultV1<boolean>>;
   publisher: string;
   findingCap: number;
   clock: Clock;
   store: IssueCandidateReviewStoreV1;
 };
+
+export function candidateReviewOperationRound(
+  operationKey: string,
+  prNumber: number,
+  head: GitSha,
+): number | null {
+  const first = reviewOperationKey(prNumber, head);
+  if (operationKey === first) return 1;
+  const prefix = `${first}:attempt-`;
+  if (!operationKey.startsWith(prefix)) return null;
+  const round = Number(operationKey.slice(prefix.length));
+  return Number.isSafeInteger(round) && round >= 2 &&
+      operationKey === reviewOperationKey(prNumber, head, round)
+    ? round
+    : null;
+}
 
 export function candidateVerdictJournal(
   ready: IssueCandidateReadyV1,
@@ -100,6 +123,15 @@ export function candidateVerdictJournal(
   };
 }
 
+export function candidateVerdictIntentBody(
+  ready: IssueCandidateReadyV1,
+  intent: ReviewJournalIntentV1,
+): string {
+  // A pending draft can identify its exact local native result even before
+  // GitHub assigns a review ID. The submitted journal uses its PR request ID.
+  return renderReviewJournalBody({ ...intent, requestId: ready.requestId });
+}
+
 /** Test the V1 byte bound before the candidate can cause any publication. */
 export function checkCandidateVerdictCapacity(
   ready: IssueCandidateReadyV1,
@@ -130,7 +162,11 @@ export async function readCandidateEvidence(
   { record, ready, task, operationKey }: PublishInput,
   prNumber: number,
 ): Promise<
-  PortResultV1<{ ready: IssueCandidateReadyV1; boundReviewId: number | null }>
+  PortResultV1<{
+    ready: IssueCandidateReadyV1;
+    boundReviewId: number | null;
+    retiredPullNumber: number | null;
+  }>
 > {
   const parsed = tryParse(parseIssueCandidateReviewRowV1, ready);
   const checkedTask = await checkReviewTaskStatement(task);
@@ -150,6 +186,7 @@ export async function readCandidateEvidence(
     record.related.incidentId !== null ||
     binding.taskDigest !== checkedTask.statement.digest ||
     binding.controllerRevision !== options.controllerRevision ||
+    record.target.retiredOwnPr === prNumber ||
     record.target.head !== binding.head ||
     record.target.base !== binding.base ||
     candidate?.publishedHead !== binding.head ||
@@ -182,7 +219,7 @@ export async function readCandidateEvidence(
       "candidate verdict does not authorize publication",
     );
   }
-  const key = await issueCandidateKey(binding);
+  const key = await issueCandidateAttemptKey(verified);
   if (verified.requestId !== `issue-review:${key}`) {
     return portError(
       "conflict",
@@ -200,28 +237,116 @@ export async function readCandidateEvidence(
       "candidate native verdict does not match durable evidence",
     );
   }
-  const bound = await options.store.read(binding.repository, key, "bound");
-  if (!bound.ok) return bound;
-  if (bound.value === null) {
-    return portOk({ ready: verified, boundReviewId: null });
+  const bindings = await readCandidateVerdictBindings(
+    options.store,
+    verified,
+    prNumber,
+    record.target.retiredOwnPr,
+  );
+  if (!bindings.ok) return bindings;
+  return portOk({
+    ready: verified,
+    boundReviewId: bindings.value.current?.reviewId ?? null,
+    retiredPullNumber: bindings.value.predecessor?.pullRequestNumber ?? null,
+  });
+}
+
+export async function readCandidateVerdictBindings(
+  store: IssueCandidateReviewStoreV1,
+  ready: IssueCandidateReadyV1,
+  prNumber: number,
+  retiredOwnPr: number | undefined,
+): Promise<
+  PortResultV1<{
+    current: IssueCandidateBoundV1 | null;
+    predecessor: IssueCandidateBoundV1 | null;
+  }>
+> {
+  const key = await issueCandidateAttemptKey(ready);
+  const repository = ready.binding.repository;
+  const history = store.readBindings
+    ? await store.readBindings(repository, key)
+    : await store.read(repository, key, "bound");
+  if (!history.ok) return history;
+  const rows = Array.isArray(history.value)
+    ? history.value
+    : history.value === null
+    ? []
+    : [history.value];
+  const digest = await canonicalStringifySha256(ready);
+  const byNumber = new Map<number, IssueCandidateBoundV1>();
+  for (const row of rows) {
+    if (
+      row.phase !== "bound" || byNumber.has(row.pullRequestNumber) ||
+      row.requestId !== ready.requestId ||
+      row.reservationId !== ready.reservationId ||
+      row.round !== ready.round || row.requestedAt !== ready.requestedAt ||
+      row.boundAt < ready.completedAt || row.readyDigest !== digest ||
+      canonicalStringify(row.binding) !== canonicalStringify(ready.binding) ||
+      canonicalStringify(row.attempt ?? null) !==
+        canonicalStringify(ready.attempt ?? null)
+    ) {
+      return portError(
+        "conflict",
+        "candidate verdict pull request binding is inconsistent",
+      );
+    }
+    byNumber.set(row.pullRequestNumber, row);
   }
+  const current = byNumber.get(prNumber) ?? null;
+  if (retiredOwnPr === prNumber) {
+    return portError(
+      "conflict",
+      "retired pull cannot receive a candidate verdict",
+    );
+  }
+  if (current !== null) {
+    const currentDigest = await canonicalStringifySha256(current);
+    if (
+      rows.some((row) =>
+        row.phase === "bound" && row.previousBindingDigest === currentDigest
+      )
+    ) {
+      return portError(
+        "conflict",
+        "candidate verdict already moved to a replacement",
+      );
+    }
+    return portOk({ current, predecessor: null });
+  }
+  if (rows.length === 0) return portOk({ current: null, predecessor: null });
+  const predecessor = retiredOwnPr === undefined
+    ? undefined
+    : byNumber.get(retiredOwnPr);
+  if (!store.readBindings || predecessor === undefined) {
+    return portError(
+      "conflict",
+      "candidate verdict replacement lacks verified predecessor binding",
+    );
+  }
+  const previousDigest = await canonicalStringifySha256(predecessor);
   if (
-    bound.value.phase !== "bound" ||
-    bound.value.pullRequestNumber !== prNumber ||
-    bound.value.requestId !== verified.requestId ||
-    bound.value.reservationId !== verified.reservationId ||
-    bound.value.round !== verified.round ||
-    bound.value.requestedAt !== verified.requestedAt ||
-    bound.value.boundAt < verified.completedAt ||
-    canonicalStringify(bound.value.binding) !== canonicalStringify(binding) ||
-    bound.value.readyDigest !== await canonicalStringifySha256(verified)
+    rows.some((row) =>
+      row.phase === "bound" && row.previousBindingDigest === previousDigest
+    )
   ) {
     return portError(
       "conflict",
-      "candidate verdict already has a different pull request binding",
+      "candidate verdict predecessor already has a replacement",
     );
   }
-  return portOk({ ready: verified, boundReviewId: bound.value.reviewId });
+  return portOk({ current: null, predecessor });
+}
+
+export function candidatePullAuthorMatches(
+  author: string | null,
+  trusted: string | undefined,
+  prior: string | undefined,
+  numbered: boolean,
+): boolean {
+  return trusted !== undefined &&
+    (author === trusted ||
+      (numbered && prior !== undefined && author === prior));
 }
 
 export async function readPublicationPull(
@@ -230,6 +355,7 @@ export async function readPublicationPull(
   number: number,
   branch: string,
   deadline?: number,
+  state: "open" | "closed" = "open",
 ): Promise<PortResultV1<GitHubPullRequestV1>> {
   const { client, repository, trustedPrAuthor, baseBranch, clock } = options;
   const { issueNumber, taskDigest, head } = ready.binding;
@@ -248,9 +374,15 @@ export async function readPublicationPull(
   }
   const associated = native.value;
   if (
-    associated.number !== number || associated.draft !== false ||
-    associated.state !== "open" || associated.author.type !== "Bot" ||
-    associated.author.login !== trustedPrAuthor ||
+    associated.number !== number ||
+    (state === "open" && associated.draft !== false) ||
+    associated.state !== state || associated.author.type !== "Bot" ||
+    !candidatePullAuthorMatches(
+      associated.author.login,
+      trustedPrAuthor,
+      options.priorIssuePublicationIdentity,
+      true,
+    ) ||
     associated.headRef !== branch ||
     associated.baseRef !== baseBranch || associated.head !== head ||
     associated.baseRepository.owner !== repository.owner ||
@@ -265,10 +397,10 @@ export async function readPublicationPull(
   if (!pull.ok) return pull;
   if (
     pull.value === null || pull.value.number !== number ||
-    pull.value.state !== "open" ||
+    pull.value.state !== state || pull.value.mergeSha !== null ||
     pull.value.head !== head || pull.value.headRef !== branch ||
     pull.value.baseRef !== baseBranch || pull.value.base !== associated.base ||
-    pull.value.author !== trustedPrAuthor ||
+    pull.value.author !== associated.author.login ||
     pull.value.body !== `Resolves #${issueNumber}`
   ) {
     return portError(
@@ -276,6 +408,7 @@ export async function readPublicationPull(
       "candidate pull request does not bind the reviewed issue and head",
     );
   }
+  if (state === "closed") return portOk(pull.value);
   // The configured base branch may have advanced. The journal retains the
   // original reviewed base, which cannot authorize merge against the new base.
   const issue = await client.readIssue(issueNumber);

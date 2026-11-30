@@ -201,7 +201,11 @@ export async function createPullRequestFor(
   if (created.value.outcome === "ambiguous") {
     return { kind: "progress" }; // reconciled next run by deterministic head ref
   }
-  if (created.value.number === null || created.value.head !== head) {
+  if (
+    created.value.number === null ||
+    created.value.number === record.target.retiredOwnPr ||
+    created.value.head !== head
+  ) {
     return persistWork(
       deps,
       context,

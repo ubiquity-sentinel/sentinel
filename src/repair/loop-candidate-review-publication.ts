@@ -14,8 +14,14 @@ import {
 } from "../contracts/review-receipt.ts";
 import { findReservationV1 } from "../contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import { checkCandidateVerdictCapacity } from "../github/candidate-verdict-evidence.ts";
 import {
+  candidatePullAuthorMatches,
+  candidateReviewOperationRound,
+  checkCandidateVerdictCapacity,
+  readCandidateVerdictBindings,
+} from "../github/candidate-verdict-evidence.ts";
+import {
+  operationKeyOfReviewRequest,
   prioritySeverity,
   reviewRecordId,
 } from "../github/review-normalize.ts";
@@ -64,8 +70,13 @@ export function isOwnCandidatePull(
   config: RepositoryConfigV1,
   pull: GitHubPullRequestV1,
 ): boolean {
-  return deps.github.publicationIdentity !== undefined &&
-    pull.author === deps.github.publicationIdentity &&
+  return pull.number !== record.target.retiredOwnPr &&
+    candidatePullAuthorMatches(
+      pull.author,
+      deps.github.publicationIdentity,
+      deps.github.priorIssuePublicationIdentity,
+      record.target.pr === pull.number,
+    ) &&
     pull.body === `Resolves #${record.related.issueNumber}` &&
     pull.headRef === record.target.branch &&
     pull.baseRef === config.baseBranch &&
@@ -175,6 +186,7 @@ async function candidatePublicationProof(
     latest.target.head !== record.target.head ||
     latest.target.base !== record.target.base ||
     latest.target.pr !== record.target.pr ||
+    latest.target.retiredOwnPr !== record.target.retiredOwnPr ||
     latest.target.branch !== record.target.branch ||
     latest.related.issueNumber !== input.binding.issueNumber ||
     canonicalStringify(latest.intent) !== canonicalStringify(record.intent) ||
@@ -245,10 +257,23 @@ function receiptMatchesReady(
   id: string,
   operationKey: string,
   reviewId: number,
+  bound: IssueCandidateBoundV1 | null,
 ): boolean {
   const { ready, input } = proof;
+  const journalKey = operationKeyOfReviewRequest(receipt.requestId);
+  const journalRound = journalKey === null
+    ? null
+    : candidateReviewOperationRound(
+      journalKey,
+      receipt.pullRequest.number,
+      ready.binding.head,
+    );
+  const requestMatches = receipt.requestId === reviewRecordId(operationKey) ||
+    (bound?.reviewId === reviewId && journalRound !== null &&
+      journalRound >= ready.round &&
+      journalRound < record.counters.reviewRounds);
   return receipt.id === id &&
-    receipt.requestId === reviewRecordId(operationKey) &&
+    requestMatches &&
     receipt.resultId === ready.execution.resultId &&
     receipt.submittedAt === ready.requestedAt &&
     receipt.completedAt === ready.completedAt &&
@@ -312,17 +337,36 @@ export async function continueCandidatePublication(
   );
   const id = await reviewReceiptId(operationKey, pull.head);
   const readyDigest = await canonicalStringifySha256(ready);
-  const bound = await readCandidateReviewPhase(input, "bound");
-  if (bound !== null && bound.kind !== "issue_candidate_review") return bound;
-  if (
-    bound !== null && (bound.readyDigest !== readyDigest ||
-      bound.pullRequestNumber !== pull.number || bound.round !== ready.round ||
-      bound.reservationId !== ready.reservationId)
-  ) {
-    return {
-      kind: "state_error",
-      detail: "candidate review existing pull request binding mismatch",
-    };
+  const history = await readCandidateVerdictBindings(
+    input.store,
+    ready,
+    pull.number,
+    record.target.retiredOwnPr,
+  );
+  if (!history.ok) return candidateReviewDeferred(history.error.detail);
+  const { current: bound, predecessor } = history.value;
+  if (predecessor !== null) {
+    const prior = await deps.github.readPullRequest(
+      predecessor.pullRequestNumber,
+    );
+    const { retiredOwnPr: _, ...target } = record.target;
+    if (
+      !prior.ok || prior.value === null || prior.value.state !== "closed" ||
+      prior.value.mergeSha !== null || prior.value.head !== pull.head ||
+      !isOwnCandidatePull(
+        deps,
+        {
+          ...record,
+          target: { ...target, pr: predecessor.pullRequestNumber },
+        },
+        config,
+        prior.value,
+      )
+    ) {
+      return candidateReviewDeferred(
+        "candidate replacement predecessor is not proved retired",
+      );
+    }
   }
   if (deps.clock.now() >= context.bounds.runDeadline) {
     return {
@@ -370,6 +414,7 @@ export async function continueCandidatePublication(
       id,
       operationKey,
       reviewId,
+      bound,
     )
   ) {
     return {
@@ -381,6 +426,7 @@ export async function continueCandidatePublication(
     const row: IssueCandidateBoundV1 = {
       version: ready.version,
       kind: ready.kind,
+      ...(ready.attempt === undefined ? {} : { attempt: ready.attempt }),
       phase: "bound",
       binding: ready.binding,
       reservationId: ready.reservationId,
@@ -391,6 +437,9 @@ export async function continueCandidatePublication(
       pullRequestNumber: pull.number,
       reviewId,
       boundAt: deps.clock.now(),
+      ...(predecessor === null ? {} : {
+        previousBindingDigest: await canonicalStringifySha256(predecessor),
+      }),
     };
     const saved = await input.store.append(row);
     if (
@@ -403,7 +452,11 @@ export async function continueCandidatePublication(
   }
   const finalProof = await candidatePublicationProof(deps, context, record);
   if ("kind" in finalProof) return finalProof;
-  if (finalProof.input.key !== input.key) {
+  if (
+    finalProof.input.key !== input.key ||
+    finalProof.input.attemptKey !== input.attemptKey ||
+    await canonicalStringifySha256(finalProof.ready) !== readyDigest
+  ) {
     return candidateReviewDeferred(
       "candidate review tuple changed during pull request binding",
     );
@@ -437,7 +490,7 @@ export async function continueCandidatePublication(
         {
           kind: "review_receipt",
           ref:
-            `artifact:issue-review-first/v1/bound/${input.key}/${readyDigest}/${pull.number}`,
+            `artifact:issue-review-first/v1/bound/${input.attemptKey}/${readyDigest}/${pull.number}`,
         },
         { kind: "review_receipt", ref: REVIEW_FIRST_MIGRATED_REF },
       ]),

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { GitSha } from "../../src/contracts/brands.ts";
 import { canonicalStringifySha256 } from "../../src/contracts/canonical.ts";
 import {
   type IssueCandidateBoundV1,
@@ -80,10 +81,29 @@ const TASK_BODY = "Update the account statement when a deposit is posted.";
 
 async function fixture(
   reviseResult: (result: ReviewResultV1) => ReviewResultV1 = (result) => result,
+  options: {
+    taskBody?: string;
+    controllerRevision?: GitSha;
+    round?: number;
+    pr?: number;
+    head?: GitSha;
+    tree?: GitSha;
+    priorIssuePublicationIdentity?: string;
+    retiredOwnPr?: number;
+  } = {},
 ) {
   const harness = makeHarness();
   const { store, clock } = harness;
-  const taskText = { issueNumber: ISSUE, title: TASK_TITLE, body: TASK_BODY };
+  const pr = options.pr ?? PR;
+  const head = options.head ?? HEAD;
+  const tree = options.tree ?? SHA3;
+  const round = options.round ?? ROUND;
+  const controllerRevision = options.controllerRevision ?? SHA4;
+  const taskText = {
+    issueNumber: ISSUE,
+    title: TASK_TITLE,
+    body: options.taskBody ?? TASK_BODY,
+  };
   const task = {
     ...taskText,
     digest: await reviewTaskStatementDigest(taskText),
@@ -97,22 +117,25 @@ async function fixture(
     // A work item can predate the active controller which reviewed this head.
     controller: { sha: SHA5 },
     target: {
-      pr: PR,
+      pr,
+      ...(options.retiredOwnPr === undefined
+        ? {}
+        : { retiredOwnPr: options.retiredOwnPr }),
       branch,
       base: BASE,
-      head: HEAD,
+      head,
       checkpoint: null,
       candidateState: {
         preserved: {
           operationKey: `impl:${"f".repeat(64)}`,
-          head: HEAD,
+          head,
           base: BASE,
           ref: `refs/heads/sentinel-candidates/${"e".repeat(64)}`,
         },
-        publishedHead: HEAD,
+        publishedHead: head,
       },
     },
-    counters: { attempts: 2, retries: 1, reviewRounds: ROUND },
+    counters: { attempts: 2, retries: 1, reviewRounds: round },
   });
   const binding = {
     repository: REPO,
@@ -120,9 +143,9 @@ async function fixture(
     issueNumber: ISSUE,
     taskDigest: task.digest,
     base: BASE,
-    head: HEAD,
-    tree: SHA3,
-    controllerRevision: SHA4,
+    head,
+    tree,
+    controllerRevision,
   };
   const key = await issueCandidateKey(binding);
   const requestId = `issue-review:${key}`;
@@ -142,7 +165,7 @@ async function fixture(
     binding,
     reservationId: "c".repeat(64),
     requestId,
-    round: ROUND,
+    round,
     requestedAt: T0 - 5000,
     completedAt: T0 - 1000,
     execution: readyExecution({ invocationId: requestId }),
@@ -155,57 +178,88 @@ async function fixture(
     owner: { login: REPO.owner },
   };
   const pull = pullWire({
-    number: PR,
+    number: pr,
     body: `Resolves #${ISSUE}`,
     node_id: "TEST_PULL",
     draft: false,
     merged: false,
-    head: { ref: branch, sha: HEAD, repo: identity },
+    head: { ref: branch, sha: head, repo: identity },
     base: { ref: BASE_BRANCH, sha: BASE, repo: identity },
     user: { login: REVIEWER, type: "Bot", node_id: "TEST_BOT" },
   });
   const issue = issueWire({
     number: ISSUE,
     title: TASK_TITLE,
-    body: TASK_BODY,
+    body: taskText.body,
   });
   const remote = {
     pull,
     issue,
-    tree: SHA3,
-    refHead: HEAD,
+    tree,
+    refHead: head,
     omitReady: false,
     onIssueRead: undefined as (() => void) | undefined,
+    priorPulls: new Map<number, Record<string, unknown>>(),
+    priorTrees: new Map<GitSha, GitSha>(),
+    ancestors: new Set<string>(),
   };
   const repoPath = `/repos/${REPO.owner}/${REPO.name}`;
   const writes = () => [store.creates, store.updates, store.submits];
   const http: HttpTransportV1 = (request) => {
     switch (new URL(request.url).pathname) {
-      case `${repoPath}/pulls/${PR}`:
+      case `${repoPath}/pulls/${pr}`:
         return Promise.resolve(jsonResponse(200, remote.pull));
       case `${repoPath}/issues/${ISSUE}`:
         remote.onIssueRead?.();
         return Promise.resolve(jsonResponse(200, remote.issue));
-      case `${repoPath}/git/commits/${HEAD}`:
+      case `${repoPath}/git/commits/${head}`:
         return Promise.resolve(
-          jsonResponse(200, { sha: HEAD, tree: { sha: remote.tree } }),
+          jsonResponse(200, { sha: head, tree: { sha: remote.tree } }),
         );
       case `${repoPath}/git/ref/heads/${branch}`:
         return Promise.resolve(jsonResponse(200, {
           ref: `refs/heads/${branch}`,
           object: { sha: remote.refHead },
         }));
-      case `${repoPath}/pulls/${PR}/comments`:
+      case `${repoPath}/pulls/${pr}/comments`:
         return Promise.resolve(jsonResponse(200, []));
-      default:
+      default: {
+        const object = new URL(request.url).pathname;
+        for (const [sha, oldTree] of remote.priorTrees) {
+          if (object === `${repoPath}/git/commits/${sha}`) {
+            return Promise.resolve(
+              jsonResponse(200, { sha, tree: { sha: oldTree } }),
+            );
+          }
+        }
+        const prefix = `${repoPath}/pulls/`;
+        const prior = remote.priorPulls.get(
+          Number(new URL(request.url).pathname.slice(prefix.length)),
+        );
+        if (prior && new URL(request.url).pathname.startsWith(prefix)) {
+          return Promise.resolve(jsonResponse(200, prior));
+        }
         return store.handle(request);
+      }
     }
   };
   const sidecar: { bound: IssueCandidateBoundV1 | null } = { bound: null };
+  const priorReady = new Map<string, IssueCandidateReadyV1>();
   const durable: IssueCandidateReviewStoreV1 = {
-    read(repository, address, phase) {
+    readBindings(repository, address) {
       assert.deepEqual(repository, REPO);
       assert.equal(address, key);
+      return Promise.resolve(
+        portOk(sidecar.bound === null ? [] : [sidecar.bound]),
+      );
+    },
+    read(repository, address, phase) {
+      assert.deepEqual(repository, REPO);
+      if (address !== key) {
+        return Promise.resolve(
+          portOk(phase === "ready" ? priorReady.get(address) ?? null : null),
+        );
+      }
       return Promise.resolve(
         portOk(
           phase === "ready" && !remote.omitReady
@@ -234,9 +288,16 @@ async function fixture(
       client,
       reviewService: harness.freshTransport(),
       repository: REPO,
-      controllerRevision: SHA4,
+      controllerRevision,
       baseBranch: BASE_BRANCH,
       trustedPrAuthor: REVIEWER,
+      readCommitAncestry: (ancestor: GitSha, descendant: GitSha) =>
+        Promise.resolve(
+          portOk(remote.ancestors.has(`${ancestor}:${descendant}`)),
+        ),
+      ...(options.priorIssuePublicationIdentity === undefined ? {} : {
+        priorIssuePublicationIdentity: options.priorIssuePublicationIdentity,
+      }),
       publisher: REVIEWER,
       findingCap: DEFAULT_FINDING_CAP,
       clock,
@@ -255,12 +316,13 @@ async function fixture(
     record,
     task,
     ready,
-    operationKey: reviewOperationKey(PR, HEAD, ROUND),
+    operationKey: reviewOperationKey(pr, head, round),
   };
   const publish = freshPublisher();
   return {
     harness,
     sidecar,
+    priorReady,
     remote,
     input,
     publish,
@@ -416,6 +478,196 @@ Deno.test("candidate verdict rechecks its deadline immediately before every effe
   }
 });
 
+for (const change of ["task", "controller"] as const) {
+  Deno.test(`candidate verdict reuses a proved superseded pending draft after ${change} changes`, async () => {
+    const old = await fixture();
+    const updatesBeforeExpiry = change === "task" ? 1 : 0;
+    let reads = 0;
+    old.remote.onIssueRead = () => {
+      if (reads++ === 1 + updatesBeforeExpiry) old.harness.clock.advance(1000);
+    };
+    const first = await old.publish({ ...old.input, deadline: T0 + 1000 });
+    assert.equal(first.ok, false);
+    assert.deepEqual(old.writes(), [1, updatesBeforeExpiry, 0]);
+    const oldDraft = structuredClone(onlyReview(old.harness.store));
+    assert.equal(oldDraft.state, "pending");
+
+    const updated = await fixture(undefined, {
+      round: ROUND + 1,
+      ...(change === "task"
+        ? { taskBody: `${TASK_BODY} Include the reference.` }
+        : { controllerRevision: SHA5 }),
+    });
+    updated.harness.store.reviews.set(oldDraft.id, oldDraft);
+    updated.harness.store.nextId = oldDraft.id + 1;
+    assert.equal(
+      (await updated.publish(updated.input)).ok,
+      false,
+      "the draft alone cannot establish trusted lineage",
+    );
+    assert.deepEqual(updated.writes(), [0, 0, 0]);
+    updated.priorReady.set(
+      await issueCandidateKey(old.input.ready.binding),
+      old.input.ready,
+    );
+    const pending = await parseReviewJournalBody(oldDraft.body!);
+    if (pending.phase === "intent") {
+      const exact = oldDraft.body;
+      oldDraft.body = renderReviewJournalBody({
+        ...pending,
+        requestId: reviewRecordId(pending.operationKey),
+      });
+      assert.equal(
+        (await updated.publish(updated.input)).ok,
+        false,
+        "a standalone legacy intent has no prior native identity",
+      );
+      assert.deepEqual(updated.writes(), [0, 0, 0]);
+      oldDraft.body = exact;
+    }
+    const published = await updated.freshPublisher()(updated.input);
+    assert.equal(published.ok, true, JSON.stringify(published));
+    if (!published.ok) return;
+    assert.equal(published.value.reviewId, oldDraft.id);
+    assert.equal(onlyReview(updated.harness.store).state, "commented");
+    assert.equal(
+      published.value.receipt.taskAcceptance?.taskDigest,
+      updated.input.task.digest,
+    );
+    assert.deepEqual(updated.writes(), [0, 1, 1]);
+  });
+}
+
+Deno.test("candidate verdict retires a verified H1 draft before commenting on its corrected H2", async () => {
+  const original = await fixture();
+  let reads = 0;
+  original.remote.onIssueRead = () => {
+    if (reads++ === 2) original.harness.clock.advance(1000);
+  };
+  assert.equal(
+    (await original.publish({ ...original.input, deadline: T0 + 1000 })).ok,
+    false,
+  );
+  assert.deepEqual(original.writes(), [1, 1, 0]);
+  const pending = structuredClone(onlyReview(original.harness.store));
+  assert.equal(pending.state, "pending");
+
+  const taskBody = `${TASK_BODY} Include the transaction reference.`;
+  const rejected = await fixture((result) => ({
+    ...result,
+    findings: result.findings.map((finding) => ({ ...finding, priority: 0 })),
+  }), { taskBody, round: ROUND + 1 });
+  assert.equal((await rejected.publish(rejected.input)).ok, false);
+  const corrected = await fixture(undefined, {
+    head: SHA5,
+    tree: SHA4,
+    taskBody,
+    round: ROUND + 2,
+  });
+  corrected.harness.store.reviews.set(pending.id, pending);
+  corrected.harness.store.nextId = pending.id + 1;
+  for (const row of [original.input.ready, rejected.input.ready]) {
+    corrected.priorReady.set(await issueCandidateKey(row.binding), row);
+  }
+  corrected.remote.priorTrees.set(HEAD, SHA3);
+  assert.equal(
+    (await corrected.publish(corrected.input)).ok,
+    false,
+    "ancestry must be proved before changing a pending review",
+  );
+  assert.deepEqual(corrected.writes(), [0, 0, 0]);
+
+  corrected.remote.ancestors.add(`${HEAD}:${SHA5}`);
+  corrected.harness.store.lostUpdate = true;
+  let correctedReads = 0;
+  corrected.remote.onIssueRead = () => {
+    if (correctedReads++ === 2) corrected.harness.clock.advance(1000);
+  };
+  const interrupted = await corrected.freshPublisher()({
+    ...corrected.input,
+    deadline: T0 + 1000,
+  });
+  assert.equal(
+    !interrupted.ok && interrupted.error.detail,
+    "candidate verdict publication deadline reached",
+  );
+  assert.deepEqual(corrected.writes(), [0, 1, 0]);
+  assert.equal(pending.state, "pending");
+  corrected.harness.store.lostSubmit = true;
+  const published = await corrected.freshPublisher()(corrected.input);
+  assert.equal(published.ok, true, JSON.stringify(published));
+  if (!published.ok) return;
+  assert.notEqual(published.value.reviewId, pending.id);
+  assert.equal(published.value.receipt.pullRequest.head, SHA5);
+  assert.equal(
+    published.value.receipt.taskAcceptance?.taskDigest,
+    corrected.input.task.digest,
+  );
+  assert.equal(pending.head, HEAD);
+  assert.equal(pending.state, "commented");
+  const retired = await parseReviewJournalBody(pending.body!);
+  assert.equal(retired.phase, "ready");
+  if (retired.phase !== "ready") return;
+  assert.equal(retired.result.verdict, "unavailable");
+  assert.equal(retired.result.taskAcceptance ?? null, null);
+  assert.equal(retired.execution, null);
+  assert.deepEqual(corrected.writes(), [1, 2, 2]);
+});
+
+Deno.test("candidate verdict binds a genuine replacement while retaining the retired PR binding", async () => {
+  const old = await fixture();
+  const original = await old.publish(old.input);
+  assert.equal(original.ok, true);
+  if (!original.ok) return;
+  const ready = old.input.ready;
+  const bound: IssueCandidateBoundV1 = {
+    version: "v1",
+    kind: "issue_candidate_review",
+    phase: "bound",
+    binding: ready.binding,
+    reservationId: ready.reservationId,
+    requestId: ready.requestId,
+    round: ready.round,
+    requestedAt: ready.requestedAt,
+    readyDigest: await canonicalStringifySha256(ready),
+    pullRequestNumber: PR,
+    reviewId: original.value.reviewId,
+    boundAt: T0,
+  };
+  const replacementPr = PR + 1;
+  const updated = await fixture(undefined, {
+    pr: replacementPr,
+    retiredOwnPr: PR,
+  });
+  updated.sidecar.bound = bound;
+  updated.remote.priorPulls.set(PR, { ...old.remote.pull });
+  assert.equal(
+    (await updated.publish(updated.input)).ok,
+    false,
+    "an open predecessor cannot retire",
+  );
+  assert.deepEqual(updated.writes(), [0, 0, 0]);
+
+  updated.remote.priorPulls.set(PR, { ...old.remote.pull, state: "closed" });
+  const published = await updated.freshPublisher()(updated.input);
+  assert.equal(published.ok, true, JSON.stringify(published));
+  if (!published.ok) return;
+  assert.equal(published.value.receipt.pullRequest.number, replacementPr);
+  assert.deepEqual(updated.sidecar.bound, bound);
+  assert.deepEqual(updated.writes(), [1, 1, 1]);
+});
+
+Deno.test("current App signs the verdict on a previously numbered authenticated prior-publisher PR", async () => {
+  const prior = "github-actions[bot]";
+  const f = await fixture(undefined, { priorIssuePublicationIdentity: prior });
+  f.remote.pull.user = { ...(f.remote.pull.user as object), login: prior };
+  const result = await f.publish(f.input);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  if (!result.ok) return;
+  assert.equal(onlyReview(f.harness.store).author, REVIEWER);
+  assert.equal(result.value.receipt.observedReviewer, REVIEWER);
+});
+
 Deno.test("candidate verdict publication coalesces overlapping attempts on one pull request", async () => {
   const f = await fixture();
   const pending = f.publish(f.input);
@@ -445,6 +697,56 @@ Deno.test("candidate verdict reuses an exact older candidate receipt in the curr
     published.value.receipt.resultId,
     f.input.ready.execution.resultId,
   );
+  assert.equal(f.harness.sessions.length, 0);
+});
+
+Deno.test("candidate verdict preserves the bound journal across task A to B to A", async () => {
+  const f = await fixture();
+  const published = await f.publish(f.input);
+  assert.equal(published.ok, true);
+  if (!published.ok) return;
+  const { ready, record } = f.input;
+  f.sidecar.bound = {
+    version: "v1",
+    kind: "issue_candidate_review",
+    phase: "bound",
+    binding: ready.binding,
+    reservationId: ready.reservationId,
+    requestId: ready.requestId,
+    round: ready.round,
+    requestedAt: ready.requestedAt,
+    readyDigest: await canonicalStringifySha256(ready),
+    pullRequestNumber: PR,
+    reviewId: published.value.reviewId,
+    boundAt: T0,
+  };
+  const body = onlyReview(f.harness.store).body;
+  const b = await fixture((result) => ({
+    ...result,
+    findings: result.findings.map((finding) => ({ ...finding, priority: 0 })),
+  }), { taskBody: `${TASK_BODY} Also include a chart.`, round: ROUND + 1 });
+  assert.equal((await b.publish(b.input)).ok, false);
+  const operationKey = reviewOperationKey(PR, HEAD, ROUND + 1);
+  const recovered = await f.freshPublisher()({
+    ...f.input,
+    operationKey,
+    record: {
+      ...record,
+      counters: { ...record.counters, reviewRounds: ROUND + 1 },
+    },
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  if (!recovered.ok) return;
+  const { receipt, reviewId } = recovered.value;
+  assert.equal(reviewId, published.value.reviewId);
+  assert.equal(receipt.id, await reviewReceiptId(operationKey, HEAD));
+  assert.equal(receipt.requestId, published.value.receipt.requestId);
+  assert.equal(receipt.resultId, published.value.receipt.resultId);
+  assert.equal(onlyReview(f.harness.store).body, body);
+  const reread = await f.port.evidence(receipt);
+  assert.ok(reread.ok && reread.normalized !== null);
+  assert.equal(completedReviewMatchesReceipt(reread.normalized, receipt), true);
+  assert.deepEqual(f.writes(), [1, 1, 1]);
   assert.equal(f.harness.sessions.length, 0);
 });
 

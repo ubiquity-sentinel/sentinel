@@ -1,6 +1,8 @@
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import { reviewReceiptId } from "../repair/keys.ts";
 import {
+  candidateReviewOperationRound,
+  candidateVerdictIntentBody,
   candidateVerdictJournal,
   type PublicationOptions,
   type Publish,
@@ -9,9 +11,16 @@ import {
   readPublicationPull,
 } from "./candidate-verdict-evidence.ts";
 import {
+  proveSupersededCandidateDraft,
+  readExactCandidateReview,
+  retireCandidateDraft,
+  type SupersededCandidateDraft,
+} from "./candidate-verdict-draft.ts";
+import {
   parseReviewJournalBody,
   renderReviewJournalBody,
   type ReviewJournalIntentV1,
+  type ReviewJournalV1,
 } from "./review-journal.ts";
 import {
   deriveReviewReceiptV1,
@@ -50,18 +59,25 @@ export function createIssueCandidateVerdictPublisher(
   };
 }
 
-interface StandingReview {
-  review: GitHubReviewWireV1;
-  phase: "intent" | "ready";
-}
+type StandingReview =
+  & { review: GitHubReviewWireV1 }
+  & (
+    | { phase: "intent" | "ready" }
+    | SupersededCandidateDraft
+  );
 
 async function matchStandingReview(
   reviews: GitHubReviewWireV1[],
   intent: ReviewJournalIntentV1,
   intentBody: string,
   readyBody: (reviewId: number) => string,
+  maySupersede: (
+    review: GitHubReviewWireV1,
+    journal: ReviewJournalV1,
+  ) => Promise<SupersededCandidateDraft | null>,
 ): Promise<PortResultV1<StandingReview | null>> {
   let match: StandingReview | null = null;
+  const legacyIntentBody = renderReviewJournalBody(intent);
   for (const review of reviews) {
     if (review.author !== intent.publisher) continue;
     const pending = review.state === "pending" && review.submittedAt === null;
@@ -75,8 +91,15 @@ async function matchStandingReview(
       (journal.operationKey !== intent.operationKey &&
         journal.requestId !== intent.requestId)
     ) {
-      // A different or unreadable draft must never be edited. An unreadable
-      // review on this head could also be an altered copy of our verdict.
+      if (match === null && journal !== null && pending) {
+        const superseded = await maySupersede(review, journal);
+        if (superseded !== null) {
+          match = { review, ...superseded };
+          continue;
+        }
+      }
+      // An unproved draft could be another operation or a damaged copy of
+      // this verdict. The only safe overwrite has exact known provenance.
       if (
         review.state === "pending" ||
         (journal === null && review.commitSha === intent.expectedHead)
@@ -94,7 +117,10 @@ async function matchStandingReview(
         "candidate verdict review history is ambiguous",
       );
     }
-    if (journal.phase === "intent" && pending && review.body === intentBody) {
+    if (
+      journal.phase === "intent" && pending &&
+      (review.body === intentBody || review.body === legacyIntentBody)
+    ) {
       match = { review, phase: "intent" };
     } else if (
       journal.phase === "ready" && (pending || commented) &&
@@ -117,7 +143,7 @@ async function publishVerdict(
   number: number,
   branch: string,
 ): ReturnType<Publish> {
-  const { operationKey, deadline } = input;
+  const { operationKey: lookupOperationKey, deadline } = input;
   const expired = () =>
     deadline !== undefined && options.clock.now() >= deadline;
   const deadlineError = () =>
@@ -125,9 +151,39 @@ async function publishVerdict(
   if (expired()) return deadlineError();
   const evidence = await readCandidateEvidence(options, input, number);
   if (!evidence.ok) return evidence;
-  const { ready, boundReviewId } = evidence.value;
+  const { ready, boundReviewId, retiredPullNumber } = evidence.value;
   const { repository, head, base, tree } = ready.binding;
   const { client, publisher } = options;
+  // Keep the request identity of a standing bound COMMENT when the repair
+  // counter advances. The local receipt still uses the current lookup slot.
+  let operationKey = lookupOperationKey;
+  let boundBody: string | null = null;
+  if (boundReviewId !== null) {
+    const bound = await client.readPullReview(number, boundReviewId);
+    if (!bound.ok) return bound;
+    const standing = bound.value;
+    const journal = await parseReviewJournalBody(standing?.body ?? "").catch(
+      () => null,
+    );
+    const round = journal === null
+      ? null
+      : candidateReviewOperationRound(journal.operationKey, number, head);
+    if (
+      standing === null || standing.id !== boundReviewId ||
+      standing.author !== publisher ||
+      standing.commitSha !== head || standing.state !== "commented" ||
+      standing.submittedAt === null ||
+      journal?.phase !== "ready" || round === null || round < ready.round ||
+      round > input.record.counters.reviewRounds
+    ) {
+      return portError(
+        "conflict",
+        "bound candidate verdict review does not authenticate its original operation",
+      );
+    }
+    operationKey = journal.operationKey;
+    boundBody = standing.body;
+  }
   const { intent, readyBody } = candidateVerdictJournal(
     ready,
     publisher,
@@ -135,11 +191,17 @@ async function publishVerdict(
     operationKey,
   );
   const { requestId } = intent;
-  const intentBody = renderReviewJournalBody(intent);
+  const intentBody = candidateVerdictIntentBody(ready, intent);
   // GitHub supplies the id on create. Prove the bounded journal fits for any
   // possible id before creating the pending review.
   try {
     readyBody(Number.MAX_SAFE_INTEGER);
+    if (boundReviewId !== null && boundBody !== readyBody(boundReviewId)) {
+      return portError(
+        "conflict",
+        "bound candidate verdict body differs from durable evidence",
+      );
+    }
   } catch {
     return portError(
       "unavailable",
@@ -148,6 +210,17 @@ async function publishVerdict(
   }
   const live = () =>
     readPublicationPull(options, ready, number, branch, deadline);
+  if (retiredPullNumber !== null) {
+    const retired = await readPublicationPull(
+      options,
+      ready,
+      retiredPullNumber,
+      branch,
+      deadline,
+      "closed",
+    );
+    if (!retired.ok) return retired;
+  }
   const treeRead = await client.readCommitTree(head);
   if (!treeRead.ok) return treeRead;
   const ref = await client.readRef(`refs/heads/${branch}`);
@@ -163,6 +236,16 @@ async function publishVerdict(
       intent,
       intentBody,
       readyBody,
+      (review, journal) =>
+        proveSupersededCandidateDraft(
+          options,
+          ready,
+          intent,
+          input.record.counters.reviewRounds,
+          review,
+          journal,
+          deadline,
+        ),
     );
     if (!matching.ok) return matching;
     return portOk({ matching: matching.value, reviews: reviews.value });
@@ -179,6 +262,25 @@ async function publishVerdict(
         "bound candidate verdict review no longer stands",
       );
     }
+  }
+  if (found.value.matching?.phase === "retire") {
+    const superseded = found.value.matching;
+    const retired = await retireCandidateDraft(
+      options,
+      number,
+      superseded.review.id,
+      superseded,
+      async () => {
+        const current = await live();
+        if (!current.ok) return current;
+        return expired() ? deadlineError() : portOk(undefined);
+      },
+    );
+    if (!retired.ok) return retired;
+    found = await list();
+    if (!found.ok) return found;
+    const current = await live();
+    if (!current.ok) return current;
   }
   if (found.value.matching === null) {
     if (expired()) return deadlineError();
@@ -201,29 +303,26 @@ async function publishVerdict(
     }
   }
   const { review, phase } = found.value.matching;
+  if (phase === "retire") {
+    return portError(
+      "unavailable",
+      "superseded draft retirement is not standing",
+    );
+  }
   const reviewId = review.id;
   const body = readyBody(reviewId);
-  const readExact = async (expectedBody: string) => {
-    const standing = await client.readPullReview(number, reviewId);
-    if (!standing.ok) return standing;
-    const value = standing.value;
-    if (
-      value === null || value.id !== reviewId || value.author !== publisher ||
-      value.commitSha !== head || value.body !== expectedBody ||
-      (value.state === "pending"
-        ? value.submittedAt !== null
-        : value.state !== "commented" || value.submittedAt === null)
-    ) {
-      return portError(
-        "unavailable",
-        "candidate verdict review readback did not match",
-      );
-    }
-    return portOk(value);
-  };
-  let standing = await readExact(phase === "intent" ? intentBody : body);
+  const readExact = (expectedBody: string) =>
+    readExactCandidateReview(
+      client,
+      number,
+      reviewId,
+      publisher,
+      head,
+      expectedBody,
+    );
+  let standing = await readExact(phase === "ready" ? body : review.body!);
   if (!standing.ok) return standing;
-  if (phase === "intent") {
+  if (phase !== "ready") {
     if (standing.value.state !== "pending") {
       return portError(
         "conflict",
@@ -312,6 +411,9 @@ async function publishVerdict(
   }, repository);
   return portOk({
     reviewId,
-    receipt: { ...receipt, id: await reviewReceiptId(operationKey, head) },
+    receipt: {
+      ...receipt,
+      id: await reviewReceiptId(lookupOperationKey, head),
+    },
   });
 }
