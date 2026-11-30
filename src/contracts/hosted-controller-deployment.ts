@@ -192,6 +192,7 @@ export interface HostedControllerProfileV1<
   readonly selfObservation: boolean;
   readonly release: boolean;
   readonly backupCi: boolean;
+  readonly privateGate: boolean;
   readonly agentJobs: boolean;
   readonly chaining: boolean;
   readonly privateCadence: boolean;
@@ -225,6 +226,7 @@ function hostedControllerProfileV1<T extends HostedControllerEntryV1>(
     selfObservation: isPublic,
     release: isPublic,
     backupCi: isPublic,
+    privateGate: !isPublic,
     agentJobs: true,
     chaining: isPublic,
     privateCadence: !isPublic,
@@ -423,6 +425,20 @@ export function deploymentWorksTargetV1(
   return visibility === profile.targetVisibility;
 }
 
+/** Full repository reads prove visibility; nested GitHub objects may omit it. */
+export function isProvenPrivateRepositoryV1(
+  body: unknown,
+  shape: "complete" | "nested" = "complete",
+): boolean {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return false;
+  }
+  const row = body as Record<string, unknown>;
+  return row.private === true &&
+    (row.visibility === "private" ||
+      (shape === "nested" && row.visibility === undefined));
+}
+
 /** Operator jobs require an exact visibility; the ordinary issue policy is unchanged. */
 export function agentJobRepositoryVisibilityV1(
   body: unknown,
@@ -431,7 +447,7 @@ export function agentJobRepositoryVisibilityV1(
     return "unknown";
   }
   const { private: isPrivate, visibility } = body as Record<string, unknown>;
-  if (isPrivate === true && visibility === "private") return "private";
+  if (isProvenPrivateRepositoryV1(body)) return "private";
   if (
     isPrivate === false && (visibility === undefined || visibility === "public")
   ) {

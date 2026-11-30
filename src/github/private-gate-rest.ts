@@ -1,0 +1,172 @@
+import { isGitSha } from "../contracts/brands.ts";
+import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
+import type {
+  PrivateGateRemoteV1,
+  PrivateGateRequestV1,
+} from "../contracts/private-gate.ts";
+import {
+  type PrivateGateCommentAuthor,
+  publishPrivateGateComment,
+} from "./private-gate-comment.ts";
+import {
+  gateWorkflowPath,
+  parseNativeGateRun,
+  readGateWorkflow,
+  requireGateGitBinding,
+  requireGateOpenPull,
+  requireGateStagedRef,
+  requirePrivateGateRequest,
+} from "./private-gate-native.ts";
+import {
+  gateFailure,
+  gateObject,
+  gatePositiveId,
+  privateGateRead,
+  PrivateGateReadError,
+  type PrivateGateReadOptions,
+} from "./private-gate-read.ts";
+import { verifyGateAttempt } from "./private-gate-verification.ts";
+
+export interface PrivateGateRestOptionsV1 extends PrivateGateReadOptions {
+  appAuthor: PrivateGateCommentAuthor;
+}
+
+function safeReason(error: unknown): string {
+  return error instanceof PrivateGateReadError
+    ? error.reason
+    : "github_unavailable";
+}
+
+function portFailure(error: unknown): PortResultV1<never> {
+  const reason = safeReason(error);
+  return portError(
+    reason === "github_unavailable" ? "unavailable" : "conflict",
+    reason,
+  );
+}
+
+/** Protected GitHub-native transport. The caller owns durable effect intent. */
+export function createPrivateGateRestV1(
+  options: PrivateGateRestOptionsV1,
+): PrivateGateRemoteV1 {
+  const { open, http } = privateGateRead(options);
+
+  async function openRequest(request: PrivateGateRequestV1) {
+    await requirePrivateGateRequest(request);
+    const { binding } = request;
+    const [target, gate] = await Promise.all([
+      open(binding.target),
+      open(binding.gate),
+    ]);
+    await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
+    return { target, gate };
+  }
+
+  return {
+    async checkEnrollment(enrollment) {
+      try {
+        if (
+          enrollment.event !== "workflow_dispatch" ||
+          enrollment.dispatchCoversPullRequest !== true ||
+          !gateWorkflowPath(enrollment.workflowPath) ||
+          !isGitSha(enrollment.workflowBlob)
+        ) gateFailure("workflow_not_qualified");
+        if (enrollment.target.id === enrollment.gate.id) {
+          gateFailure("repository_mismatch");
+        }
+        const [, gate] = await Promise.all([
+          open(enrollment.target),
+          open(enrollment.gate),
+        ]);
+        return portOk({
+          workflowId: await readGateWorkflow(gate, enrollment.workflowPath),
+        });
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async dispatch(request, beforeWrite) {
+      try {
+        const { target, gate } = await openRequest(request);
+        await requireGateGitBinding(target, gate, request);
+        await requireGateStagedRef(gate, request);
+        await requireGateOpenPull(target, request.binding);
+        const ready = await beforeWrite();
+        if (!ready.ok) return ready;
+        // The 2026-03-10 wire replies with a run id. A lost or unreadable
+        // acknowledgement is reconciled by ref on the next controller pass.
+        const response = await gate.request(
+          "POST",
+          `/actions/workflows/${request.binding.workflowId}/dispatches`,
+          { ref: request.ref },
+        );
+        if (response.status !== 200) gateFailure("github_unavailable");
+        const id = gateObject(gate.responseJson(response)).workflow_run_id;
+        if (!gatePositiveId(id)) gateFailure("run_mismatch");
+        return portOk(id);
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async listRuns(request) {
+      try {
+        const { gate } = await openRequest(request);
+        const runs = (await gate.pages(
+          `/actions/workflows/${request.binding.workflowId}/runs`,
+          "workflow_runs",
+          { branch: request.ref, event: request.binding.event },
+        )).map((run) => parseNativeGateRun(run, request, false));
+        // run_number is GitHub's per-workflow creation sequence and does
+        // not change on reruns. Keep later duplicates for accounting.
+        runs.sort((a, b) => a.identity.runNumber - b.identity.runNumber);
+        const ids = new Set<number>();
+        for (const [index, run] of runs.entries()) {
+          const prior = runs[index - 1];
+          if (
+            ids.has(run.identity.id) ||
+            (prior !== undefined &&
+              (prior.identity.runNumber === run.identity.runNumber ||
+                prior.createdAt > run.createdAt))
+          ) gateFailure("run_mismatch");
+          ids.add(run.identity.id);
+        }
+        return portOk(runs.map((run) => run.identity));
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async verify(request, run) {
+      try {
+        const { target, gate } = await openRequest(request);
+        await requireGateGitBinding(target, gate, request);
+        return await verifyGateAttempt(gate, http, request, run);
+      } catch (error) {
+        return { kind: "waiting", reason: safeReason(error) };
+      }
+    },
+
+    async publishComment(request, receipt, knownId, beforeWrite) {
+      try {
+        const { target, gate } = await openRequest(request);
+        const id = await publishPrivateGateComment(
+          target,
+          gate,
+          request,
+          receipt,
+          knownId,
+          options.appAuthor,
+          async () => {
+            const ready = await beforeWrite();
+            if (!ready.ok) gateFailure("pull_changed");
+          },
+        );
+        return portOk(id);
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+  };
+}
