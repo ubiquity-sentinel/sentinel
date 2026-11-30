@@ -1,5 +1,6 @@
 import { routeExistingPr } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
+import { reconcileRefundedReviewIntent } from "./loop-accounting.ts";
 /** Repair loop internals: work. */
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
@@ -77,11 +78,13 @@ import { assignTarget, markBlocked } from "./transitions.ts";
 // Step dispatch.
 // ---------------------------------------------------------------------------
 
-export function executeStep(
+export async function executeStep(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,
 ): Promise<StepResultV1> {
+  const refunded = await reconcileRefundedReviewIntent(deps, context, record);
+  if (refunded !== null) return refunded;
   switch (record.nextStep) {
     case "work":
       return executeWorkStep(deps, context, record);
