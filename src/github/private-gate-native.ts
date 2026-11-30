@@ -155,7 +155,8 @@ export async function requireGateOpenPull(
     pull.number !== binding.pullNumber ||
     base.sha !== binding.base || base.ref !== binding.baseRef ||
     head.sha !== binding.head || head.ref !== binding.headRef ||
-    !sameGateRepository(base.repo, binding.target)
+    !sameGateRepository(base.repo, binding.target) ||
+    !sameGateRepository(head.repo, binding.target)
   ) gateFailure("pull_changed");
 }
 
@@ -210,13 +211,4 @@ export function parseNativeGateRun(
 export function sameGateRun(a: PrivateGateRunV1, b: PrivateGateRunV1): boolean {
   return a.id === b.id && a.runNumber === b.runNumber &&
     a.attempt === b.attempt;
-}
-
-export function gateRunUrl(
-  request: PrivateGateRequestV1,
-  run: PrivateGateRunV1,
-): string {
-  return `https://github.com/${
-    gatePath(request.binding.gate.fullName)
-  }/actions/runs/${run.id}/attempts/${run.attempt}`;
 }

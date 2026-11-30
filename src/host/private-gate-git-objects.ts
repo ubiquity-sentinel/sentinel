@@ -137,6 +137,22 @@ export class PrivateGateGitObjects {
     return paths === "" ? [] : paths.slice(0, -1).split("\0");
   }
 
+  async workflowBlob(commit: GitSha, path: string): Promise<GitSha | null> {
+    const result = await this.run([
+      "ls-tree",
+      "--full-tree",
+      "-z",
+      commit,
+      "--",
+      path,
+    ], { rawOutput: true });
+    const value = result.ok ? utf8(result.stdoutBytes) : null;
+    const match = value === null
+      ? null
+      : /^(?:100644|100755) blob ([a-f0-9]{40})\t([^\0]+)\0$/.exec(value);
+    return match?.[2] === path && isGitSha(match[1]) ? match[1] : null;
+  }
+
   async workflows(commit: GitSha): Promise<PrivateGateGitWorkflowV1[] | null> {
     const result = await this.run([
       "ls-tree",

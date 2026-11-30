@@ -135,6 +135,7 @@ export function privateGateDefaultTriggersV1(
   files: readonly WorkflowFile[],
   workflowPath: string,
   branchNamespace: string,
+  defaultBranch: string,
 ): boolean {
   let registered = false;
   for (const file of files) {
@@ -142,7 +143,12 @@ export function privateGateDefaultTriggersV1(
     const triggers = workflow === null
       ? null
       : safeTriggers(workflow, branchNamespace);
-    if (triggers === null) return false;
+    if (triggers === null || triggers.has("schedule")) return false;
+    const push = triggers.get("push");
+    if (
+      mapping(push) && Array.isArray(push.branches) &&
+      push.branches.includes(defaultBranch)
+    ) return false;
     if (file.path === workflowPath) {
       registered = triggers.has("workflow_dispatch") &&
         allowsDispatch(triggers.get("workflow_dispatch"));

@@ -50,7 +50,6 @@ export function createPrivateGateRestV1(
   options: PrivateGateRestOptionsV1,
 ): PrivateGateRemoteV1 {
   const { open, http } = privateGateRead(options);
-  const publishing = new Set<string>();
 
   async function openRequest(request: PrivateGateRequestV1) {
     await requirePrivateGateRequest(request);
@@ -87,12 +86,14 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async dispatch(request) {
+    async dispatch(request, beforeWrite) {
       try {
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
-        await requireGateOpenPull(target, request.binding);
         await requireGateStagedRef(gate, request);
+        await requireGateOpenPull(target, request.binding);
+        const ready = await beforeWrite();
+        if (!ready.ok) return ready;
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
         const response = await gate.request(
@@ -147,11 +148,7 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async publishComment(request, receipt, knownId) {
-      const { binding } = request;
-      const key = `${binding.target.id}:${binding.pullNumber}:${binding.head}`;
-      if (publishing.has(key)) return portError("conflict", "comment_mismatch");
-      publishing.add(key);
+    async publishComment(request, receipt, knownId, beforeWrite) {
       try {
         const { target, gate } = await openRequest(request);
         const id = await publishPrivateGateComment(
@@ -161,12 +158,14 @@ export function createPrivateGateRestV1(
           receipt,
           knownId,
           options.appAuthor,
+          async () => {
+            const ready = await beforeWrite();
+            if (!ready.ok) gateFailure("pull_changed");
+          },
         );
         return portOk(id);
       } catch (error) {
         return portFailure(error);
-      } finally {
-        publishing.delete(key);
       }
     },
   };

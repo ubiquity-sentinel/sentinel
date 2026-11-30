@@ -10,9 +10,13 @@ import {
 } from "../contracts/canonical.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
+  type PrivateGateCommentAddressV1,
+  type PrivateGateCommentStateV1,
   privateGateKey,
   privateGateRef,
   type PrivateGateRequestV1,
+  type PrivateGateRevisionV1,
+  privateGateRunUrl,
   type PrivateGateRunV1,
   type PrivateGateStateV1,
   type PrivateGateStoreV1,
@@ -29,11 +33,7 @@ import { parseStateTreeListing } from "./state-repair-tier-layout.ts";
 /** Only the protected private controller composes this store. */
 export const PRIVATE_GATE_STATE_REF = "refs/heads/sentinel-state/private-gate";
 
-interface StoredRow {
-  /** The exact blob read for this request. */
-  revision: GitSha | null;
-  value: PrivateGateStateV1 | null;
-}
+type StoredRow = PrivateGateRevisionV1<PrivateGateStateV1>;
 
 /** Only the requested file is decoded. A damaged peer cannot poison this row. */
 export class GitPrivateGateStore extends StateGitTransport
@@ -85,34 +85,88 @@ export class GitPrivateGateStore extends StateGitTransport
       if (!allowsTransition(prior.value.value, row)) {
         return portError("invalid", "invalid gate state transition");
       }
+      const repairEntry = `${repair}/${requestId}.json`;
+      const indexed = await this.readEntry<PrivateGateStateV1>(
+        op,
+        head.value,
+        repairEntry,
+        (value) => isStoredState(value, requestId),
+      );
+      if (!indexed.ok) return indexed;
+      if (indexed.value.revision !== prior.value.revision) {
+        return portError(
+          "invalid",
+          "gate repair journal does not match its request",
+        );
+      }
       const candidate = await this.commit(op, head.value, [
         requestPath(requestId),
-        `${repair}/${requestId}.json`,
+        repairEntry,
       ], body);
       if (!candidate.ok) return candidate;
-      const fresh = await this.lookup(op);
-      if (!fresh.ok) return fresh;
-      if (fresh.value !== head.value) {
-        return portOk("conflict");
-      }
+      return await this.publish(op, head.value, candidate.value);
+    });
+  }
 
-      // The candidate has the exact prior ref as its sole parent. A plain
-      // fast-forward push loses to any concurrent replacement of that parent.
-      await this.git(op, [
-        "push",
-        "origin",
-        `${candidate.value}:${PRIVATE_GATE_STATE_REF}`,
-      ]);
-      const after = await this.lookup(op);
-      if (!after.ok) return portOk("ambiguous");
-      if (after.value === candidate.value) {
-        return portOk("applied");
+  readComment(
+    address: PrivateGateCommentAddressV1,
+  ): ReturnType<PrivateGateStoreV1["readComment"]> {
+    const path = commentPath(address);
+    if (path === null) {
+      return Promise.resolve(
+        portError("invalid", "invalid gate comment address"),
+      );
+    }
+    return this.withOpDir(async (op) => {
+      const head = await this.open(op);
+      return head.ok
+        ? await this.readEntry<PrivateGateCommentStateV1>(
+          op,
+          head.value,
+          path,
+          isCommentState,
+        )
+        : head;
+    });
+  }
+
+  writeComment(
+    address: PrivateGateCommentAddressV1,
+    expectedRevision: GitSha | null,
+    next: PrivateGateCommentStateV1,
+  ): ReturnType<PrivateGateStoreV1["writeComment"]> {
+    const path = commentPath(address);
+    if (
+      path === null || !isCommentState(next) ||
+      (expectedRevision !== null && !isGitSha(expectedRevision))
+    ) {
+      return Promise.resolve(
+        portError("invalid", "invalid gate comment update"),
+      );
+    }
+    return this.withOpDir(async (op) => {
+      const head = await this.open(op);
+      if (!head.ok) return head;
+      const prior = await this.readEntry<PrivateGateCommentStateV1>(
+        op,
+        head.value,
+        path,
+        isCommentState,
+      );
+      if (!prior.ok) return prior;
+      if (prior.value.revision !== expectedRevision) return portOk("conflict");
+      if (!allowsCommentTransition(prior.value.value, next)) {
+        return portError("invalid", "invalid gate comment transition");
       }
-      // Only our unique, read-back commit grants an effect. Even identical
-      // bytes from another writer cannot grant this caller admission.
-      return after.value === head.value
-        ? portOk("ambiguous")
-        : portOk("conflict");
+      const candidate = await this.commit(
+        op,
+        head.value,
+        [path],
+        `${canonicalStringify(next)}\n`,
+      );
+      return candidate.ok
+        ? await this.publish(op, head.value, candidate.value)
+        : candidate;
     });
   }
 
@@ -217,13 +271,26 @@ export class GitPrivateGateStore extends StateGitTransport
       : portOk(parsed.status === "absent" ? null : parsed.head as GitSha);
   }
 
-  private async readRow(
+  private readRow(
     op: OpContext,
     head: GitSha | null,
     requestId: string,
   ): Promise<PortResultV1<StoredRow>> {
+    return this.readEntry(
+      op,
+      head,
+      requestPath(requestId),
+      (value) => isStoredState(value, requestId),
+    );
+  }
+
+  private async readEntry<T>(
+    op: OpContext,
+    head: GitSha | null,
+    path: string,
+    valid: (value: unknown) => boolean | Promise<boolean>,
+  ): Promise<PortResultV1<PrivateGateRevisionV1<T>>> {
     if (head === null) return portOk({ revision: null, value: null });
-    const path = requestPath(requestId);
     const tree = await this.git(op, ["ls-tree", head, "--", path]);
     if (!tree.ok) return this.gitFailure("unavailable", "ls-tree", tree);
     const entries = parseStateTreeListing(tree.stdout);
@@ -259,17 +326,39 @@ export class GitPrivateGateStore extends StateGitTransport
       const value: unknown = JSON.parse(body);
       if (
         body !== `${canonicalStringify(value)}\n` ||
-        !await isStoredState(value, requestId)
+        !await valid(value)
       ) {
         return portError("invalid", "gate request state failed validation");
       }
       return portOk({
         revision: entry.sha,
-        value: value as PrivateGateStateV1,
+        value: value as T,
       });
     } catch {
       return portError("invalid", "gate request file is malformed");
     }
+  }
+
+  private async publish(
+    op: OpContext,
+    head: GitSha | null,
+    candidate: GitSha,
+  ): ReturnType<PrivateGateStoreV1["write"]> {
+    const fresh = await this.lookup(op);
+    if (!fresh.ok) return fresh;
+    if (fresh.value !== head) return portOk("conflict");
+
+    // A plain fast-forward push loses to a concurrent replacement of its parent.
+    await this.git(op, [
+      "push",
+      "origin",
+      `${candidate}:${PRIVATE_GATE_STATE_REF}`,
+    ]);
+    const after = await this.lookup(op);
+    if (!after.ok) return portOk("ambiguous");
+    // Only this caller's unique, read-back commit grants the effect.
+    if (after.value === candidate) return portOk("applied");
+    return portOk(after.value === head ? "ambiguous" : "conflict");
   }
 
   private async commit(
@@ -319,6 +408,40 @@ export class GitPrivateGateStore extends StateGitTransport
 
 function requestPath(requestId: string): string {
   return `v1/requests/${requestId}.json`;
+}
+
+function commentPath(address: PrivateGateCommentAddressV1): string | null {
+  const { target, pullNumber, head } = address;
+  return isGateNumber(target.id) && isGateNumber(pullNumber) && isGitSha(head)
+    ? `v1/comments/${target.id}/${pullNumber}/${head}.json`
+    : null;
+}
+
+function isCommentState(value: unknown): value is PrivateGateCommentStateV1 {
+  const row = record(value);
+  return row?.version === 1 && isSha256Hex(row.key) && isGateRun(row.run) &&
+    nonempty(row.passId) && isGateTime(row.at) &&
+    typeof row.settled === "boolean" &&
+    (isGateNumber(row.commentId) || (row.commentId === null && !row.settled));
+}
+
+function allowsCommentTransition(
+  before: PrivateGateCommentStateV1 | null,
+  after: PrivateGateCommentStateV1,
+): boolean {
+  if (before === null) return !after.settled && after.commentId === null;
+  if (before.commentId !== null && after.commentId !== before.commentId) {
+    return false;
+  }
+  if (after.settled) {
+    return !before.settled &&
+      sameGateValue(
+        { ...after, settled: false, commentId: before.commentId },
+        before,
+      );
+  }
+  return after.commentId === before.commentId && after.at >= before.at &&
+    (before.settled || after.passId !== before.passId);
 }
 
 async function repairPath(targetId: number, workId: string): Promise<string> {
@@ -401,10 +524,7 @@ export function isGateReceipt(
     !sameGateValue(receipt.request, request) ||
     !sameGateValue(receipt.run, run) ||
     (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
-    typeof receipt.url !== "string" ||
-    receipt.url.toLowerCase() !==
-      `https://github.com/${request.binding.gate.fullName}/actions/runs/${run.id}`
-        .toLowerCase() ||
+    receipt.url !== privateGateRunUrl(request, run) ||
     // Job diagnostic content belongs only in the live correction feedback.
     (receipt.feedback !== undefined && typeof receipt.feedback !== "string") ||
     !Array.isArray(receipt.jobs) ||

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
   type PrivateGateBindingV1,
   type PrivateGateEnrollmentV1,
@@ -7,14 +8,20 @@ import {
   privateGateRef,
   type PrivateGateRequestV1,
   type PrivateGateRunV1,
+  type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import type { FetchLikeV1 } from "../../src/github/http.ts";
 import { createPrivateGateRestV1 } from "../../src/github/private-gate-rest.ts";
+import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
 import {
   CI_LOG_TAIL_BYTES,
   MAX_CI_CHECK_SHARE_CHARS,
 } from "../../src/repair/ci-evidence-types.ts";
+import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
+import { DenoGitRunner } from "../../src/state/state-git.ts";
+import { makeRemoteCtx, testGitEnv } from "../state/helpers.ts";
 
+const allowWrite = () => Promise.resolve(portOk(undefined));
 const sha = (hex: string) => hex.repeat(40) as GitSha;
 const TARGET = { fullName: "target-org/source-repo", id: 101 };
 const GATE = { fullName: "gate-org/gate-repo", id: 202 };
@@ -277,7 +284,10 @@ Deno.test("private gate dispatch returns its native run id and verifies exact pa
     ok: true,
     value: { workflowId: WORKFLOW_ID },
   });
-  assert.deepEqual(await remote.dispatch(exact), { ok: true, value: RUN.id });
+  assert.deepEqual(await remote.dispatch(exact, allowWrite), {
+    ok: true,
+    value: RUN.id,
+  });
   const post = calls.find((call) => call.method === "POST");
   assert.equal(
     post?.url.pathname,
@@ -382,7 +392,7 @@ Deno.test("private gate validates identities, workflow blob, and staged ref befo
     const { remote, calls } = fixture(exact, ({ url }) => {
       if (url.pathname === path) return json(body);
     });
-    assert.equal((await remote.dispatch(exact)).ok, false, path);
+    assert.equal((await remote.dispatch(exact, allowWrite)).ok, false, path);
     assert(!calls.some(({ method }) => method === "POST"), path);
   }
 });
@@ -659,6 +669,124 @@ function commentWire(body: string, id = COMMENT_ID) {
   };
 }
 
+Deno.test("private gate uses exact REST proof across a Git journal restart", async () => {
+  const exact = await request();
+  let dispatches = 0;
+  let comment: ReturnType<typeof commentWire> | null = null;
+  const { remote, calls } = fixture(exact, ({ url, method, body }) => {
+    if (
+      url.pathname ===
+        `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/dispatches`
+    ) {
+      dispatches++;
+      return json({ workflow_run_id: RUN.id });
+    }
+    if (
+      url.pathname === `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/runs` &&
+      dispatches === 0
+    ) {
+      return json({ total_count: 0, workflow_runs: [] });
+    }
+    if (url.pathname === COMMENT_LIST && method === "GET") {
+      return json(comment ? [comment] : []);
+    }
+    if (url.pathname === COMMENT && method === "GET") return json(comment);
+    if (url.pathname === COMMENT_LIST && method === "POST") {
+      comment = commentWire(JSON.parse(body ?? "{}").body);
+      throw new Error("fixture loses the comment POST response");
+    }
+  });
+  const root = await Deno.makeTempDir({
+    prefix: "sentinel-private-gate-restart-",
+  });
+  try {
+    const repo = await makeRemoteCtx(root, testGitEnv(root));
+    const makeStore = () =>
+      new GitPrivateGateStore({
+        scratchDir: `${root}/journal`,
+        remoteUrl: repo.remoteUrl,
+        runner: new DenoGitRunner(root),
+      });
+    const subject: PrivateGateSubjectV1 = {
+      workId: BINDING.workId,
+      pullNumber: BINDING.pullNumber,
+      issueNumber: BINDING.issueNumber,
+      taskDigest: BINDING.taskDigest,
+      base: BINDING.base,
+      head: BINDING.head,
+      baseRef: BINDING.baseRef,
+      headRef: BINDING.headRef,
+    };
+    const worker = (id: string) =>
+      createPrivateGateController({
+        enrollment: ENROLLMENT,
+        remote,
+        store: makeStore(),
+        clock: { now: () => 100 },
+        pass: { id, startedAt: 100 },
+        validate: allowWrite,
+        git: {
+          prepare: () => Promise.resolve(portOk(exact)),
+          stage: allowWrite,
+        },
+      });
+    assert.equal(
+      (await worker("dispatch").evaluate(subject, "advance")).kind,
+      "waiting",
+    );
+    assert.equal(
+      (await worker("lost-comment").evaluate(subject, "advance")).kind,
+      "waiting",
+    );
+    assert.equal(
+      (await worker("read-only").evaluate(subject, "verify")).kind,
+      "waiting",
+    );
+    const accepted = await worker("recover-comment").evaluate(
+      subject,
+      "advance",
+    );
+    assert(accepted.kind === "passed");
+    assert.equal(
+      accepted.receipt.url,
+      `https://github.com/${GATE.fullName}${ATTEMPT}`,
+    );
+    assert.deepEqual(
+      await worker("verify").evaluate(subject, "verify"),
+      accepted,
+    );
+    const journal = await makeStore().read(exact.key);
+    assert(journal.ok && journal.value.value);
+    assert.equal(journal.value.value.commentId, COMMENT_ID);
+    assert.equal(dispatches, 1);
+    assert.equal(
+      calls.filter(({ url, method }) =>
+        url.pathname === COMMENT_LIST && method === "POST"
+      ).length,
+      1,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("private gate refuses an edited task after native dispatch preflight", async () => {
+  const exact = await request();
+  const { remote, calls } = fixture(exact);
+  const denied = await remote.dispatch(exact, () => {
+    assert.equal(calls.at(-1)?.url.pathname, `${TARGET_SCOPE}/pulls/10`);
+    assert(
+      calls.some(({ url }) =>
+        url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}`
+      ),
+    );
+    return Promise.resolve(portError("conflict", "edited task"));
+  });
+  assert(!denied.ok);
+  assert.equal(denied.error.detail, "edited task");
+  assert(!calls.some(({ method }) => method === "POST"));
+});
+
 Deno.test("private gate recovers a lost comment create and patch using the App's exact marker", async () => {
   const exact = await request();
   const forged = {
@@ -685,7 +813,12 @@ Deno.test("private gate recovers a lost comment create and patch using the App's
   const passed = await remote.verify(exact, RUN);
   assert.equal(passed.kind, "passed");
 
-  const create = await remote.publishComment(exact, passed.receipt, null);
+  const create = await remote.publishComment(
+    exact,
+    passed.receipt,
+    null,
+    allowWrite,
+  );
   assert.deepEqual(create, {
     ok: false,
     error: { kind: "unavailable", detail: "github_unavailable" },
@@ -696,19 +829,23 @@ Deno.test("private gate recovers a lost comment create and patch using the App's
   assert(body.includes(`Tested base \`${BASE}\``));
   assert(body.includes(`Tree \`${TREE.slice(0, 12)}\``));
   assert(body.includes(passed.receipt.url));
-  assert.deepEqual(await remote.publishComment(exact, passed.receipt, null), {
-    ok: true,
-    value: COMMENT_ID,
-  });
+  assert.deepEqual(
+    await remote.publishComment(exact, passed.receipt, null, allowWrite),
+    {
+      ok: true,
+      value: COMMENT_ID,
+    },
+  );
   assert.equal(writes, 1);
 
   state.saved = commentWire(MARKER + "\nold base");
   assert.equal(
-    (await remote.publishComment(exact, passed.receipt, COMMENT_ID)).ok,
+    (await remote.publishComment(exact, passed.receipt, COMMENT_ID, allowWrite))
+      .ok,
     false,
   );
   assert.deepEqual(
-    await remote.publishComment(exact, passed.receipt, COMMENT_ID),
+    await remote.publishComment(exact, passed.receipt, COMMENT_ID, allowWrite),
     { ok: true, value: COMMENT_ID },
   );
   assert.equal(writes, 2);
@@ -733,7 +870,7 @@ Deno.test("private gate accepts comment publication only after an independent bo
   const passed = await remote.verify(exact, RUN);
   assert.equal(passed.kind, "passed");
   assert.equal(
-    (await remote.publishComment(exact, passed.receipt, null)).ok,
+    (await remote.publishComment(exact, passed.receipt, null, allowWrite)).ok,
     false,
   );
   assert(
@@ -790,7 +927,12 @@ Deno.test("private gate refuses conflicting comment IDs, App identity, duplicate
       }
     });
     assert.equal(
-      (await remote.publishComment(exact, passed.receipt, bind.knownId)).ok,
+      (await remote.publishComment(
+        exact,
+        passed.receipt,
+        bind.knownId,
+        allowWrite,
+      )).ok,
       false,
     );
     assert(calls.every(({ method }) => method === "GET"));

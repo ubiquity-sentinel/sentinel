@@ -117,6 +117,7 @@ async function defaultTriggersSafe(
       workflows,
       enrollment.workflowPath,
       STAGE_NAMESPACE,
+      defaultBranch,
     );
 }
 
@@ -232,6 +233,12 @@ export function createPrivateGateGitV1(
       ) {
         return portError("conflict", "gate_merge_preview_stale");
       }
+      if (
+        await source.workflowBlob(base, enrollment.workflowPath) !==
+          enrollment.workflowBlob
+      ) {
+        return portError("invalid", "gate_workflow_blob_changed");
+      }
       const paths = await source.changedPaths(base, preview);
       if (paths === null) {
         return portError("unavailable", "gate_ci_paths_unproven");
@@ -243,8 +250,7 @@ export function createPrivateGateGitV1(
       if (workflows === null) {
         return portError("invalid", "gate_workflow_unreadable");
       }
-      // A complete tree diff has already established that every .github
-      // entry, including the selected workflow blob and mode, equals the base.
+      // The whole tree diff also binds the workflow's file mode to the base.
       if (
         workflows.find((workflow) => workflow.path === enrollment.workflowPath)
           ?.blob !==

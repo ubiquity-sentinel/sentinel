@@ -66,6 +66,13 @@ export interface PrivateGateRunV1 {
   attempt: number;
 }
 
+export function privateGateRunUrl(
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): string {
+  return `https://github.com/${request.binding.gate.fullName}/actions/runs/${run.id}/attempts/${run.attempt}`;
+}
+
 export interface PrivateGateJobV1 {
   id: number;
   name: string;
@@ -116,17 +123,45 @@ export interface PrivateGateStateV1 {
   commentId: number | null;
 }
 
+/** One comment across all tested bases and run attempts of a published head. */
+export interface PrivateGateCommentStateV1 {
+  version: 1;
+  key: string;
+  run: PrivateGateRunV1;
+  passId: string;
+  at: number;
+  commentId: number | null;
+  settled: boolean;
+}
+
+export type PrivateGateCommentAddressV1 = Pick<
+  PrivateGateBindingV1,
+  "target" | "pullNumber" | "head"
+>;
+
+export interface PrivateGateRevisionV1<T> {
+  revision: GitSha | null;
+  value: T | null;
+}
+
+type PrivateGateWriteV1 = "applied" | "conflict" | "ambiguous";
+
 export interface PrivateGateStoreV1 {
   read(key: string): Promise<
-    PortResultV1<{
-      revision: GitSha | null;
-      value: PrivateGateStateV1 | null;
-    }>
+    PortResultV1<PrivateGateRevisionV1<PrivateGateStateV1>>
   >;
   write(
     expectedRevision: GitSha | null,
     next: PrivateGateStateV1,
-  ): Promise<PortResultV1<"applied" | "conflict" | "ambiguous">>;
+  ): Promise<PortResultV1<PrivateGateWriteV1>>;
+  readComment(address: PrivateGateCommentAddressV1): Promise<
+    PortResultV1<PrivateGateRevisionV1<PrivateGateCommentStateV1>>
+  >;
+  writeComment(
+    address: PrivateGateCommentAddressV1,
+    expectedRevision: GitSha | null,
+    next: PrivateGateCommentStateV1,
+  ): Promise<PortResultV1<PrivateGateWriteV1>>;
 }
 
 export interface PrivateGateGitV1 {
@@ -142,11 +177,16 @@ export interface PrivateGateGitV1 {
   ): Promise<PortResultV1<void>>;
 }
 
+export type PrivateGateWriteGuardV1 = () => Promise<PortResultV1<void>>;
+
 export interface PrivateGateRemoteV1 {
   checkEnrollment(
     enrollment: PrivateGateEnrollmentV1,
   ): Promise<PortResultV1<{ workflowId: number }>>;
-  dispatch(request: PrivateGateRequestV1): Promise<PortResultV1<number>>;
+  dispatch(
+    request: PrivateGateRequestV1,
+    beforeWrite: PrivateGateWriteGuardV1,
+  ): Promise<PortResultV1<number>>;
   listRuns(
     request: PrivateGateRequestV1,
   ): Promise<PortResultV1<readonly PrivateGateRunV1[]>>;
@@ -158,5 +198,6 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1,
     receipt: PrivateGateReceiptV1,
     knownId: number | null,
+    beforeWrite: PrivateGateWriteGuardV1,
   ): Promise<PortResultV1<number>>;
 }

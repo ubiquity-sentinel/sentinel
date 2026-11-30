@@ -3,6 +3,7 @@ import {
   type PrivateGateBindingV1,
   privateGateKey,
   privateGateRef,
+  privateGateRunUrl,
   type PrivateGateStateV1,
 } from "../../src/contracts/private-gate.ts";
 import { GitStateStore } from "../../src/state/mod.ts";
@@ -293,7 +294,7 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
       run,
       outcome: "passed",
       jobs: [{ id: 55, name: "validate", runnerId: 7, conclusion: "success" }],
-      url: "https://github.com/example/gate/actions/runs/9",
+      url: privateGateRunUrl(initial.request, run),
     } as const;
     const received = {
       ...admitted,
@@ -328,7 +329,11 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
       await store.write(expected, {
         ...received,
         canonical: rerun,
-        receipt: { ...receipt, run: rerun },
+        receipt: {
+          ...receipt,
+          run: rerun,
+          url: privateGateRunUrl(initial.request, rerun),
+        },
       }),
       APPLIED,
     );

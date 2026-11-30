@@ -1,8 +1,9 @@
-import type {
-  PrivateGateDecisionV1,
-  PrivateGateJobV1,
-  PrivateGateRequestV1,
-  PrivateGateRunV1,
+import {
+  type PrivateGateDecisionV1,
+  type PrivateGateJobV1,
+  type PrivateGateRequestV1,
+  privateGateRunUrl,
+  type PrivateGateRunV1,
 } from "../contracts/private-gate.ts";
 import {
   capChars,
@@ -22,7 +23,6 @@ import {
 } from "./http.ts";
 import {
   gateInstant,
-  gateRunUrl,
   parseNativeGateRun,
   sameGateRun,
 } from "./private-gate-native.ts";
@@ -251,7 +251,7 @@ export async function verifyGateAttempt(
       run,
       outcome,
       jobs: evidence.jobs,
-      url: gateRunUrl(request, run),
+      url: privateGateRunUrl(request, run),
       ...(feedback === undefined ? {} : { feedback }),
     },
   };

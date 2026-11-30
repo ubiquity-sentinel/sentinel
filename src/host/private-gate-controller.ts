@@ -6,6 +6,7 @@ import {
   type PortResultV1,
 } from "../contracts/ports.ts";
 import type {
+  PrivateGateCommentStateV1,
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
@@ -181,13 +182,19 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       sends: [...value.sends, intent],
     });
     if (!admitted.ok) return waiting(admitted.error.detail);
-    // Admission may take a remote round trip. Re-read target identity at the
-    // use site even when staging has already checked the live inputs.
-    const fresh = await validate(subject);
-    if (!fresh.ok) return waiting(fresh.error.detail);
-    const dispatched = await remote.dispatch(value.request);
+    const dispatched = await remote.dispatch(value.request, async () => {
+      const fresh = await validate(subject);
+      if (!fresh.ok) return fresh;
+      return clock.now() < at + REVIEW_BOUND_MS
+        ? fresh
+        : portError("unavailable", "private gate dispatch intent expired");
+    });
     if (!dispatched.ok || !isGateNumber(dispatched.value)) {
-      return waiting("private gate dispatch response is unconfirmed");
+      return waiting(
+        dispatched.ok
+          ? "private gate dispatch response is unconfirmed"
+          : dispatched.error.detail,
+      );
     }
 
     const recorded = await this.acknowledge(admitted.value, dispatched.value);
@@ -248,7 +255,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     saved: SavedRequest,
     runs: readonly PrivateGateRunV1[],
   ): Promise<PrivateGateDecisionV1> {
-    const { validate, remote } = this.deps;
+    const { validate, remote, store } = this.deps;
     const { value } = saved;
     const [canonical, ...otherRuns] = runs;
     const matchesRun = sameGateValue(canonical, value.canonical);
@@ -268,9 +275,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (knownReceipt === null) {
         return waiting("private gate result awaits durable settlement");
       }
-      if (result.kind === "passed" && value.commentId === null) {
-        return waiting("private gate result comment awaits settlement");
-      }
+      const comment = await store.readComment(value.request.binding);
+      if (!comment.ok) return waiting(comment.error.detail);
+      const row = comment.value.value;
+      if (
+        !row?.settled || value.commentId !== row.commentId ||
+        !matchesComment(row, value.request, canonical)
+      ) return commentPending();
       const fresh = await validate(subject);
       return fresh.ok ? result : waiting(fresh.error.detail);
     }
@@ -278,7 +289,12 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const next: PrivateGateStateV1 = {
       ...value,
       canonical,
-      duplicates: otherRuns.map((run) => run.id),
+      duplicates: [
+        ...new Set([
+          ...value.duplicates,
+          ...otherRuns.map((run) => run.id),
+        ]),
+      ].filter((id) => id !== canonical.id).sort((a, b) => a - b),
       receipt: terminal ?? knownReceipt,
       commentId: matchesRun ? value.commentId : null,
     };
@@ -290,33 +306,92 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
     const fresh = await validate(subject);
     if (!fresh.ok) return waiting(fresh.error.detail);
-    if (next.commentId !== null) return result;
-    return await this.comment(observed.value, result, value.commentId);
+    return await this.comment(subject, observed.value, result);
   }
 
   private async comment(
+    subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     result: GateResult,
-    knownId: number | null,
   ): Promise<PrivateGateDecisionV1> {
-    // The exact receipt is durable before requesting an idempotent upsert.
-    try {
-      const comment = await this.deps.remote.publishComment(
-        saved.value.request,
-        saved.value.receipt!,
-        knownId,
+    const { store, remote, pass, clock, validate } = this.deps;
+    const { request, receipt, commentId } = saved.value;
+    if (receipt === null) return commentPending();
+    const { binding } = request;
+    const read = await store.readComment(binding);
+    if (!read.ok) return waiting(read.error.detail);
+    let { revision, value: claim } = read.value;
+    const matches = claim !== null &&
+      matchesComment(claim, request, receipt.run);
+    let acquired = false;
+    if (!matches || !claim?.settled) {
+      if (
+        claim === null || claim.settled ||
+        (claim.passId !== pass.id &&
+          pass.startedAt >= claim.at + REVIEW_BOUND_MS)
+      ) {
+        const at = clock.now();
+        if (!isGateTime(at) || at < pass.startedAt) return commentPending();
+        claim = {
+          version: 1,
+          key: request.key,
+          run: receipt.run,
+          passId: pass.id,
+          at,
+          commentId: claim?.commentId ?? null,
+          settled: false,
+        };
+        const admitted = await store.writeComment(binding, revision, claim);
+        if (!admitted.ok || admitted.value !== "applied") {
+          return commentPending();
+        }
+        const readback = await store.readComment(binding);
+        if (
+          !readback.ok || !isGitSha(readback.value.revision) ||
+          !sameGateValue(readback.value.value, claim)
+        ) return commentPending();
+        revision = readback.value.revision;
+        acquired = true;
+      } else if (!matches) return commentPending();
+      // A recovering process may adopt the exact visible comment at any time.
+      // Only the CAS winner can create or edit it.
+      const active = claim;
+      const published = await remote.publishComment(
+        request,
+        receipt,
+        active.commentId,
+        async () => {
+          const current = acquired ? await store.readComment(binding) : null;
+          if (
+            !current?.ok || current.value.revision !== revision ||
+            !sameGateValue(current.value.value, active)
+          ) {
+            return portError("conflict", "private gate comment owner changed");
+          }
+          const fresh = await validate(subject);
+          if (!fresh.ok) return fresh;
+          return clock.now() < active.at + REVIEW_BOUND_MS
+            ? fresh
+            : portError("unavailable", "private gate comment intent expired");
+        },
       );
-      if (!comment.ok || !isGateNumber(comment.value)) {
-        return commentPending(result);
+      if (!published.ok || !isGateNumber(published.value)) {
+        return commentPending();
       }
+      claim = { ...active, settled: true, commentId: published.value };
+      const settled = await store.writeComment(binding, revision, claim);
+      if (!settled.ok || settled.value !== "applied") return commentPending();
+    }
+    if (claim?.commentId == null) return commentPending();
+    if (commentId !== claim.commentId) {
       const recorded = await this.save(saved.revision, {
         ...saved.value,
-        commentId: comment.value,
+        commentId: claim.commentId,
       });
-      return recorded.ok ? result : commentPending(result);
-    } catch {
-      return commentPending(result);
+      if (!recorded.ok) return commentPending();
     }
+    const fresh = await validate(subject);
+    return fresh.ok ? result : waiting(fresh.error.detail);
   }
 
   private async save(
@@ -389,8 +464,10 @@ function orderRuns(
   if (
     known.size !== listed.length ||
     new Set(listed.map((run) => run.runNumber)).size !== listed.length ||
-    state.sends.some((send) => send.runId !== null && !known.has(send.runId)) ||
-    state.duplicates.some((id) => !known.has(id))
+    state.sends.some((send) =>
+      send.runId !== null && !known.has(send.runId) &&
+      !state.duplicates.includes(send.runId)
+    )
   ) return null;
   if (state.canonical !== null) {
     const prior = known.get(state.canonical.id);
@@ -434,8 +511,14 @@ function waiting(reason: string): PrivateGateDecisionV1 {
   return { kind: "waiting", reason };
 }
 
-function commentPending(result: GateResult): PrivateGateDecisionV1 {
-  return result.kind === "failed"
-    ? result
-    : waiting("private gate result comment is unconfirmed");
+function matchesComment(
+  comment: PrivateGateCommentStateV1,
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): boolean {
+  return comment.key === request.key && sameGateValue(comment.run, run);
+}
+
+function commentPending(): PrivateGateDecisionV1 {
+  return waiting("private gate result comment is unconfirmed");
 }

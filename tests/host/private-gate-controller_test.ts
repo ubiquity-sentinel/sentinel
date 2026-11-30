@@ -3,6 +3,7 @@ import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
   type PrivateGateBindingV1,
+  type PrivateGateCommentStateV1,
   type PrivateGateEnrollmentV1,
   type PrivateGateGitV1,
   privateGateKey,
@@ -10,6 +11,7 @@ import {
   privateGateRef,
   type PrivateGateRemoteV1,
   type PrivateGateRequestV1,
+  privateGateRunUrl,
   type PrivateGateRunV1,
   type PrivateGateStateV1,
   type PrivateGateStoreV1,
@@ -53,6 +55,10 @@ class Fixture {
     revision: GitSha;
     value: PrivateGateStateV1;
   }>();
+  readonly commentJournal = new Map<string, {
+    revision: GitSha;
+    value: PrivateGateCommentStateV1;
+  }>();
   writes = 0;
   staged = new Set<string>();
   stageCalls = 0;
@@ -73,6 +79,8 @@ class Fixture {
   }>();
   commentCreates = 0;
   commentInterrupted = false;
+  beforeCommentWrite: (() => Promise<void>) | null = null;
+  liveBase: GitSha | null = null;
   validated = 0;
   driftOnValidation: { at: number; reason: string } | null = null;
   failAdmission: "conflict" | "ambiguous" | null = null;
@@ -80,6 +88,23 @@ class Fixture {
   observeAtAcknowledgement = false;
 
   readonly store: PrivateGateStoreV1 = {
+    readComment: ({ target, pullNumber, head }) =>
+      Promise.resolve(portOk(structuredClone(
+        this.commentJournal.get(`${target.id}/${pullNumber}/${head}`) ??
+          { revision: null, value: null },
+      ))),
+    writeComment: ({ target, pullNumber, head }, expected, next) => {
+      const key = `${target.id}/${pullNumber}/${head}`;
+      const prior = this.commentJournal.get(key);
+      if ((prior?.revision ?? null) !== expected) {
+        return Promise.resolve(portOk("conflict"));
+      }
+      this.commentJournal.set(key, {
+        revision: asGitSha((++this.writes).toString(16).padStart(40, "0")),
+        value: structuredClone(next),
+      });
+      return Promise.resolve(portOk("applied"));
+    },
     read: (key) =>
       Promise.resolve(portOk(
         structuredClone(
@@ -169,7 +194,9 @@ class Fixture {
           ? portError("unavailable", "fixture run listing incomplete")
           : portOk(structuredClone(this.runs.get(request.ref) ?? [])),
       ),
-    dispatch: (request) => {
+    dispatch: async (request, beforeWrite) => {
+      const ready = await beforeWrite();
+      if (!ready.ok) return ready;
       assert(this.staged.has(request.ref));
       assert.equal(this.state(request.key).sends.at(-1)?.at, this.now);
       this.sends.push(request.ref);
@@ -203,19 +230,27 @@ class Fixture {
           runnerId: 3,
           conclusion: outcome === "passed" ? "success" : "failure",
         }],
-        url:
-          `https://github.com/${request.binding.gate.fullName}/actions/runs/${run.id}`,
+        url: privateGateRunUrl(request, run),
         ...(outcome === "failed"
           ? { feedback: "bounded fixture log tail" }
           : {}),
       };
       return Promise.resolve({ kind: outcome, receipt });
     },
-    publishComment: (request, receipt, knownId) => {
+    publishComment: async (request, receipt, knownId, beforeWrite) => {
       assert.deepEqual(this.state(request.key).receipt, receipt);
       assert.equal(receipt.feedback, undefined);
       const existing = this.comments.get(request.binding.head);
       if (knownId !== null) assert.equal(existing?.id, knownId);
+      if (
+        existing?.receipt.request.key === request.key &&
+        existing?.receipt.run.attempt === receipt.run.attempt
+      ) return portOk(existing.id);
+      const before = this.beforeCommentWrite;
+      this.beforeCommentWrite = null;
+      if (before !== null) await before();
+      const ready = await beforeWrite();
+      if (!ready.ok) return ready;
       const id = existing?.id ?? ++this.commentCreates;
       this.comments.set(request.binding.head, { id, receipt });
       if (this.commentInterrupted) {
@@ -237,7 +272,10 @@ class Fixture {
       remote: this.remote,
       clock: { now: () => this.now },
       pass: { id, startedAt },
-      validate: () => {
+      validate: (subject) => {
+        if (this.liveBase !== null && subject.base !== this.liveBase) {
+          return Promise.resolve(portError("conflict", "moved base"));
+        }
         const drift = this.driftOnValidation;
         return Promise.resolve(
           drift !== null && ++this.validated === drift.at
@@ -416,21 +454,65 @@ Deno.test("private gate only verifies first-created run and retains a red receip
   rig.verdicts.set(RUN_1.id, "failed");
   rig.verdicts.set(RUN_2.id, "passed");
   rig.commentInterrupted = true;
-  const red = await rig.pass("settle").evaluate(SUBJECT, "advance");
-  assert(red.kind === "failed");
-  assert.equal(red.receipt.feedback, "bounded fixture log tail");
+  const held = await rig.pass("settle").evaluate(SUBJECT, "advance");
+  assert.equal(held.kind, "waiting");
   assert.equal(rig.state().receipt?.feedback, undefined);
   assert.deepEqual(rig.state().canonical, RUN_1);
   assert.deepEqual(rig.state().duplicates, [RUN_2.id]);
   assert.deepEqual(rig.verified, [RUN_1]);
   assert.equal(rig.state().commentId, null);
-  rig.commentInterrupted = false;
   assert.equal(
-    (await rig.pass("recover-comment").evaluate(SUBJECT, "advance")).kind,
-    "failed",
+    (await rig.pass("read-only-red").evaluate(SUBJECT, "verify")).kind,
+    "waiting",
   );
+  rig.commentInterrupted = false;
+  rig.runs.set(rig.request().ref, [RUN_1]); // A duplicate disappeared from the provider listing.
+  const red = await rig.pass("recover-comment").evaluate(SUBJECT, "advance");
+  assert(red.kind === "failed");
+  assert.equal(red.receipt.feedback, "bounded fixture log tail");
+  assert.deepEqual(rig.state().duplicates, [RUN_2.id]);
   assert.equal(rig.commentCreates, 1);
   assert.equal(rig.state().commentId, 1);
+});
+
+Deno.test("private gate serializes comment effects across controllers and stale bases", async () => {
+  const rig = new Fixture();
+  await rig.pass("dispatch-old").evaluate(SUBJECT, "advance");
+  const oldKey = rig.request().key;
+  rig.verdicts.set(RUN_1.id, "passed");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  rig.beforeCommentWrite = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const old = rig.pass("old-writer").evaluate(SUBJECT, "advance");
+  await entered.promise;
+  try {
+    const concurrent = await rig.pass("contender").evaluate(SUBJECT, "advance");
+    assert.equal(concurrent.kind, "waiting");
+    assert.equal(rig.commentCreates, 0);
+
+    rig.now += REVIEW_BOUND_MS;
+    rig.liveBase = asGitSha("f".repeat(40));
+    const latest = { ...SUBJECT, base: rig.liveBase };
+    rig.nextRun = RUN_2;
+    await rig.pass("dispatch-current").evaluate(latest, "advance");
+    rig.verdicts.set(RUN_2.id, "passed");
+    assert.equal(
+      (await rig.pass("current-writer").evaluate(latest, "advance")).kind,
+      "passed",
+    );
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await old).kind, "waiting");
+  assert.equal(rig.commentCreates, 1);
+  assert.equal(
+    rig.comments.get(HEAD)?.receipt.request.binding.base,
+    rig.liveBase,
+  );
+  assert.equal(rig.state(oldKey).commentId, null);
 });
 
 Deno.test("private gate rerun never reuses green state from a prior attempt or a mismatched receipt", async () => {

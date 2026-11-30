@@ -89,7 +89,12 @@ Deno.test("private gate holds sibling triggers that could run for a push or disp
       reason: "gate_workflow_trigger",
     });
     assert.equal(
-      privateGateDefaultTriggersV1(filesFor(FIXTURE, extra), PATH, NAMESPACE),
+      privateGateDefaultTriggersV1(
+        filesFor(FIXTURE, extra),
+        PATH,
+        NAMESPACE,
+        "gate-default",
+      ),
       false,
     );
   }

@@ -1,9 +1,9 @@
-import type {
-  PrivateGateReceiptV1,
-  PrivateGateRequestV1,
+import {
+  type PrivateGateReceiptV1,
+  type PrivateGateRequestV1,
+  privateGateRunUrl,
 } from "../contracts/private-gate.ts";
 import {
-  gateRunUrl,
   requireGateOpenPull,
   requirePrivateGateRequest,
 } from "./private-gate-native.ts";
@@ -32,6 +32,7 @@ export async function publishPrivateGateComment(
   receipt: PrivateGateReceiptV1,
   knownId: number | null,
   author: PrivateGateCommentAuthor,
+  beforeWrite: () => Promise<void>,
 ): Promise<number> {
   await requirePrivateGateRequest(receipt.request);
   if (
@@ -41,7 +42,7 @@ export async function publishPrivateGateComment(
     receipt.version !== 1 || receipt.request.key !== request.key ||
     receipt.request.commit !== request.commit ||
     (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
-    receipt.url !== gateRunUrl(request, receipt.run)
+    receipt.url !== privateGateRunUrl(request, receipt.run)
   ) gateFailure("comment_mismatch");
 
   const { binding } = request;
@@ -109,6 +110,7 @@ export async function publishPrivateGateComment(
   await live();
 
   if (comment?.body === body) return comment.id;
+  await beforeWrite();
   const written = comment === undefined
     ? await target.json(issue + "/comments", "POST", { body })
     : await target.json(commentPath(comment.id), "PATCH", { body });

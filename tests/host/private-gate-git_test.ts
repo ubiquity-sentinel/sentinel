@@ -360,7 +360,9 @@ Deno.test("private gate holds changed CI and workflow re-enrollment separately",
     }
   }
 
-  const pinned = await rig();
+  const pinned = await rig({
+    candidateFiles: { "scripts/ci/test.ts": "changed CI and stale enrollment" },
+  });
   try {
     const result = await pinned.staging.prepare(
       {
@@ -397,17 +399,22 @@ Deno.test("private gate checks both repo identities and default triggers before 
     }
   }
 
-  const fixture = await rig({
-    defaultWorkflow: WORKFLOW.replace("  pull_request:", "  workflow_run:"),
-  });
-  try {
-    const result = await fixture.prepare();
-    assert(!result.ok);
-    assert.equal(result.error.detail, "gate_default_workflows_unproven");
-    assert(
-      fixture.remoteCalls.every(({ args }) => !args.includes(github(TARGET))),
-    );
-  } finally {
-    await fixture.close();
+  for (
+    const defaultWorkflow of [
+      WORKFLOW.replace("  pull_request:", "  workflow_run:"),
+      WORKFLOW.replace("  pull_request:", "  schedule:"),
+    ]
+  ) {
+    const fixture = await rig({ defaultWorkflow });
+    try {
+      const result = await fixture.prepare();
+      assert(!result.ok);
+      assert.equal(result.error.detail, "gate_default_workflows_unproven");
+      assert(
+        fixture.remoteCalls.every(({ args }) => !args.includes(github(TARGET))),
+      );
+    } finally {
+      await fixture.close();
+    }
   }
 });
