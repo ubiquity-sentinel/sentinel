@@ -13,7 +13,7 @@ number() {
 month=${1:-}
 [[ "$month" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-01$ ]] || unavailable "the UTC month is unreadable"
 used=0
-if [[ "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" =~ [^[:space:]] ]]; then
+if [[ -n "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" ]]; then
   export -n SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
 fi
 for workflow in supervisor.yml ci.yml agent-jobs.yml agent-jobs-cleanup.yml; do
@@ -40,7 +40,7 @@ for workflow in private-daily.yml private-sync.yml; do
   number "$runs" "$workflow run count"
   used=$((used + runs))
 done
-if [[ "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" =~ [^[:space:]] ]]; then
+if [[ -n "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" ]]; then
   gate_usage=$(SENTINEL_SUPERVISOR_APP_PRIVATE_KEY="${SENTINEL_SUPERVISOR_APP_PRIVATE_KEY:-}" \
     deno run --frozen --no-prompt --allow-net=api.github.com \
     --allow-env=GITHUB_REPOSITORY,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY \
@@ -52,7 +52,9 @@ if [[ "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" =~ [^[:space:]] ]]; then
     gate_status=partial
   fi
   if [[ "$gate_status" == partial ]]; then
-    printf '%s\n' 'gate monthly Actions minutes estimate is partial' >&2
+    printf 'gate monthly Actions minutes estimate is partial (measured subtotal=%s)\n' "$used" >&2
+    printf '%s\n' "$used"
+    exit 1
   fi
 fi
 printf '%s\n' "$used"

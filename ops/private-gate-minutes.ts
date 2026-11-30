@@ -120,6 +120,7 @@ export async function readPrivateGateRunMinutes(
       `/actions/runs/${run.id}/attempts/${attempt}/jobs`,
       "jobs",
     );
+    complete &&= jobs.length > 0;
     for (const raw of jobs) {
       const job = gateMinutesObject(raw);
       const id = gateMinutesId(job.id);
@@ -147,21 +148,31 @@ async function readRepositoryMonth(
   month: string,
   repository: PrivateGateRepositoryV1,
   open: OpenPrivateGateMinutesV1,
-): Promise<number> {
+): Promise<PrivateGateRunMinutesV1> {
   const scope = await open(repository);
   const rows = await scope.pages("/actions/runs", "workflow_runs", {
     created: `>=${month}`,
   });
   const runs = new Set<number>();
   let minutes = 0;
+  let complete = true;
   for (const row of rows) {
-    const run = privateGateMinutesRun(row, repository);
-    if (runs.has(run.id)) return unreadable();
-    runs.add(run.id);
-    minutes += (await readPrivateGateRunMinutes(scope, run)).minutes;
+    try {
+      const run = privateGateMinutesRun(row, repository);
+      if (runs.has(run.id)) {
+        complete = false;
+        continue;
+      }
+      runs.add(run.id);
+      const measured = await readPrivateGateRunMinutes(scope, run);
+      minutes += measured.minutes;
+      complete &&= measured.complete;
+    } catch {
+      complete = false;
+    }
   }
   if (!Number.isSafeInteger(minutes)) return unreadable();
-  return minutes;
+  return { minutes, complete };
 }
 
 /** Preserve each readable repository's cost if another gate is unavailable. */
@@ -183,7 +194,9 @@ export async function readPrivateGateMonthMinutes(
     }
     gates.set(repository.id, name);
     try {
-      minutes += await readRepositoryMonth(month, repository, open);
+      const observed = await readRepositoryMonth(month, repository, open);
+      minutes += observed.minutes;
+      if (!observed.complete) unavailableRepositories++;
     } catch {
       // The gate's own identity and availability checks own its admission.
       unavailableRepositories++;

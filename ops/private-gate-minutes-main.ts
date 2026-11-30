@@ -13,7 +13,7 @@ import { readPrivateGateMonthMinutes } from "./private-gate-minutes.ts";
 export const PRIVATE_GATE_MONTH_MINUTES_PARTIAL =
   "gate monthly Actions minutes estimate is partial";
 
-interface EnrolledGateMinutes {
+export interface EnrolledGateMinutes {
   minutes: number;
   partial: boolean;
 }
@@ -25,7 +25,7 @@ export async function readEnrolledPrivateGateMinutes(
   readAppKey: () => string,
   month: string,
 ): Promise<EnrolledGateMinutes> {
-  if (!raw?.trim()) return { minutes: 0, partial: false };
+  if (!raw) return { minutes: 0, partial: false };
   if (!profile.privateGate) {
     throw new Error("public controller refused private gate enrollment");
   }

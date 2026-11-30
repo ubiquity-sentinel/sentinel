@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readPrivateActionsMinutes } from "../../ops/agent-jobs-minutes.ts";
 
 async function estimate(enrollment?: string, gateAnswer = "17 complete") {
   await Deno.mkdir(".sentinel-artifacts", { recursive: true });
@@ -68,13 +69,11 @@ printf '%s\n' "$GATE_ANSWER"
 Deno.test("private estimate leaves the unenrolled command path and output unchanged", async () => {
   const absent = await estimate();
   const empty = await estimate("");
-  const blank = await estimate(" \n");
   assert.equal(absent.code, 0);
   assert.equal(absent.stdout, "9\n");
   assert.equal(absent.stderr, "");
   assert.doesNotMatch(absent.commands, /^deno /m);
   assert.deepEqual(empty, absent);
-  assert.deepEqual(blank, absent);
 });
 
 Deno.test("private estimate adds enrolled repository minutes without putting the enrollment on argv", async () => {
@@ -99,11 +98,54 @@ Deno.test("private estimate preserves known usage and suppresses raw diagnostics
     ]
   ) {
     const result = await estimate("fixture enrollment", answer);
-    assert.equal(result.code, 0);
+    assert.equal(result.code, 1);
     assert.equal(result.stdout, minutes);
     assert.equal(
       result.stderr,
-      "gate monthly Actions minutes estimate is partial\n",
+      `gate monthly Actions minutes estimate is partial (measured subtotal=${minutes.trim()})\n`,
     );
+  }
+});
+
+Deno.test("on-demand admission treats partial gate usage as unavailable after reporting the subtotal", async () => {
+  const dir = await Deno.makeTempDir({ dir: ".", prefix: "gate-admission-" });
+  const originalPath = Deno.env.get("PATH");
+  const warn = console.warn;
+  const messages: string[] = [];
+  console.warn = (message) => messages.push(String(message));
+  try {
+    await Deno.writeTextFile(
+      `${dir}/gh`,
+      `#!/bin/bash
+case "$*" in
+  *private-daily.yml*) printf '9\n';;
+  *private-sync.yml*) printf '0\n';;
+esac
+`,
+      { mode: 0o755 },
+    );
+    Deno.env.set(
+      "PATH",
+      `${Deno.cwd()}/${dir}:${originalPath ?? "/usr/bin:/bin"}`,
+    );
+    const used = await readPrivateActionsMinutes(
+      "example/controller",
+      "fixture-token",
+      Date.parse("2026-11-02T00:00:00Z"),
+      dir,
+      (month) => {
+        assert.equal(month, "2026-11-01");
+        return Promise.resolve({ minutes: 17, partial: true });
+      },
+    );
+    assert(Number.isNaN(used));
+    assert.deepEqual(messages, [
+      "gate monthly Actions minutes estimate is partial (measured subtotal=26)",
+    ]);
+  } finally {
+    console.warn = warn;
+    if (originalPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", originalPath);
+    await Deno.remove(dir, { recursive: true });
   }
 });

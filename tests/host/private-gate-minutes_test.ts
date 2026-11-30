@@ -129,7 +129,7 @@ Deno.test("private gate month counts completed jobs from all attempts and all ru
           ? Promise.reject(new Error("unbound installation"))
           : open(repository),
     ),
-    { minutes: 2 + 2 + 10 + 3 + 1 + 1, unavailableRepositories: 1 },
+    { minutes: 2 + 2 + 10 + 3 + 1 + 1, unavailableRepositories: 2 },
   );
   assert.deepEqual(reads, [
     "repo",
@@ -172,7 +172,7 @@ Deno.test("private gate month leaves unenrolled usage empty and identifies an un
 Deno.test("private gate usage skips the credentials and network on both profiles with no enrollment", async () => {
   const unavailable = () => assert.fail("read a private credential");
   for (const profile of HOSTED_CONTROLLER_PROFILES) {
-    for (const raw of [undefined, "", "  "]) {
+    for (const raw of [undefined, ""]) {
       assert.deepEqual(
         await readEnrolledPrivateGateMinutes(
           profile,
@@ -195,6 +195,22 @@ Deno.test("private gate usage skips the credentials and network on both profiles
       );
     }
   }
+});
+
+Deno.test("private gate month retains completed run minutes when another attempt is unmeasurable", async () => {
+  const { open } = fixture({
+    "/actions/runs>=2026-11-01": [run(91), run(92), run(93)],
+    "/actions/runs/91/attempts/1/jobs": [job(91, 1, 1, 121)],
+    "/actions/runs/92/attempts/1/jobs": [],
+    "/actions/runs/93/attempts/1/jobs": [job(92, 1, 2, 121)],
+  });
+  assert.deepEqual(
+    await readPrivateGateMonthMinutes("2026-11-01", [GATE], open),
+    {
+      minutes: 3,
+      unavailableRepositories: 1,
+    },
+  );
 });
 
 function state(
