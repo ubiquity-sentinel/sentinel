@@ -17,15 +17,16 @@ async function interruptRefund(
   rig: RigV1,
   cooldown: boolean,
   historicalProof?: (reservationId: string) => string,
+  loseSettlementAcknowledgement = false,
 ) {
   const write = rig.store.writeRepair.bind(rig.store);
   let triggered = false;
-  let interrupted = false;
+  let interrupted: "cleanup" | "settlement" | null = null;
   rig.store.writeRepair = async (next, head) => {
     const [review] = reviewCharges(next);
     const task = taskRecord(next);
     if (review?.outcome === "confirmed_not_submitted" && task.intent === null) {
-      interrupted = true;
+      interrupted = "cleanup";
       return portError("unavailable", "interrupted refund cleanup");
     }
     // Model the newer writer settling with its checkout-busy proof. The
@@ -44,6 +45,16 @@ async function interruptRefund(
         : next,
       head,
     );
+    if (
+      loseSettlementAcknowledgement &&
+      review?.outcome === "confirmed_not_submitted" && written.ok &&
+      written.value.status === "applied"
+    ) {
+      // Save the deliberately foreign proof for the cold run before the
+      // current controller can verify it as part of the same refund.
+      interrupted = "settlement";
+      return portError("unavailable", "lost refund settlement acknowledgement");
+    }
     if (
       !triggered && written.ok && written.value.status === "applied" &&
       review?.outcome === "reserved" && task.intent?.kind === "review_request"
@@ -71,7 +82,10 @@ async function interruptRefund(
   try {
     const first = await rig.run();
     assert.equal(first.status, "state_error", JSON.stringify(first));
-    assert.ok(interrupted, "the native refund reached its cleanup write");
+    assert.equal(
+      interrupted,
+      loseSettlementAcknowledgement ? "settlement" : "cleanup",
+    );
     assert.deepEqual(rig.github.reviewRequestIdentities, []);
   } finally {
     rig.store.writeRepair = write;
@@ -188,6 +202,7 @@ for (const mismatch of ["foreign proof", "wrong operation key"] as const) {
         mismatch === "foreign proof"
           ? () => checkoutProof("another-reservation")
           : undefined,
+        mismatch === "foreign proof",
       );
       const { intent } = taskRecord(snapshot);
       assert.ok(intent);
@@ -211,13 +226,15 @@ for (const mismatch of ["foreign proof", "wrong operation key"] as const) {
         }, head);
         assert.ok(saved.ok && saved.value.status === "applied");
       }
-      const before = taskRecord(await rig.snapshot());
+      const before = await rig.snapshot();
       const cold = await rig.run();
       assert.notEqual(cold.status, "state_error", JSON.stringify(cold));
       const after = await rig.snapshot();
-      assert.deepEqual(taskRecord(after).intent, before.intent);
-      assert.deepEqual(taskRecord(after).counters, before.counters);
+      assert.equal(after.sequence, before.sequence);
+      assert.deepEqual(taskRecord(after).intent, taskRecord(before).intent);
+      assert.deepEqual(taskRecord(after).counters, taskRecord(before).counters);
       assert.deepEqual(reviewCharges(after), [refund]);
+      assert.deepEqual(rig.github.observedReviewKeys, []);
       assert.deepEqual(rig.github.reviewRequestIdentities, []);
     } finally {
       await rig.ctx.cleanup();
