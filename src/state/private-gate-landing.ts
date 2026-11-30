@@ -1,4 +1,4 @@
-import { isGitSha, isSha256Hex } from "../contracts/brands.ts";
+import { type GitSha, isGitSha, isSha256Hex } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
@@ -10,7 +10,7 @@ import type {
   PrivateGateStoreV1,
 } from "../contracts/private-gate.ts";
 
-export function matchesPrivateGateLanding(
+function identifiesPrivateGateLanding(
   state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
   proof: unknown,
 ): proof is PrivateGateLandingV1 {
@@ -31,8 +31,16 @@ export function matchesPrivateGateLanding(
     landing.workId === binding.workId &&
     landing.pullNumber === binding.pullNumber &&
     landing.base === binding.base && landing.head === binding.head &&
-    landing.tree === binding.tree && isGitSha(landing.mergeSha) &&
+    isGitSha(landing.tree) && isGitSha(landing.mergeSha) &&
     landing.mergeSha !== binding.base && landing.mergeSha !== binding.head;
+}
+
+export function matchesPrivateGateLanding(
+  state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+  proof: unknown,
+): proof is PrivateGateLandingV1 {
+  return identifiesPrivateGateLanding(state, proof) &&
+    proof.tree === state.request.binding.tree;
 }
 
 function sameRepository(
@@ -46,7 +54,14 @@ export async function recordPrivateGateLanding(
   store: PrivateGateStoreV1,
   enrollment: PrivateGateEnrollmentV1,
   landing: PrivateGateLandingV1,
-): Promise<PortResultV1<void>> {
+  observation: { baseRef: string; parents: readonly GitSha[] },
+): Promise<PortResultV1<void | "other_destination" | "off_tip">> {
+  if (
+    observation == null || typeof observation.baseRef !== "string" ||
+    observation.baseRef.trim().length === 0 ||
+    !Array.isArray(observation.parents) ||
+    observation.parents.length === 0 || !observation.parents.every(isGitSha)
+  ) return portError("invalid", "gate landing observation is unproven");
   const key = landing.reference?.requestKey;
   if (!isSha256Hex(key)) {
     return portError("invalid", "invalid gate landing key");
@@ -58,8 +73,19 @@ export async function recordPrivateGateLanding(
     value === null || !isGitSha(revision) ||
     !sameRepository(value.request.binding.target, enrollment.target) ||
     !sameRepository(value.request.binding.gate, enrollment.gate) ||
-    !matchesPrivateGateLanding(value, landing)
+    !identifiesPrivateGateLanding(value, landing)
   ) return portError("conflict", "gate landing receipt is unproven");
+
+  const binding = value.request.binding;
+  if (observation.baseRef !== binding.baseRef) {
+    return portOk("other_destination");
+  }
+  if (
+    landing.tree !== binding.tree ||
+    observation.parents.length !== 2 ||
+    observation.parents[0] !== binding.base ||
+    observation.parents[1] !== landing.head
+  ) return portOk("off_tip");
 
   const sameLanding = (saved: PrivateGateLandingV1 | undefined) =>
     saved !== undefined &&

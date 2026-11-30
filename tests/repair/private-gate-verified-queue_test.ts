@@ -208,6 +208,19 @@ async function fixture(options: {
   };
   if (options.enroll !== false) {
     Object.defineProperty(github, "privateGate", { value: gate });
+    const read = github.readPullRequest.bind(github);
+    Object.assign(github, {
+      publicationIdentity: APP,
+      readPullRequest: async (number: number) => {
+        const pull = await read(number);
+        if (!pull.ok || pull.value === null) return pull;
+        return portOk({
+          ...pull.value,
+          author: APP,
+          mergedBy: pull.value.state === "merged" ? APP : null,
+        });
+      },
+    });
   }
   const callsAtMerge: typeof calls[number][][] = [];
   const merge = github.mergePullRequest.bind(github);

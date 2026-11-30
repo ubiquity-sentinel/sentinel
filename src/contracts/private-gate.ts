@@ -214,7 +214,10 @@ export interface PrivateGateDeliveryPortV1 {
     mode: "advance" | "verify",
   ): Promise<PrivateGateBaseDecisionV1>;
   /** Records a landing after its immutable parents and tree were observed. */
-  recordLanding?(landing: PrivateGateLandingV1): Promise<PortResultV1<void>>;
+  recordLanding?(
+    landing: PrivateGateLandingV1,
+    observation: { baseRef: string; parents: readonly GitSha[] },
+  ): Promise<PortResultV1<void | "other_destination" | "off_tip">>;
 }
 
 export const PRIVATE_GATE_SENDS_PER_GENERATION = 2;

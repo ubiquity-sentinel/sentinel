@@ -583,6 +583,60 @@ Deno.test("enrolled launcher records the CI owner handoff before native CI prech
   }
 });
 
+Deno.test("launcher routes another merger or destination out of gate credit", async (t) => {
+  for (const scenario of ["maintainer", "different destination"] as const) {
+    await t.step(scenario, async () => {
+      const record = foreignRecord();
+      const review = foreignReceipt();
+      const fixture = await enrolledFixture("private-gate-closure-external", {
+        ...record,
+        intent: {
+          kind: "merge",
+          key: privateGateMergeIntentKey(FOREIGN_PR, HEAD, {
+            requestKey: "a".repeat(64),
+            runId: 101,
+            attempt: 1,
+          }),
+          startedAt: T0,
+          branch: record.target.branch,
+          pr: FOREIGN_PR,
+          expectedHead: HEAD,
+          observedBase: BASE,
+          requestId: review.requestId,
+          resultId: review.resultId,
+        },
+      });
+      try {
+        const maintained = scenario === "maintainer";
+        fixture.fixtures.pull = {
+          ...landedPull(),
+          ...(maintained
+            ? { mergedBy: "maintainer" }
+            : { baseRef: "release", revisionOnBaseBranch: false }),
+        };
+        const seen: string[] = [];
+        const context = await runDelivery(fixture.rig, {
+          ...fixture.surface,
+          privateGate: {
+            ...fixture.surface.privateGate!,
+            recordLanding: (_landing, observation) => {
+              seen.push(observation.baseRef);
+              return Promise.resolve(portOk("other_destination"));
+            },
+          },
+        });
+        assert.match(context.actions.join("\n"), /landed_without_gate_receipt/);
+        assert.deepEqual(seen, maintained ? [] : ["release"]);
+        assert.deepEqual(fixture.landings, []);
+        assert.equal(context.foreignMerged.size, maintained ? 1 : 0);
+        assert.notEqual((await fixture.readWork()).nextStep, "blocked");
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+});
+
 Deno.test("enrolled launcher only reports an untagged landing after exact tree proof", async () => {
   const fixture = await enrolledFixture("private-gate-landing-tree");
   try {
@@ -973,6 +1027,7 @@ Deno.test("private gate launcher hands its exact stored intent to ordinary repai
     Object.assign(runtime.rig.github, {
       privateGate: gate,
       reviewerIdentity: "ubiquity-sentinel[bot]",
+      publicationIdentity: "ubiquity-sentinel[bot]",
       readIssue: async (issueNumber: number) => {
         const issue = await originalReadIssue(issueNumber);
         return issue.ok && issue.value !== null

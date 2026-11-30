@@ -266,8 +266,13 @@ export function createPrivateGateHostV1(
             subject,
             input.mode === "verify" ? "verify" : mode,
           ),
-        recordLanding: (landing) =>
-          recordPrivateGateLanding(journal, enrollment, landing),
+        recordLanding: (landing, observation) =>
+          recordPrivateGateLanding(
+            journal,
+            enrollment,
+            landing,
+            observation,
+          ),
       },
       readChecks: async (head) => {
         const read = await client.readChecks(head, undefined, {

@@ -13,6 +13,7 @@ import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import {
   mergeIntentKey,
+  privateGateMergeIntentKey,
   privateGateMergeIntentReference,
   reviewOperationKey,
   reviewReceiptId,
@@ -96,7 +97,14 @@ function enroll(
         }
         : undefined,
   });
+  for (const [number, pull] of rig.github.candidatePullRequests) {
+    rig.github.candidatePullRequests.set(number, {
+      ...pull,
+      author: rig.github.reviewerIdentity,
+    });
+  }
   Object.assign(rig.github, {
+    publicationIdentity: rig.github.reviewerIdentity,
     readCommitParents: () => Promise.resolve(portOk([SHA1, SHA3])),
     readCommitTree: () => Promise.resolve(portOk(SHA4)),
   });
@@ -354,6 +362,96 @@ Deno.test("private gate reconciles a process-loss landing using the immutable te
         assert.equal(rig.github.calls.includes("merge"), false);
         assert.equal(enrollment.calls.length, 0);
         assert.deepEqual(observed.reservations, before.reservations);
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
+});
+
+Deno.test("a different actor, head or destination on a gated intent enters ordinary merge recovery", async (t) => {
+  for (
+    const scenario of [
+      "other actor",
+      "newer head",
+      "other branch",
+      "unknown actor",
+      "exact App landing",
+    ] as const
+  ) {
+    await t.step(scenario, async () => {
+      const { rig, record } = await ciFirstRig("gate-landing-provenance", {
+        ...ready,
+        checks: noCi(),
+      });
+      const landings: PrivateGateLandingV1[] = [];
+      enroll(rig, () => {
+        throw new Error("a merged PR must not request a gate");
+      }, (landing, observation) => {
+        if (observation.baseRef !== "development") {
+          return Promise.resolve(portOk("other_destination"));
+        }
+        landings.push(landing);
+        return Promise.resolve(portOk(undefined));
+      });
+      try {
+        const state = await rig.store.readRepair();
+        assert.ok(state.ok && state.value.status === "found");
+        const { head, snapshot } = state.value;
+        const review = snapshot.reviews[0]!;
+        const saved = await rig.store.writeRepair({
+          ...snapshot,
+          sequence: snapshot.sequence + 1,
+          stateHead: head,
+          work: [{
+            ...record,
+            intent: {
+              kind: "merge",
+              key: privateGateMergeIntentKey(7, SHA3, {
+                requestKey: "b".repeat(64),
+                runId: 4,
+                attempt: 1,
+              }),
+              branch: BRANCH,
+              startedAt: T0,
+              expectedHead: SHA3,
+              observedBase: SHA1,
+              pr: 7,
+              requestId: review.requestId,
+              resultId: review.resultId,
+            },
+          }],
+        }, head);
+        assert.ok(saved.ok && saved.value.status === "applied");
+        const pull = rig.github.candidatePullRequests.get(7)!;
+        rig.github.candidatePullRequests.set(7, {
+          ...pull,
+          state: "merged",
+          mergeSha: SHA4,
+          mergedBy: scenario === "other actor"
+            ? "maintainer"
+            : scenario === "unknown actor"
+            ? null
+            : rig.github.reviewerIdentity,
+          head: scenario === "newer head" ? SHA2 : SHA3,
+          baseRef: scenario === "other branch" ? "release" : pull.baseRef,
+        });
+        await rig.entry();
+        const finished = await rig.snapshot();
+        const work = taskRecord(finished);
+        if (scenario === "unknown actor") {
+          assert.equal(work.intent?.kind, "merge");
+          assert.equal(finished.releaseRequests.length, 0);
+        } else {
+          assert.notEqual(work.nextStep, "blocked");
+          assert.equal(finished.releaseRequests.length, 1);
+          assert.equal(
+            work.evidence.some((item) => item.ref.includes("human-merge-v1")),
+            scenario !== "exact App landing",
+          );
+        }
+        assert.equal(landings.length, scenario === "exact App landing" ? 1 : 0);
+        assert.equal(rig.github.calls.includes("merge"), false);
       } finally {
         await rig.ctx.cleanup();
       }

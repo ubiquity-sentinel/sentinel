@@ -215,30 +215,42 @@ export async function settleHostedPrivateGateLanding(
   const mergeSha = pull.mergeCommitSha;
   if (
     surface === null || gate === undefined || pr === null ||
-    pull.number !== pr || pull.headSha !== head ||
-    !isGitSha(base) || !isGitSha(head) || !isGitSha(mergeSha) ||
-    pull.baseRef !== scope.baseBranch || !pull.revisionOnBaseBranch
+    pull.number !== pr || !pull.merged ||
+    !isGitSha(base) || !isGitSha(head) || !isGitSha(mergeSha)
   ) return "unavailable";
   const ref = record.intent?.kind === "merge"
     ? privateGateMergeIntentReference(record.intent.key, pr, head)
     : null;
-  const parents = pull.parents;
-  const twoParents = parents.length === 2 && parents[0] === base &&
-    parents[1] === head;
+  if (ref !== null) {
+    if (
+      (isGitSha(pull.headSha) && pull.headSha !== head) ||
+      (pull.mergedBy && pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR)
+    ) return "without_receipt";
+    if (pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR) {
+      return "unavailable";
+    }
+  }
   if (
-    !twoParents && (ref !== null || parents.length !== 1 || parents[0] !== base)
-  ) {
-    return "off_tip";
+    pull.headSha !== head || pull.baseRef === null ||
+    (ref === null &&
+      (!pull.revisionOnBaseBranch || pull.baseRef !== scope.baseBranch))
+  ) return "unavailable";
+  const parents = pull.parents.filter(isGitSha);
+  if (parents.length !== pull.parents.length || parents.length === 0) {
+    return "unavailable";
   }
   try {
-    const [tree, headTree] = await Promise.all([
-      surface.readCommitTree?.(mergeSha),
-      surface.readCommitTree?.(head),
-    ]);
-    if (!isGitSha(tree) || !isGitSha(headTree)) return "unavailable";
-    if (tree !== headTree) return "off_tip";
-    if (ref === null || pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR) {
-      return "without_receipt";
+    const tree = await surface.readCommitTree?.(mergeSha);
+    if (!isGitSha(tree)) return "unavailable";
+    if (ref === null) {
+      const twoParents = parents.length === 2 && parents[0] === base &&
+        parents[1] === head;
+      if (!twoParents && (parents.length !== 1 || parents[0] !== base)) {
+        return "off_tip";
+      }
+      const headTree = await surface.readCommitTree?.(head);
+      if (!isGitSha(headTree)) return "unavailable";
+      return tree === headTree ? "without_receipt" : "off_tip";
     }
     const settled = await gate.recordLanding?.({
       reference: ref,
@@ -248,8 +260,10 @@ export async function settleHostedPrivateGateLanding(
       head,
       mergeSha,
       tree,
-    });
-    return settled?.ok ? "gated" : "unavailable";
+    }, { baseRef: pull.baseRef, parents });
+    if (!settled?.ok) return "unavailable";
+    if (settled.value === "other_destination") return "without_receipt";
+    return settled.value === "off_tip" ? "off_tip" : "gated";
   } catch {
     return "unavailable";
   }

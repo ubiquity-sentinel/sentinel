@@ -518,13 +518,30 @@ Deno.test("private gate journal binds an immutable landing to its exact passed r
       dispatchCoversPullRequest: true,
       ciPaths: [],
     };
+    // A JavaScript caller can omit a required TypeScript argument.
+    const withoutProof = await Reflect.apply(recordPrivateGateLanding, null, [
+      store,
+      enrollment,
+      landing,
+    ]);
+    assert.equal(withoutProof.ok, false);
+    assert.equal(await revision(makeStore(), proof), expected);
+    const observation = {
+      baseRef: request.binding.baseRef,
+      parents: [base, head],
+    };
     assert.deepEqual(
-      await recordPrivateGateLanding(store, enrollment, landing),
+      await recordPrivateGateLanding(store, enrollment, landing, observation),
       { ok: true, value: undefined },
     );
     const applied = await revision(makeStore(), { ...proof, landing });
     assert.deepEqual(
-      await recordPrivateGateLanding(makeStore(), enrollment, landing),
+      await recordPrivateGateLanding(
+        makeStore(),
+        enrollment,
+        landing,
+        observation,
+      ),
       { ok: true, value: undefined },
     );
     assert.equal(await revision(makeStore(), { ...proof, landing }), applied);
@@ -532,7 +549,7 @@ Deno.test("private gate journal binds an immutable landing to its exact passed r
       (await recordPrivateGateLanding(makeStore(), enrollment, {
         ...landing,
         mergeSha: asGitSha("b".repeat(40)),
-      })).ok,
+      }, observation)).ok,
       false,
     );
     assert.equal((await store.write(applied, proof)).ok, false);

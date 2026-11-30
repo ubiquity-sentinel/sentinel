@@ -16,7 +16,11 @@ import type { GitSha } from "../contracts/brands.ts";
 import { parseMergeRequestV1 } from "../contracts/merge-request.ts";
 import { selfMergeExecution } from "./loop-self-merge.ts";
 import { mergeDetailCode } from "./merge-event-codes.ts";
-import type { MergeOutcomeV1, PortErrorV1 } from "../contracts/ports.ts";
+import type {
+  GitHubPullRequestV1,
+  MergeOutcomeV1,
+  PortErrorV1,
+} from "../contracts/ports.ts";
 import {
   parseReleaseRequestV1,
   type ReleaseRequestV1,
@@ -29,7 +33,10 @@ import {
   privateGateMergeIntentKey,
   releaseRequestId,
 } from "./keys.ts";
-import { settlePrivateGateLanding } from "./private-gate-landing.ts";
+import {
+  privateGateLandingReference,
+  settlePrivateGateLanding,
+} from "./private-gate-landing.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import { parkForOwnerMerge } from "./loop-owner-landing.ts";
 import { withOwnerLanding } from "./owner-landing.ts";
@@ -549,16 +556,20 @@ export async function handleMergeOutcome(
   record: WorkRecordV1,
   outcome: MergeOutcomeV1,
   receipt: ReviewReceiptV1 | null,
+  observedPull?: GitHubPullRequestV1,
 ): Promise<StepResultV1> {
   const now = deps.clock.now();
-  if (outcome.outcome === "merged") {
+  if (outcome.outcome === "merged" || outcome.outcome === "merged_off_tip") {
     const proofWait = await settlePrivateGateLanding(
       deps,
       context,
       record,
       outcome.mergeSha,
+      observedPull,
     );
     if (proofWait !== null) return proofWait;
+  }
+  if (outcome.outcome === "merged") {
     return await persistMergedDelivery(
       deps,
       context,
@@ -804,25 +815,36 @@ export async function reconcileMergeIntent(
     );
   }
   if (pull.state === "merged" && pull.mergeSha !== null) {
-    if (
-      deps.github.privateGate !== undefined &&
-      (pull.number !== record.target.pr ||
-        pull.headRef !== record.target.branch ||
-        (pull.head !== record.target.head &&
-          (record.intent?.kind !== "merge" ||
-            record.intent.key !==
-              mergeIntentKey(record.target.pr, record.target.head))))
-    ) {
-      return persistWork(
-        deps,
-        context,
-        markTerminalBlocked(
+    if (deps.github.privateGate !== undefined) {
+      if (privateGateLandingReference(record) !== null) {
+        return handleMergeOutcome(
+          deps,
+          context,
           record,
-          "other",
-          "private gate merge landed outside its recorded pull and head",
-          deps.clock.now(),
-        ),
-      );
+          {
+            outcome: "merged",
+            head: record.target.head,
+            mergeSha: pull.mergeSha,
+          },
+          mergeIntentReceipt(context.snapshot.reviews, record),
+          pull,
+        );
+      }
+      if (
+        pull.number !== record.target.pr ||
+        pull.headRef !== record.target.branch
+      ) {
+        return persistWork(
+          deps,
+          context,
+          markTerminalBlocked(
+            record,
+            "other",
+            "private gate merge landed outside its recorded pull and head",
+            deps.clock.now(),
+          ),
+        );
+      }
     }
     if (pull.head !== record.target.head) {
       if (
@@ -833,7 +855,7 @@ export async function reconcileMergeIntent(
         // Complete our own pull with provenance, never the prior receipt.
         return completeHumanMerge(deps, context, record, pull, pull.mergeSha);
       }
-      // A foreign pull or branch is still an identity contradiction, not a
+      // A foreign pull or branch is an identity contradiction, not a
       // human merge of this record's publication.
       return persistWork(
         deps,
@@ -846,9 +868,8 @@ export async function reconcileMergeIntent(
         ),
       );
     }
-    // The observed merge is booked only on exactly the reviewed base (an
-    // earlier merge call whose response or state write was lost may have
-    // landed off it); an unreadable merge commit is re-read after one poll.
+    // Recover a lost response only on the reviewed base. An unreadable
+    // merge commit is re-read after one poll.
     const landed = await observedMergeLanding(
       deps,
       record,
