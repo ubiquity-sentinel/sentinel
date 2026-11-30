@@ -1,3 +1,8 @@
+import {
+  deferCandidateRowFault,
+  reviewFirstTransitionFault,
+} from "./loop-candidate-hold.ts";
+import { createStepLog } from "./step-line.ts";
 import { reconcileExistingPrs } from "./loop-existing-pr.ts";
 /** Repair loop internals: intake. */
 import type { GitSha } from "../contracts/brands.ts";
@@ -65,10 +70,12 @@ export async function prepareMatrixIntakeV1(
   if (deps.clock.now() >= bounds.runDeadline) {
     return { status: "margin", detail: "matrix intake deadline reached" };
   }
-  const context = await loadSnapshot(deps, bounds);
-  if (context === null) {
+  const loaded = await loadSnapshot(deps, bounds);
+  if (loaded === null) {
     return { status: "state_error", detail: "repair state unavailable" };
   }
+  const reviewFirstDeferredRecords = new Set<string>();
+  const context = { ...loaded, reviewFirstDeferredRecords };
   if (deps.clock.now() >= bounds.runDeadline) {
     return {
       status: "margin",
@@ -94,14 +101,26 @@ export async function prepareMatrixIntakeV1(
   }
   const takeoverAttempted = new Set<string>();
   const takeoverRefused = new Set<string>();
+  const logStep = createStepLog();
   for (;;) {
-    const takeover = await reconcileExistingPrs(
+    let takeover = await reconcileExistingPrs(
       deps,
       context,
       takeoverAttempted,
       takeoverRefused,
-    );
+    ).catch(reviewFirstTransitionFault);
     if (takeover === null) break;
+    if (takeover.kind === "state_error" || takeover.kind === "deferred") {
+      const { recordId } = takeover;
+      const record = context.snapshot.work.find((row) => row.id === recordId);
+      if (record !== undefined) {
+        takeover = deferCandidateRowFault(record, takeover);
+        if (takeover.kind === "deferred" && takeover.reason !== undefined) {
+          reviewFirstDeferredRecords.add(record.id);
+          logStep(record, "deferred", 0, takeover.detail, takeover.reason);
+        }
+      }
+    }
     if (takeover.kind === "state_error") {
       return { status: "state_error", detail: takeover.detail };
     }
@@ -118,7 +137,9 @@ export async function prepareMatrixIntakeV1(
     deps.clock.now(),
   );
   const freshIds = new Set(ranked.ordered.filter((id) => {
-    if (takeoverRefused.has(id)) return false;
+    if (takeoverRefused.has(id) || reviewFirstDeferredRecords.has(id)) {
+      return false;
+    }
     const record = context.snapshot.work.find((row) => row.id === id);
     return record !== undefined && record.source.kind === "issue" &&
       record.nextStep === "work" && record.intent === null &&

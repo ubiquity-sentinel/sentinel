@@ -26,11 +26,16 @@ import {
   implementationIntentKey,
 } from "../../src/repair/keys.ts";
 import { runRepairCycle } from "../../src/repair/loop-cycle.ts";
+import { prepareMatrixIntakeV1 } from "../../src/repair/loop-intake.ts";
 import { handleModelReceipt } from "../../src/repair/loop-implementation-result.ts";
 import type { RepairCycleOptionsV1 } from "../../src/repair/loop-types.ts";
 import { legacyReviewRef } from "../../src/repair/review-first-migration-classification.ts";
 import { parseStepLine } from "../../src/repair/step-line.ts";
 import { reservation, SHA1, SHA3, T0, workRecord } from "../state/helpers.ts";
+import {
+  existingPrLifecycleRig,
+  seedFreshTakeoverIssue,
+} from "./existing-pr-lifecycle-fixtures.ts";
 import { seededSnapshot } from "./loop-rig.ts";
 import {
   BRANCH,
@@ -83,12 +88,12 @@ function seedPeer(rig: Rig, first: WorkRecordV1) {
   };
 }
 
-async function pass(rig: Rig, options: Partial<RepairCycleOptionsV1> = {}) {
+async function capture<T>(run: () => Promise<T>) {
   const lines: string[] = [];
   const original = console.log;
   console.log = (line: string) => lines.push(String(line));
   try {
-    const result = await runRepairCycle(rig.deps, { ...CYCLE, ...options });
+    const result = await run();
     const deferrals = lines.filter((line) => line.includes('"sentinel_step"'))
       .map((line) => parseStepLine(JSON.parse(line)))
       .filter((line) => line?.outcome === "deferred");
@@ -96,6 +101,10 @@ async function pass(rig: Rig, options: Partial<RepairCycleOptionsV1> = {}) {
   } finally {
     console.log = original;
   }
+}
+
+function pass(rig: Rig, options: Partial<RepairCycleOptionsV1> = {}) {
+  return capture(() => runRepairCycle(rig.deps, { ...CYCLE, ...options }));
 }
 
 Deno.test("review-first isolation defers a full migration and keeps older evidence", async (t) => {
@@ -379,6 +388,112 @@ Deno.test("review-first isolation continues matrix planning after a publication 
     [[record.id, "review_first_evidence_capacity"]],
   );
   assert.deepEqual(rows.current(), record);
+});
+
+Deno.test("review-first isolation logs a matrix intake takeover deferral and assigns its peer", async () => {
+  const rig = existingPrLifecycleRig();
+  const context = await seedFreshTakeoverIssue(rig);
+  const fresh = context.snapshot.work[0]!;
+  const record = parseWorkRecordV1({
+    ...fresh,
+    evidence: [...historicalEvidence(CAPACITY - 1), MIGRATED],
+  });
+  const peer = workRecord("issue-2", {
+    source: { kind: "issue", id: "2", revision: SHA1 },
+    related: { incidentId: null, issueNumber: 2 },
+  });
+  rig.state.repair = parseRepairStateSnapshotV1({
+    ...context.snapshot,
+    work: [record, peer],
+  });
+  const issueDigest = "a".repeat(64);
+  const { owner, name } = record.repository;
+  const repository = { owner, name };
+  rig.takeover.authorizeAdoption = () => Promise.resolve(portOk(undefined));
+  rig.takeover.discover = ({ record: observed }) =>
+    Promise.resolve(
+      observed.id === record.id
+        ? {
+          status: "candidate",
+          candidate: {
+            binding: {
+              repository: record.repository,
+              taskId: record.id,
+              issueNumber: record.related.issueNumber!,
+              issueNodeId: "fixture-issue",
+              issueDigest,
+              pullRequest: 7,
+              pullNodeId: "fixture-pull",
+              headRepositoryId: "fixture-repo",
+              headRepository: repository,
+              headRef: "owner/issue-1",
+              baseRef: "development",
+              author: "owner",
+            },
+            head: SHA3,
+            base: SHA1,
+            state: "open",
+            issueOpen: true,
+            associationComplete: true,
+            associated: true,
+            reciprocalComplete: true,
+            reciprocalIssues: [{
+              number: 1,
+              nodeId: "fixture-issue",
+              repository,
+            }],
+            openCandidates: [{ number: 7, nodeId: "fixture-pull" }],
+            headRefExists: true,
+            sameRepository: true,
+            writableBranch: true,
+            protectedPathsClear: true,
+            queueCustodyClear: true,
+          },
+        }
+        : { status: "none", issueDigest },
+    );
+
+  const { result, deferrals } = await capture(() =>
+    prepareMatrixIntakeV1(rig.deps, rig.options)
+  );
+
+  assert.equal(result.status, "idle", JSON.stringify(result));
+  const after = await rig.snapshot();
+  assert.deepEqual(after.work.find((row) => row.id === record.id), record);
+  assert.equal(
+    after.work.find((row) => row.id === peer.id)?.target.branch,
+    candidateBranch(peer.id),
+  );
+  assert.ok(
+    deferrals.some((line) =>
+      line?.recordId === record.id &&
+      line.reason === "review_first_evidence_capacity"
+    ),
+    JSON.stringify(deferrals),
+  );
+});
+
+Deno.test("review-first isolation scopes a rejected local work transition to its row", async () => {
+  const rig = await setup({ step: "review", wait: null });
+  const record = parseWorkRecordV1({
+    ...rig.record,
+    evidence: [MIGRATED],
+    counters: { ...rig.record.counters, stalled: Number.MAX_SAFE_INTEGER },
+  });
+  const rows = seedPeer(rig, record);
+
+  const { result, deferrals } = await pass(rig);
+
+  assert.equal(result.status, "step_limit", JSON.stringify(result));
+  assert.deepEqual(rows.current(), record);
+  assert.equal(rows.peer()?.target.branch, rows.peerBranch);
+  assert.ok(
+    deferrals.some((line) =>
+      line?.recordId === record.id &&
+      line.reason === "review_first_invalid_work_transition"
+    ),
+    JSON.stringify(deferrals),
+  );
 });
 
 Deno.test("review-first isolation preserves fatal unmarked and store errors", async (t) => {
