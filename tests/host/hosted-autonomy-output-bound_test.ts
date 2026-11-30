@@ -1334,8 +1334,14 @@ for (const [name, midPass, next, nextDispositions] of MID_PASS) {
  * three exact-base review admission settlements and the owner-successor
  * review, whose newly reserved review_request charges cannot alias this
  * implementation/retry charge, plus the human-merge settlement of an
- * outstanding review admission, whose review_request charge likewise cannot),
- * the historical quarantine (dedicated charges, never requested here),
+ * outstanding review admission, whose review_request charge likewise cannot).
+ * In-flight candidate review recovery and completed rejected verdicts also
+ * re-read the exact reservation and require purpose review_request before
+ * settling. The companion candidate settlement test challenges both paths
+ * with otherwise matching implementation and retry reservations.
+ *
+ * The remaining callers are the historical quarantine (dedicated charges,
+ * never requested here),
  * the uncertainty quarantine (its fixed generation-63 charges, only while
  * generation 63 is active) and the lost conflict-cell settlement (only a
  * marked resolution whose cell has NO result artifact, so never a cell with
@@ -1353,6 +1359,7 @@ const AUDITED_SETTLERS = {
   "src/repair/human-merge.ts": 1,
   "src/repair/loop-accounting.ts": 2,
   "src/repair/loop-base-satisfaction.ts": 3,
+  "src/repair/loop-candidate-review.ts": 1,
   "src/repair/loop-conflict-resolution.ts": 1,
   "src/repair/loop-implementation-result.ts": 5,
   "src/repair/loop-implementation.ts": 2,
