@@ -100,10 +100,7 @@ export function readPrivateGateHostSettingsV1(
   );
   for (const error of registry.errors) console.warn(error);
   const tokens = profile.privateGate &&
-      registry.enrollments.some((entry) =>
-        entry.dispatchCoversPullRequest &&
-        entry.exclusiveBaseWriterWindow === true
-      )
+      registry.enrollments.some((entry) => entry.dispatchCoversPullRequest)
     ? consumePrivateGateTokenFileV1(optional(PRIVATE_GATE_TOKEN_FILE_ENV))
     : null;
   return { profile, registry, gateToken: (id) => tokens?.[String(id)] };
@@ -124,9 +121,6 @@ export function createPrivateGateHostV1(
     if (enrollment === null) return undefined;
     if (enrollment === "invalid") {
       return held("private gate enrollment invalid");
-    }
-    if (enrollment.exclusiveBaseWriterWindow !== true) {
-      return held("private gate exclusive base-writer window unconfirmed");
     }
     if (!enrollment.dispatchCoversPullRequest) {
       return held("private gate dispatch coverage is unqualified");

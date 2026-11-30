@@ -91,7 +91,6 @@ export async function mintPrivateGateAppTokenV1(
   const gateName = gate.fullName.toLowerCase();
   if (
     !profile.privateGate || installation === null ||
-    enrollment.exclusiveBaseWriterWindow !== true ||
     !gateName.startsWith(`${profile.selfTokenOwner.toLowerCase()}/`) ||
     gateName === profile.repository.toLowerCase() ||
     gateName === target.fullName.toLowerCase() || gate.id === target.id ||

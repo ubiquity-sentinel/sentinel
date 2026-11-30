@@ -33,7 +33,7 @@ export async function readEnrolledPrivateGateMinutes(
   const { open } = privateGateRead({
     tokenFor: async (gate) => {
       const enrollment = enrollments.find((entry) => entry.gate.id === gate.id);
-      const token = enrollment?.exclusiveBaseWriterWindow !== true
+      const token = enrollment === undefined
         ? null
         : await mintPrivateGateAppTokenV1(
           profile,

@@ -37,8 +37,7 @@ async function mintPrivateGateWorkflowTokens(
   if (!raw?.trim() || !trustedMintJob(mode)) return;
   const registry = readPrivateGateEnrollmentV1(profile, raw);
   const eligible = registry.enrollments.filter((entry) =>
-    entry.exclusiveBaseWriterWindow === true &&
-    (mode === "read" || entry.dispatchCoversPullRequest)
+    mode === "read" || entry.dispatchCoversPullRequest
   );
   if (eligible.length === 0) return;
   const key = Deno.env.get("SENTINEL_SUPERVISOR_APP_PRIVATE_KEY");

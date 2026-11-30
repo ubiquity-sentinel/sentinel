@@ -39,7 +39,6 @@ const enrollment: PrivateGateEnrollmentV1 = {
   workflowBlob: head,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
-  exclusiveBaseWriterWindow: true,
 };
 const raw = JSON.stringify({ version: 1, targets: [enrollment] });
 const privateTokenFile = "/runner-temp/sentinel-private-gate-test";
@@ -164,17 +163,20 @@ Deno.test("host composition gives public and unenrolled peers no gate capability
       .forTarget(repository, "fixture-target-token"),
     undefined,
   );
-  for (const window of [undefined, false, "true"]) {
-    const heldConfig = JSON.stringify({
+  for (const oldAssertion of [undefined, false]) {
+    const configured = JSON.stringify({
       version: 1,
-      targets: [{ ...enrollment, exclusiveBaseWriterWindow: window }],
+      targets: [{ ...enrollment, exclusiveBaseWriterWindow: oldAssertion }],
     });
     const reads: string[] = [];
     const settings = readPrivateGateHostSettingsV1(profile, (key) => {
       reads.push(key);
-      return heldConfig;
+      return key === PRIVATE_GATE_ENROLLMENT_VARIABLE ? configured : undefined;
     });
-    assert.deepEqual(reads, [PRIVATE_GATE_ENROLLMENT_VARIABLE]);
+    assert.deepEqual(reads, [
+      PRIVATE_GATE_ENROLLMENT_VARIABLE,
+      PRIVATE_GATE_TOKEN_FILE_ENV,
+    ]);
     const heldHost = createPrivateGateHostV1({ ...bindings, ...settings });
     assert.equal(heldHost.claimsTarget(repository), true);
     assert.equal(
@@ -188,9 +190,7 @@ Deno.test("host composition gives public and unenrolled peers no gate capability
     );
     assert.deepEqual(result, {
       kind: "waiting",
-      reason: window === "true"
-        ? "private gate enrollment invalid"
-        : "private gate exclusive base-writer window unconfirmed",
+      reason: "private gate credential unavailable",
     });
   }
   const enrolledWithMissingTargetToken = privateHost.forTarget(
