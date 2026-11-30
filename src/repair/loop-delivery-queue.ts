@@ -44,7 +44,9 @@ export function deliveryQueueDeferral(
   // An open delivery train of this repository (sentinel #330) lands its
   // members on one CI run: no member's head is refreshed under it, and no
   // other record refreshes onto a tip the train is about to move.
-  const train = deliveryTrainHold(context.deliveryTrainHolds ?? [], record);
+  const train = deps.github.privateGate === undefined
+    ? deliveryTrainHold(context.deliveryTrainHolds ?? [], record)
+    : null;
   if (train !== null) {
     return {
       kind: "deferred",

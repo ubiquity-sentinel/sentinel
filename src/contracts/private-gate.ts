@@ -98,6 +98,11 @@ export type PrivateGateDecisionV1 =
   | { kind: "waiting"; reason: string }
   | { kind: "changed_ci" };
 
+export interface PrivateGateMergeProofV1 {
+  workId: string;
+  tree: GitSha;
+}
+
 export interface PrivateGateDeliveryPortV1 {
   /** Only advance may stage, dispatch or publish a comment. Verify is read-only. */
   evaluate(

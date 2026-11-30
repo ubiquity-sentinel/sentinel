@@ -807,7 +807,7 @@ export function scopeLocalRepairIssues(port: GitHubPort): GitHubPort {
  * GitHub's own case-insensitive label identity. Anything else is in scope, and
  * the historical `<!-- sentinel:repair -->` marker changes nothing.
  */
-function isLocalRepairIssue(issue: GitHubIssueV1): boolean {
+export function isLocalRepairIssue(issue: GitHubIssueV1): boolean {
   if (issue.labels.some((label) => label.toLowerCase() === LOCAL_SKIP_LABEL)) {
     return false;
   }

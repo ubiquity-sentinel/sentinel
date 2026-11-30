@@ -2,7 +2,6 @@ import { rowStateError } from "./loop-types.ts";
 import { isPublicControllerNameV1 } from "../contracts/hosted-controller-deployment.ts";
 import { guardCiMinuteEffect } from "./loop-types.ts";
 import { queueDeliveryProvenanceRef } from "../github/queue-delivery-provenance.ts";
-import { allReservationsV1 } from "../contracts/state-snapshots.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
 import { prepareExistingPrEffect } from "./loop-existing-pr.ts";
 import {
@@ -24,18 +23,16 @@ import {
 } from "../contracts/release.ts";
 import type { ReviewReceiptV1 } from "../contracts/review-receipt.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import {
-  candidateBranch,
-  mergeIntentKey,
-  releaseRequestId,
-  reviewOperationKey,
-  reviewReceiptId,
-} from "./keys.ts";
+import { candidateBranch, mergeIntentKey, releaseRequestId } from "./keys.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import { parkForOwnerMerge } from "./loop-owner-landing.ts";
 import { ensureBaseRefreshIntent } from "./loop-base-refresh.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
 import { gateDeliveryOnChecks } from "./loop-checks.ts";
+import {
+  currentMergeReviewReceipt,
+  gateReviewedDelivery,
+} from "./private-gate-delivery.ts";
 import { waitSince } from "./loop-ci-correction.ts";
 import { PRE_REVIEW_CI_BOUND_MS } from "./ci-first-policy.ts";
 import {
@@ -43,9 +40,8 @@ import {
   CHANGE_SET_WAIT_CAUSE,
   headCiChange,
 } from "./ci-success-rule.ts";
-import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
+import { configFor } from "./loop-records.ts";
 import { waitRelease } from "./loop-release.ts";
-import { standingReviewAttempt } from "./loop-review-records.ts";
 import { reviewRoundsSpentOut } from "./loop-review-round-cap.ts";
 import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
 import { spentOnMovedBase } from "./loop-carried-delivery.ts";
@@ -206,82 +202,14 @@ export async function executeMerge(
     return { kind: "deferred", detail: cooling.detail };
   }
   const config = configFor(deps, record.repository);
-  // HARD INVARIANT: nothing merges without a passing review. Find a durable
-  // completed receipt for this exact PR/head, then require the strict
-  // authorization predicate (exact repository/PR/head/base, trusted reviewer,
-  // zero uncounted findings, no unresolved P0). A completed-but-unclean
-  // receipt is authoritative disposition, never a blind resubmission.
-  const currentRound = standingReviewAttempt(record);
-  const currentReviewId = await reviewReceiptId(
-    reviewOperationKey(
-      record.target.pr!,
-      record.target.head!,
-      currentRound,
-    ),
-    record.target.head!,
-  );
-  const currentReview = context.snapshot.reviews.find((review) =>
-    review.id === currentReviewId
-  );
-  const legacyReviewId = await reviewReceiptId(
-    reviewOperationKey(record.target.pr!, record.target.head!),
-    record.target.head!,
-  );
-  const attemptedReviews = allReservationsV1(context.snapshot).filter((
-    charge,
-  ) =>
-    sameRepositoryIdentity(charge.repository, record.repository) &&
-    charge.taskId === record.id && charge.head === record.target.head &&
-    charge.purpose === "review_request" &&
-    charge.outcome !== "confirmed_not_submitted"
-  );
-  if (
-    record.intent?.kind === "review_request" ||
-    attemptedReviews.some((charge) => charge.attempt > currentRound)
-  ) {
-    return rowStateError(
-      MERGE_WITHOUT_REVIEW_DETAIL,
-      "review_first_review_authorization",
-      record.id,
-    );
-  }
-  if (
-    currentReview === undefined &&
-    context.snapshot.reviews.some((review) =>
-      review.id !== legacyReviewId &&
-      sameRepositoryIdentity(review.repository, record.repository) &&
-      review.pullRequest.number === record.target.pr &&
-      review.pullRequest.head === record.target.head &&
-      review.pullRequest.base === record.target.base
-    )
-  ) {
-    // A modern receipt without the exact current receipt cannot prove absence
-    // of newer work. Inspect actual history, never an arbitrary round ceiling.
-    return rowStateError(
-      MERGE_WITHOUT_REVIEW_DETAIL,
-      "review_first_review_authorization",
-      record.id,
-    );
-  }
-  // A retained legacy verdict cannot shadow the exact new attempt. A present
-  // current-round refusal never falls back to an older completed receipt.
-  const completed = currentReview === undefined &&
-      !attemptedReviews.some((charge) => charge.attempt >= currentRound)
-    ? context.snapshot.reviews.find((review) =>
-      review.id === legacyReviewId &&
-      review.pullRequest.number === record.target.pr &&
-      review.pullRequest.head === record.target.head &&
-      review.outcome === "completed"
-    )
-    : currentReview?.outcome === "completed"
-    ? currentReview
-    : undefined;
-  if (config === null || completed === undefined) {
-    return rowStateError(
-      MERGE_WITHOUT_REVIEW_DETAIL,
-      "review_first_review_authorization",
-      record.id,
-    );
+  const privateGate = deps.github.privateGate;
+  const refuseReview = (detail: string): StepResultV1 =>
+    privateGate === undefined
+      ? rowStateError(detail, "review_first_review_authorization", record.id)
+      : { kind: "deferred", detail };
+  const completed = await currentMergeReviewReceipt(context.snapshot, record);
+  if (config === null || completed === null) {
+    return refuseReview(MERGE_WITHOUT_REVIEW_DETAIL);
   }
   // The merge authorization additionally binds the receipt's task acceptance
   // to the TRUSTED live source-issue context, independently re-read here (the
@@ -306,11 +234,7 @@ export async function executeMerge(
   // contradiction detail: the owner sees why this candidate must not merge.
   const semanticDetail = taskAcceptanceRefusal(completed, record, mergeTask);
   if (semanticDetail !== null) {
-    return rowStateError(
-      semanticDetail,
-      "review_first_review_authorization",
-      record.id,
-    );
+    return refuseReview(semanticDetail);
   }
   const receipt = authorizingReceipt(
     [completed],
@@ -322,27 +246,38 @@ export async function executeMerge(
     // A durable completed verdict exists but does not authorize this exact
     // merge (base drift, unresolved P0, uncounted findings, untrusted
     // reviewer). Never resubmit or merge: surface the state contradiction.
-    return rowStateError(
-      MERGE_WITHOUT_REVIEW_DETAIL,
-      "review_first_review_authorization",
-      record.id,
-    );
+    return refuseReview(MERGE_WITHOUT_REVIEW_DETAIL);
   }
-  // CI gate (async, non-blocking): after review authorization, verify all
-  // checks on the exact candidate head are green. Still-running checks park
-  // the record in a bounded `ci_pending` wait and the turn completes; the
-  // next turn re-observes. Failed checks are attributed against the reviewed
-  // base: a candidate-caused failure opens a correction round while rounds
-  // remain, a red base defers, anything else terminally blocks. This matches
-  // the `review_pending` turn-based pattern: no blocking wait inside a turn.
-  const ciGate = await gateDeliveryOnChecks(
-    deps,
-    context,
-    record,
-    now,
-    "merge",
-  );
-  if (ciGate !== null) return ciGate;
+  if (
+    privateGate !== undefined && record.intent?.kind === "merge" &&
+    (record.intent.requestId !== receipt.requestId ||
+      record.intent.resultId !== receipt.resultId)
+  ) {
+    return persistWork(deps, context, clearIntent(record, now));
+  }
+  if (privateGate !== undefined && record.ownerLanding !== undefined) {
+    return parkForOwnerMerge(deps, context, record, now);
+  }
+  const gate = privateGate === undefined
+    ? undefined
+    : await gateReviewedDelivery(privateGate, deps, context, record, mergeTask);
+  if (gate?.kind === "step") return gate.step;
+  if (gate?.kind !== "passed") {
+    const ciGate = await gateDeliveryOnChecks(
+      deps,
+      context,
+      record,
+      now,
+      "merge",
+    );
+    if (ciGate !== null) return ciGate;
+    if (gate?.kind === "changed_ci") {
+      return {
+        kind: "deferred",
+        detail: "private gate: CI change requires owner landing",
+      };
+    }
+  }
   // A protected-path change is reviewed and tested, but only its owner
   // merges it: no merge intent, no merge call.
   if (record.ownerLanding !== undefined) {
@@ -388,7 +323,15 @@ export async function executeMerge(
   const ciAdmission = await guardCiMinuteEffect(deps, context, record, "merge");
   if (ciAdmission !== null) return ciAdmission;
   const withIntent = setIntent(record, intent, now);
-  const persisted = await persistWork(deps, context, withIntent);
+  const persisted = gate?.kind === "passed"
+    ? await persistWork(
+      deps,
+      context,
+      withIntent,
+      context.head ?? undefined,
+      gate.beforeWrite,
+    )
+    : await persistWork(deps, context, withIntent);
   if (persisted.kind !== "progress") return persisted;
 
   // The merge intent write is awaited wall-clock time: no merge mutation may
@@ -411,11 +354,18 @@ export async function executeMerge(
       detail: "existing PR merge custody unavailable",
     };
   }
-  const merged = await deps.github.mergePullRequest(
-    mergeRequest,
-    self.execution,
-    custody.value,
-  );
+  const merged = gate?.kind === "passed"
+    ? await deps.github.mergePullRequest(
+      mergeRequest,
+      self.execution,
+      custody.value,
+      gate.proof,
+    )
+    : await deps.github.mergePullRequest(
+      mergeRequest,
+      self.execution,
+      custody.value,
+    );
   if (self.failure !== null) return self.failure;
   if (!merged.ok) {
     if (queueEffectRefused(merged.error)) {
@@ -705,7 +655,10 @@ export async function reconcileMergeIntent(
   if (queueGuard !== null) return queueGuard;
   const takeoverSelf = await holdAdoptedSelfMerge(deps, context, record);
   if (takeoverSelf !== null) return takeoverSelf;
-  if (record.intent?.selfMerge !== undefined) {
+  if (
+    record.intent?.selfMerge !== undefined &&
+    deps.github.privateGate === undefined
+  ) {
     const receipt = mergeIntentReceipt(context.snapshot.reviews, record);
     if (
       receipt === null || record.target.pr === null ||
@@ -767,6 +720,12 @@ export async function reconcileMergeIntent(
     record = conflict.record;
   }
   if (record.target.pr === null || record.target.head === null) {
+    if (deps.github.privateGate !== undefined) {
+      return {
+        kind: "deferred",
+        detail: "private gate merge intent lacks pull request identity",
+      };
+    }
     return rowStateError(
       "merge intent without identity",
       "review_first_missing_pull_identity",

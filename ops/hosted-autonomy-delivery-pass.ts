@@ -73,7 +73,7 @@ import {
 } from "../src/repair/vps-delivery.ts";
 import { releaseRequestMatchesDelivery } from "../src/repair/loop-records.ts";
 import { REVIEW_ROUND_CEILING_CARRIED_OFF_TIP_PREFIX } from "../src/repair/review-round-cap.ts";
-import { markBlocked } from "../src/repair/transitions.ts";
+import { advanceToDelivery, markBlocked } from "../src/repair/transitions.ts";
 import { runHostedCiRerunPass } from "./hosted-autonomy-ci-rerun.ts";
 import { runHostedApprovalPass } from "./hosted-autonomy-approval-pass.ts";
 import {
@@ -86,6 +86,10 @@ import {
   finishDeliveryPassCounts,
   runDeliveryTrains,
 } from "./hosted-autonomy-delivery-train.ts";
+import {
+  authorizePrivateGateMerge,
+  privateGateMergeIntent,
+} from "./hosted-autonomy-private-gate.ts";
 
 export async function runHostedDeliveryPass(
   context: HostedAutonomyPassContextV1,
@@ -510,6 +514,52 @@ async function deliveryPass(
           continue;
         }
         spentMerge = gate.spent;
+      }
+      if (scope.surface.privateGate !== undefined) {
+        const gate = await authorizePrivateGateMerge({
+          context,
+          scope,
+          record,
+          review: receipt,
+        });
+        if (hostedPassDeadlineReached(context)) return defer();
+        if (gate.kind !== "authorized") {
+          actions.push(`delivery:${record.id}:${gate.reason}`);
+        }
+        if (
+          record.intent !== null || gate.kind === "refused" ||
+          (gate.kind === "runtime" && !parked)
+        ) continue;
+        const now = deps.clock.now();
+        if (!Number.isSafeInteger(now) || now < snapshot.updatedAt) {
+          return skipped("clock_invalid", observedHead, actions);
+        }
+        let ready: HostedAutonomyRecordV1;
+        try {
+          ready = gate.kind === "authorized"
+            ? privateGateMergeIntent(record, receipt, now)
+            : advanceToDelivery(record, now);
+        } catch {
+          actions.push(`delivery:${record.id}:private_gate_intent_invalid`);
+          continue;
+        }
+        const handoff = gate.kind === "authorized"
+          ? "merge_intent"
+          : "delivery";
+        return await writeDeliveryState(
+          context,
+          {
+            ...snapshot,
+            stateHead: observedHead,
+            sequence: snapshot.sequence + 1,
+            updatedAt: now,
+            work: snapshot.work.map((row) =>
+              row.id === record.id ? ready : row
+            ),
+          },
+          `delivery:${record.id}:private_gate_runtime_${handoff}`,
+          null,
+        );
       }
       if (hostedPassDeadlineReached(context)) return defer();
       // One more trusted source-issue read immediately before the external

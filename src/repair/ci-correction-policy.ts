@@ -47,6 +47,10 @@ export const CI_BASE_RED_DETAIL = "CI checks failed on the red reviewed base";
 export const CI_CORRECTION_FINDING_PREFIX =
   "Required CI checks failed on this candidate while the same checks passed on its base ";
 
+/** Legacy V1 matrix discriminator; the model text follows this line. */
+export const PRIVATE_GATE_CORRECTION_TAG = CI_CORRECTION_FINDING_PREFIX +
+  "[V1 classification tag only. Gate evidence follows.]\n";
+
 /**
  * Exact opening of the trusted CI fix finding of a base-repair task
  * (`src/repair/base-repair.ts`): its head fails checks that are red on its

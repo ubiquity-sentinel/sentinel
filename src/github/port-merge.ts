@@ -13,6 +13,8 @@ import type { GitHubEffectiveProtectionsV1 } from "./port-contracts.ts";
 import type { TakeoverEffectAuthorization } from "../contracts/existing-pr-takeover.ts";
 import { executeSelfMerge } from "./port-self-merge.ts";
 import { mergeContentRefusal } from "./merge-content-gate.ts";
+import { verifyPrivateGateForNativeMerge } from "./port-merge-private-gate.ts";
+import type { PrivateGateMergeProofV1 } from "../contracts/private-gate.ts";
 import { issueAuthorAdmitted } from "../repair/issue-admission.ts";
 import { decideCiGate } from "../repair/loop-checks.ts";
 import { tryParse } from "../contracts/validation.ts";
@@ -45,6 +47,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     request: MergeRequestV1,
     execution?: SelfMergeExecutionV1,
     takeover?: TakeoverEffectAuthorization,
+    privateGateProof?: PrivateGateMergeProofV1,
   ): Promise<PortResultV1<MergeOutcomeV1>> {
     // 1. Strict parse against the trusted adapter policy: the request can
     // never name another repository or select the trusted reviewer.
@@ -95,7 +98,8 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       );
     };
     if (
-      this.selfMergeEnabled && execution?.proof !== null &&
+      this.privateGate === undefined && this.selfMergeEnabled &&
+      execution?.proof !== null &&
       execution?.proof !== undefined
     ) return native();
     // 2. Current authoritative PR and exact identities.
@@ -115,7 +119,12 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         request: merge,
       }, takeover);
       if (!custody.ok) return custody;
-      return await this.landedMerge(merge, pull.value.mergeSha!, true);
+      return await this.landedMerge(
+        merge,
+        pull.value.mergeSha!,
+        true,
+        privateGateProof?.tree,
+      );
     }
     if (pull.value.state === "closed") {
       return blocked("conflict", pull.value.head);
@@ -125,6 +134,9 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     }
     if (pull.value.base !== merge.expectedBase) {
       return blocked("base_mismatch", pull.value.head);
+    }
+    if (this.privateGate !== undefined && privateGateProof === undefined) {
+      return blocked("checks_pending", pull.value.head);
     }
     // Never merge human-owned/unassigned target work.
     if (pull.value.author !== this.trustedPrAuthor && takeover === undefined) {
@@ -175,7 +187,9 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     const protections: GitHubEffectiveProtectionsV1 = protectionsRead.ok
       ? protectionsRead.value
       : noEffectiveProtections(pull.value.baseRef);
-    const conditionalSelf = this.selfMergeEnabled && execution !== undefined;
+    const conditionalSelf = this.privateGate === undefined &&
+      this.selfMergeEnabled &&
+      execution !== undefined;
     // 5. The checks the target's own rules require must pass on the exact
     // head (none required when the target has no rules); every check that
     // ran is additionally judged by the CI gate below through `decideCiGate`
@@ -311,6 +325,24 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       closingIssue,
     );
     if (!shape.ok) return shape;
+    if (this.privateGate !== undefined) {
+      const refused = await verifyPrivateGateForNativeMerge(
+        this.repository,
+        this.privateGate,
+        privateGateProof,
+        merge,
+        pull.value,
+        semanticTask,
+        {
+          checks: (head) =>
+            this.client.readChecks(head, undefined, { includeAllRuns: true }),
+          tree: (head) => this.client.readCommitTree(head),
+          pull: (number) => this.client.readPullRequest(number),
+          issue: (number) => this.client.readIssue(number),
+        },
+      );
+      if (refused !== null) return blocked(refused, pull.value.head);
+    }
     const tip = await this.client.readRef(`refs/heads/${pull.value.baseRef}`);
     if (!tip.ok) return tip;
     if (tip.value === null || tip.value.sha !== merge.expectedBase) {
@@ -325,7 +357,12 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     if (merged.value.status === "merged") {
       const afterQueue = await this.queueEffect(queueInput);
       if (!afterQueue.ok) return afterQueue;
-      return await this.landedMerge(merge, merged.value.mergeSha, false);
+      return await this.landedMerge(
+        merge,
+        merged.value.mergeSha,
+        false,
+        privateGateProof?.tree,
+      );
     }
     if (merged.value.status === "ambiguous") {
       // The merge response was lost; report ambiguous unless the exact PR
@@ -342,7 +379,12 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       ) {
         const afterQueue = await this.queueEffect(queueInput);
         if (!afterQueue.ok) return afterQueue;
-        return await this.landedMerge(merge, check.value.mergeSha!, false);
+        return await this.landedMerge(
+          merge,
+          check.value.mergeSha!,
+          false,
+          privateGateProof?.tree,
+        );
       }
       return portOk({ outcome: "ambiguous", head: null, mergeSha: null });
     }
@@ -355,7 +397,12 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       }
       const afterQueue = await this.queueEffect(queueInput);
       if (!afterQueue.ok) return afterQueue;
-      return await this.landedMerge(merge, after.value.mergeSha!, true);
+      return await this.landedMerge(
+        merge,
+        after.value.mergeSha!,
+        true,
+        privateGateProof?.tree,
+      );
     }
     if (after.value.state === "closed") {
       return blocked("conflict", after.value.head);
@@ -398,6 +445,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     merge: MergeRequestV1,
     mergeSha: GitSha,
     observed: boolean,
+    expectedTree?: GitSha,
   ): Promise<PortResultV1<MergeOutcomeV1>> {
     const head = merge.expectedHead;
     if (observed && queueMayHaveMerged(this.repository)) {
@@ -414,6 +462,23 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     );
     if (landing === "unavailable") {
       return portOk({ outcome: "ambiguous", head, mergeSha });
+    }
+    if (landing.kind === "exact" && expectedTree !== undefined) {
+      const tree = await this.client.readCommitTree(mergeSha);
+      if (!tree.ok || tree.value === null) {
+        return portOk({ outcome: "ambiguous", head, mergeSha });
+      }
+      if (tree.value !== expectedTree) {
+        const parents = await this.client.readCommitParents(mergeSha);
+        return !parents.ok || parents.value === null
+          ? portOk({ outcome: "ambiguous", head, mergeSha })
+          : portOk({
+            outcome: "merged_off_tip",
+            head,
+            mergeSha,
+            parents: parents.value,
+          });
+      }
     }
     return portOk(
       landing.kind === "exact" ? { outcome: "merged", head, mergeSha } : {

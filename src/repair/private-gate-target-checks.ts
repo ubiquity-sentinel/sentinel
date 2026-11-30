@@ -1,0 +1,102 @@
+/** Checks and gate receipt binding shared by repair and merge executors. */
+import { isGitSha } from "../contracts/brands.ts";
+import type { GitHubCheckV1 } from "../contracts/ports.ts";
+import type {
+  PrivateGateDecisionV1,
+  PrivateGateDeliveryPortV1,
+  PrivateGateSubjectV1,
+} from "../contracts/private-gate.ts";
+import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
+import { ACTIONS_APP_SLUG } from "../github/never-started-job.ts";
+import { trustedCheckName } from "./ci-correction-policy.ts";
+import { isGreenConclusion, latestChecks } from "./ci-rejection.ts";
+import { selectMergeGateChecksV1 } from "./merge-gate-checks.ts";
+
+type TargetChecks =
+  | { kind: "ready" }
+  | { kind: "waiting" }
+  | { kind: "failed"; failed: GitHubCheckV1[]; detail: string };
+
+/**
+ * GitHub's current check-run listing can contain jobs of the same name from
+ * different workflows, alongside commit statuses of that name. A newer
+ * observation from another producer cannot replace a failed Actions job.
+ */
+export function privateGateTargetCheckState(
+  repository: Pick<RepositoryIdentityV1, "owner" | "name">,
+  checks: readonly GitHubCheckV1[],
+): TargetChecks {
+  const native = selectMergeGateChecksV1(repository, checks).checks
+    .filter((check) =>
+      check.backup === undefined && check.neverStarted !== true
+    );
+  const actions = native.filter((check) => check.app === ACTIONS_APP_SLUG);
+  const other = new Map<string | undefined, GitHubCheckV1[]>();
+  for (const check of native) {
+    if (check.app === ACTIONS_APP_SLUG) continue;
+    const group = other.get(check.app) ?? [];
+    group.push(check);
+    other.set(check.app, group);
+  }
+  const reported = [...actions, ...[...other.values()].flatMap(latestChecks)];
+  const failed = reported.filter((check) =>
+    check.status === "completed" && !isGreenConclusion(check.conclusion)
+  );
+  if (failed.length > 0) {
+    const names = [
+      ...new Set(
+        failed.map((check) =>
+          `${trustedCheckName(check.name)}(${check.conclusion ?? "unknown"})`
+        ),
+      ),
+    ];
+    return {
+      kind: "failed",
+      failed,
+      detail: `CI checks failed: ${names.join(", ")}`,
+    };
+  }
+  if (
+    reported.some((check) =>
+      check.status === "in_progress" ||
+      (check.status === "queued" && check.startedAt !== null)
+    )
+  ) return { kind: "waiting" };
+  return { kind: "ready" };
+}
+
+/** The trusted journal must return evidence for precisely the subject supplied. */
+export async function evaluatePrivateGate(
+  gate: PrivateGateDeliveryPortV1,
+  subject: PrivateGateSubjectV1,
+  mode: "advance" | "verify",
+  target: Pick<RepositoryIdentityV1, "owner" | "name">,
+): Promise<PrivateGateDecisionV1> {
+  try {
+    const decision = await gate.evaluate(subject, mode);
+    if (decision.kind === "changed_ci") return decision;
+    if (decision.kind === "waiting" && typeof decision.reason === "string") {
+      return decision;
+    }
+    if (decision.kind !== "passed" && decision.kind !== "failed") {
+      return { kind: "waiting", reason: "invalid gate result" };
+    }
+    const { binding } = decision.receipt.request;
+    if (
+      decision.receipt.outcome === decision.kind &&
+      binding.target.fullName.toLowerCase() ===
+        `${target.owner}/${target.name}`.toLowerCase() &&
+      binding.workId === subject.workId &&
+      binding.pullNumber === subject.pullNumber &&
+      binding.issueNumber === subject.issueNumber &&
+      binding.taskDigest === subject.taskDigest &&
+      binding.base === subject.base && binding.head === subject.head &&
+      binding.baseRef === subject.baseRef &&
+      binding.headRef === subject.headRef &&
+      isGitSha(binding.tree)
+    ) return decision;
+    return { kind: "waiting", reason: "receipt identity mismatch" };
+  } catch {
+    return { kind: "waiting", reason: "gate evidence unavailable" };
+  }
+}

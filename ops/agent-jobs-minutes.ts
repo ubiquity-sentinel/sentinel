@@ -41,11 +41,13 @@ export async function readPrivateActionsMinutes(
   token: string,
   now: number,
   ghScratch: string,
+  readGateMinutes?: (month: string) => Promise<number>,
 ): Promise<number> {
+  const month = new Date(now).toISOString().slice(0, 7) + "-01";
   const output = await new Deno.Command("bash", {
     args: [
       "ops/private-actions-minutes.sh",
-      new Date(now).toISOString().slice(0, 7) + "-01",
+      month,
     ],
     clearEnv: true,
     env: {
@@ -62,7 +64,10 @@ export async function readPrivateActionsMinutes(
     stderr: "null",
   }).output();
   const stdout = new TextDecoder().decode(output.stdout).trim();
-  return output.success && /^(0|[1-9][0-9]*)$/.test(stdout)
-    ? Number(stdout)
-    : NaN;
+  if (!output.success || !/^(0|[1-9][0-9]*)$/.test(stdout)) return NaN;
+  const gateMinutes = readGateMinutes === undefined
+    ? 0
+    : await readGateMinutes(month);
+  const total = Number(stdout) + gateMinutes;
+  return gateMinutes >= 0 && Number.isSafeInteger(total) ? total : NaN;
 }

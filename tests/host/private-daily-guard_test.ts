@@ -92,6 +92,7 @@ async function run(scenario: Record<string, string>) {
       const [name, script] of [
         ["gh", FAKE_GH],
         ["date", FAKE_DATE],
+        ["deno", '#!/bin/bash\nprintf "%s\\n" "$GATE_ESTIMATE"\n'],
         ["git", "#!/bin/bash\necho " + "c".repeat(40) + "\n"],
       ]
     ) {
@@ -314,4 +315,28 @@ Deno.test("private daily guard: bills the same inputs and paces dispatch within 
       );
     });
   }
+});
+
+Deno.test("private daily guard includes enrolled gate estimates and discloses partial usage", async () => {
+  const held = await run({
+    SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
+    GATE_ESTIMATE: "9 complete",
+  });
+  assert.equal(held.code, 0);
+  assert.deepEqual(held.dispatches, []);
+  assert.equal(
+    held.out,
+    "no cycle: month-to-date billed minutes (estimate): used=120 allowance=120 decision=hold\n",
+  );
+  const partial = await run({
+    SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
+    GATE_ESTIMATE: "6 partial",
+  });
+  assert.equal(partial.code, 0);
+  assert.equal(partial.dispatches.length, 1);
+  assert.equal(
+    partial.out,
+    "gate monthly Actions minutes estimate is partial\n" +
+      "month-to-date billed minutes (estimate): used=117 allowance=120 decision=dispatch\n",
+  );
 });

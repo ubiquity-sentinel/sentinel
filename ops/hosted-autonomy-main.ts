@@ -1,5 +1,10 @@
 import type { GitSha } from "../src/contracts/brands.ts";
 import {
+  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+  readPrivateGateEnrollmentV1,
+} from "../src/contracts/private-gate-enrollment.ts";
+import { writePrivateGateStartHead } from "./private-gate-minutes-finalize.ts";
+import {
   type HostedMaintenanceCompatibilityFixture,
   preflightHostedMaintenance,
   writeHostedMigrationOutput,
@@ -25,7 +30,17 @@ import { githubGitAuthEnv } from "../src/host/local.ts";
 import { createRepairStateStore, DenoGitRunner } from "../src/state/mod.ts";
 import { GitMaintenanceIndex } from "../src/state/maintenance-index.ts";
 import type { StateReadView } from "../src/contracts/ports.ts";
-import { HOSTED_CONTROLLER_REMOTE, isHostedControllerMaintenanceIdentity, HOSTED_CONTROLLER_PROFILE, isDeploymentSelfSlugV1, verifyDeploymentTargetScopeV1 } from "../src/contracts/hosted-controller-deployment.ts";
+import {
+  HOSTED_CONTROLLER_PROFILE,
+  HOSTED_CONTROLLER_REMOTE,
+  isDeploymentSelfSlugV1,
+  isHostedControllerMaintenanceIdentity,
+  verifyDeploymentTargetScopeV1,
+} from "../src/contracts/hosted-controller-deployment.ts";
+import {
+  createPrivateGateHostV1,
+  readPrivateGateHostSettingsV1,
+} from "../src/host/private-gate-host.ts";
 import { runHostedAutonomy } from "./hosted-autonomy-runner.ts";
 import { GitDeliveryTrainStore } from "../src/state/delivery-train-store.ts";
 import { createVerifiedTrainLandingReader } from "../src/host/hosted-repair-state.ts";
@@ -185,6 +200,15 @@ export async function runHostedAutonomyMain(
   await writeDeliveryCountsOutput(env("GITHUB_OUTPUT"), null);
   await writeTierCountsOutput(env("GITHUB_OUTPUT"), null);
   const result = await runHostedAutonomyMainResult(input, env);
+  if (
+    HOSTED_CONTROLLER_PROFILE.role === "private" &&
+    readPrivateGateEnrollmentV1(
+        HOSTED_CONTROLLER_PROFILE,
+        env(PRIVATE_GATE_ENROLLMENT_VARIABLE),
+      ).enrollments.length > 0
+  ) {
+    await writePrivateGateStartHead(env("GITHUB_OUTPUT"), result.beforeHead);
+  }
   await writeUpkeepDeferralOutput(
     env("GITHUB_OUTPUT"),
     upkeepDeferralReason(result),
@@ -348,6 +372,21 @@ async function runHostedAutonomyMainResult(
       const surfaces = new Map<string, HostedAutonomyGitHubV1>();
       const ciClock = { now: () => Date.now() };
       const ciScratch = `${scratch}/ci-minutes-private`;
+      const privateGateHost = createPrivateGateHostV1({
+        ...readPrivateGateHostSettingsV1(HOSTED_CONTROLLER_PROFILE, env),
+        mode: "verify",
+        clock: ciClock,
+        pass: {
+          id: `${env("GITHUB_RUN_ID")}:${env("GITHUB_RUN_ATTEMPT")}`,
+          startedAt: nativeTurnOrigin,
+        },
+        deadline: nativeTurnDeadline,
+        cooldownGate: new DurableGitHubCooldownGate({ state, clock: ciClock }),
+        http: fetchHttpTransport(),
+        scratch,
+        trustedPath: env("PATH") ?? undefined,
+        stateRunner: runner,
+      });
       // Derived only here: the production branch has passed native identity,
       // clean source and ordinary maintenance custody. Test input cannot mint it.
       const privateCiAuthority = async (
@@ -484,6 +523,14 @@ async function runHostedAutonomyMainResult(
           backupCi,
           ciMinutes,
         );
+        const privateGate = privateGateHost.forTarget(
+          repository,
+          env("SENTINEL_SUPERVISOR_TOKEN") ?? undefined,
+        );
+        if (privateGate !== undefined) {
+          created.privateGate = privateGate.delivery;
+          created.privateGateChecks = privateGate.readChecks;
+        }
         surfaces.set(key, created);
         return created;
       };
@@ -509,8 +556,12 @@ async function runHostedAutonomyMainResult(
         ),
         profile: await verifyDeploymentTargetScopeV1(
           HOSTED_CONTROLLER_PROFILE,
-          listed.some((target) => isDeploymentSelfSlugV1(HOSTED_CONTROLLER_PROFILE, target.slug)),
-          async () => await githubFor(HOSTED_AUTONOMY_SELF_SCOPE).readVisibility?.() ?? "unknown",
+          listed.some((target) =>
+            isDeploymentSelfSlugV1(HOSTED_CONTROLLER_PROFILE, target.slug)
+          ),
+          async () =>
+            await githubFor(HOSTED_AUTONOMY_SELF_SCOPE).readVisibility?.() ??
+              "unknown",
         ),
       });
       const gatedState = privateTargets.wrapState(state);

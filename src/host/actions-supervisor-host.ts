@@ -53,6 +53,7 @@ import {
   SELF_IMPROVE_ENV,
 } from "./throughput-watchdog-finalize.ts";
 import { createHostedAutonomyRequest } from "../../ops/hosted-autonomy-github-listing.ts";
+import { emitHostedPrivateGateMinutes } from "../../ops/private-gate-minutes-finalize-host.ts";
 import { createHostedWatchdogIssues } from "../../ops/hosted-autonomy-watchdog-issues.ts";
 import { createHostedUpkeepIssues } from "../../ops/hosted-autonomy-upkeep-issues.ts";
 import { GitThroughputMetricsStore } from "../state/throughput-metrics-store.ts";
@@ -591,6 +592,25 @@ export async function main(): Promise<void> {
       identity,
     }),
   });
+  if (job === "finalize" && HOSTED_CONTROLLER_PROFILE.role === "private") {
+    await emitHostedPrivateGateMinutes({
+      env: (name) => {
+        try {
+          return Deno.env.get(name);
+        } catch {
+          return undefined;
+        }
+      },
+      stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV),
+      targetToken: appToken,
+      state,
+      gateStore: {
+        scratchDir: joinPath(sentinelDir, "private-gate-minutes"),
+        remoteUrl: REMOTE_URL,
+        runner: new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken)),
+      },
+    }).catch(() => undefined);
+  }
   // Bounded trusted result only; no raw error or credential is ever logged.
   console.log(JSON.stringify({
     job: result.job,

@@ -1,4 +1,6 @@
 /** Shared correction prompt bounds for independently reviewed candidates. */
+import { PRIVATE_GATE_CORRECTION_TAG } from "./ci-correction-policy.ts";
+
 export const MAX_CORRECTION_FINDINGS = 8;
 export const MAX_CORRECTION_FINDING_CHARS = 2_000;
 export const MAX_CORRECTION_HISTORY_RECEIPTS = 3;
@@ -44,8 +46,10 @@ export function renderCorrectionFeedback(
   return "Unresolved findings of the review that rejected this candidate " +
     "(fix these in the current checkout):\n" +
     findings.map((finding) =>
-      `- [${finding.severity}] ${
-        finding.path ?? "(no file)"
-      }: ${finding.message}`
+      `- [${finding.severity}] ${finding.path ?? "(no file)"}: ${
+        finding.message.startsWith(PRIVATE_GATE_CORRECTION_TAG)
+          ? finding.message.slice(PRIVATE_GATE_CORRECTION_TAG.length)
+          : finding.message
+      }`
     ).join("\n");
 }

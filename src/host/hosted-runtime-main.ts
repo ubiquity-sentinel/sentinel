@@ -1,5 +1,10 @@
 /** Hosted hosted-runtime-main responsibility. */
 import { SystemClock } from "../contracts/ports.ts";
+import {
+  HOSTED_CONTROLLER_PROFILE,
+  type HostedControllerRoleV1,
+  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+} from "../contracts/hosted-controller-deployment.ts";
 import { DenoReplayRuntime } from "../replay/runtime.ts";
 import { createReleaseStateStore, DenoGitRunner } from "../state/mod.ts";
 import { githubGitAuthEnv, joinPath } from "./local.ts";
@@ -26,6 +31,7 @@ import {
 import { reviewResultShapeLines } from "./hosted-review-shape.ts";
 import { runHostedRuntimeWithReviewCustody } from "./review-owner-host.ts";
 import { fallbackHostedRuntimeSummary } from "./hosted-runtime-launcher.ts";
+import { PRIVATE_GATE_TOKEN_FILE_ENV } from "./private-gate-token.ts";
 import type { HostedRuntimeSummaryV1 } from "../contracts/hosted-execution.ts";
 
 /**
@@ -105,7 +111,11 @@ export async function runHostedRuntimeMain(): Promise<
     parseHostedEnvironment(env, job);
     Object.assign(
       env,
-      readJobScopedLauncherEnv(job, (name) => Deno.env.get(name)),
+      readJobScopedLauncherEnv(
+        job,
+        (name) => Deno.env.get(name),
+        HOSTED_CONTROLLER_PROFILE.role,
+      ),
     );
     const stdin = job === "matrix_plan"
       ? undefined
@@ -148,15 +158,33 @@ export async function runHostedRuntimeMain(): Promise<
 export function readJobScopedLauncherEnv(
   job: "repair" | "matrix_plan" | "matrix_cell" | "repair_cell",
   read: (name: string) => string | undefined,
+  gateRole?: HostedControllerRoleV1,
 ): Record<string, string | undefined> {
   if (job === "repair" || job === "matrix_plan") {
-    return {
+    const inputs: Record<string, string | undefined> = {
       ...(job === "matrix_plan"
         ? { GITHUB_OUTPUT: read("GITHUB_OUTPUT") }
         : {}),
       [APP_TOKEN_MINTED_NOT_BEFORE_ENV]: read(APP_TOKEN_MINTED_NOT_BEFORE_ENV),
       [HOSTED_APP_MINT_GRANT_ENV]: read(HOSTED_APP_MINT_GRANT_ENV),
     };
+    if (job === "repair" && gateRole !== undefined) {
+      try {
+        const enrollment = read(PRIVATE_GATE_ENROLLMENT_VARIABLE);
+        if (isNonEmptyText(enrollment)) {
+          inputs[PRIVATE_GATE_ENROLLMENT_VARIABLE] = gateRole === "private"
+            ? enrollment
+            : "present";
+          if (gateRole === "private") {
+            const tokenFile = read(PRIVATE_GATE_TOKEN_FILE_ENV);
+            if (isNonEmptyText(tokenFile)) {
+              inputs[PRIVATE_GATE_TOKEN_FILE_ENV] = tokenFile;
+            }
+          }
+        }
+      } catch { /* a pre-gate workflow has no such grant */ }
+    }
+    return inputs;
   }
   return {};
 }

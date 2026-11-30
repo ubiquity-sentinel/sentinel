@@ -56,6 +56,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT }}
+          SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
         # Every listing is captured before it is used, and a failed read (an
         # HTTP error with or without a body, a timeout, a failed later page)
         # or a non-numeric answer ends the check green with one line.
@@ -94,6 +96,12 @@ jobs:
             none "launcher $launcher has no green test-local yet (running, red or absent)"
           fi
           used=$(bash ops/private-actions-minutes.sh "$month" 2>&1) || none "$used"
+          gate_warning='gate monthly Actions minutes estimate is partial'
+          if [[ "$used" == "$gate_warning"$'\n'* ]]; then
+            printf '%s\n' "$gate_warning"
+            used=${used##*$'\n'}
+          fi
+          number "$used" 'month-to-date estimated minutes'
           budget="month-to-date billed minutes (estimate): used=$used allowance=$allowance"
           if [ "$used" -ge "$allowance" ]; then
             none "$budget decision=hold"

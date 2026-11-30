@@ -55,6 +55,7 @@ jobs:
       # #324/#338: the repair-tier step's read/demoted/promoted/cold/superseded
       # counts (or none).
       tierCounts: ${{ steps.autonomy.outputs.tierCounts }}
+      privateGateStartHead: ${{ steps.autonomy.outputs.privateGateStartHead }}
       # The listed repositories the tolerant mint dropped from this run's
       # token (or empty); later jobs mint without them directly.
       unavailableRepositories: ${{ steps.app-token.outputs.unavailable-repositories }}
@@ -157,6 +158,17 @@ jobs:
           private-key: ${{ secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY }}
           owner: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && 'ubiquity-sentinel-private' || 'ubiquity-sentinel' }}
           repositories: sentinel
+      - name: Mint read-only private gate credentials
+        if: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' }}
+        id: private-gate-token
+        env:
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}
+          SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
+        run: >-
+          deno run --frozen --no-prompt --allow-net=api.github.com
+          --allow-write="$RUNNER_TEMP,$GITHUB_OUTPUT"
+          --allow-env=GITHUB_REPOSITORY,GITHUB_REF,GITHUB_WORKFLOW_REF,GITHUB_JOB,RUNNER_TEMP,GITHUB_OUTPUT,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
+          ops/private-gate-token.ts verify
       - name: Run hosted autonomy (retry transient failures, deliver reviewed heads)
         id: autonomy
         env:
@@ -164,6 +176,10 @@ jobs:
           SENTINEL_SUPERVISOR_TOKEN: ${{ steps.app-token.outputs.token }}
           SENTINEL_SELF_TOKEN: ${{ steps.self-token.outputs.token }}
           SENTINEL_SELF_TOKEN_MINT_GRANT: ${{ steps.self-token.outputs.mint-grant }}
+          # Public runners receive only a presence flag so a misconfigured
+          # variable cannot appear in a public step preamble.
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || (vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && 'present' || '') }}
+          SENTINEL_PRIVATE_GATE_TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
           # The non-secret model-route selector only (never a key and never a
           # failover override): a changed route re-arms the records the
           # repeat-failure bound parked for the owner.
@@ -180,8 +196,13 @@ jobs:
           --allow-write
           --allow-run
           --allow-net="api.github.com,*.blob.core.windows.net"
-          --allow-env=GITHUB_OUTPUT,GITHUB_STEP_SUMMARY,HOME,PATH,NODE_V8_COVERAGE,GITHUB_TOKEN,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_UNAVAILABLE_TARGETS
+          --allow-env=GITHUB_OUTPUT,GITHUB_STEP_SUMMARY,HOME,PATH,NODE_V8_COVERAGE,GITHUB_TOKEN,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_UNAVAILABLE_TARGETS,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_PRIVATE_GATE_TOKEN_FILE
           ops/hosted-autonomy.ts
+      - name: Remove private gate credentials
+        if: ${{ always() && steps.private-gate-token.outputs.token-file != '' }}
+        env:
+          TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
+        run: rm -f -- "$TOKEN_FILE"
 
   prepare:
     needs: maintenance
@@ -996,6 +1017,18 @@ jobs:
           private-key: ${{ secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY }}
           owner: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && 'ubiquity-sentinel-private' || 'ubiquity-sentinel' }}
           repositories: sentinel
+      - name: Mint private gate staging credentials
+        if: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && needs.prepare.outputs.executionPurpose == 'ordinary' }}
+        id: private-gate-token
+        working-directory: launcher
+        env:
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}
+          SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
+        run: >-
+          deno run --frozen --no-prompt --allow-net=api.github.com
+          --allow-write="$RUNNER_TEMP,$GITHUB_OUTPUT"
+          --allow-env=GITHUB_REPOSITORY,GITHUB_REF,GITHUB_WORKFLOW_REF,GITHUB_JOB,RUNNER_TEMP,GITHUB_OUTPUT,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
+          ops/private-gate-token.ts write
       # #328: the serial pass never steps the records the repository cells
       # step; it reads the delegation from the same verified plan.
       - name: Download immutable repair fan-out plan
@@ -1011,6 +1044,8 @@ jobs:
           SENTINEL_SUPERVISOR_TOKEN: ${{ steps.app-token.outputs.token }}
           SENTINEL_SELF_TOKEN: ${{ steps.self-token.outputs.token }}
           SENTINEL_SELF_TOKEN_MINT_GRANT: ${{ steps.self-token.outputs.mint-grant }}
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || (vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && 'present' || '') }}
+          SENTINEL_PRIVATE_GATE_TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
           SENTINEL_TARGET_INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
           SENTINEL_SELF_INSTALLATION_ID: ${{ steps.self-token.outputs.installation-id }}
           SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE: ${{ steps.token-window.outputs.mintedNotBefore }}
@@ -1050,8 +1085,13 @@ jobs:
           --allow-write \
           --allow-run \
           --allow-net="api.github.com,*.blob.core.windows.net" \
-          --allow-env=HOME,PATH,GITHUB_TOKEN,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_TARGET_INSTALLATION_ID,SENTINEL_SELF_INSTALLATION_ID,SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE,SENTINEL_SUPERVISOR_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_REVIEW_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_DEEPSEEK_API_KEY,SENTINEL_APP_INSTALLATION_ID,UOS_AI_TOKEN,NODE_V8_COVERAGE,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB \
+          --allow-env=HOME,PATH,GITHUB_TOKEN,SENTINEL_SUPERVISOR_TOKEN,SENTINEL_SELF_TOKEN,SENTINEL_SELF_TOKEN_MINT_GRANT,SENTINEL_TARGET_INSTALLATION_ID,SENTINEL_SELF_INSTALLATION_ID,SENTINEL_SUPERVISOR_TOKEN_MINTED_NOT_BEFORE,SENTINEL_SUPERVISOR_TOKEN_MINT_GRANT,SENTINEL_COOLDOWN_MODE,SENTINEL_MERGE_QUEUE,SENTINEL_BACKUP_CI,SENTINEL_MODEL_BASE_URL,SENTINEL_MODEL_ID,SENTINEL_REVIEW_MODEL_ID,SENTINEL_MODEL_FALLBACK,SENTINEL_DEEPSEEK_API_KEY,SENTINEL_APP_INSTALLATION_ID,UOS_AI_TOKEN,NODE_V8_COVERAGE,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_SHA,GITHUB_WORKFLOW_SHA,GITHUB_WORKFLOW_REF,GITHUB_JOB,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_PRIVATE_GATE_TOKEN_FILE \
           src/host/hosted-runtime.ts
+      - name: Remove private gate credentials
+        if: ${{ always() && steps.private-gate-token.outputs.token-file != '' }}
+        env:
+          TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
+        run: rm -f -- "$TOKEN_FILE"
 
   finalize:
     needs: [maintenance, prepare, matrix_plan, matrix_cell, repair_cell, repair]
@@ -1122,6 +1162,17 @@ jobs:
           private-key: ${{ secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY }}
           owner: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && 'ubiquity-sentinel-private' || 'ubiquity-sentinel' }}
           repositories: sentinel
+      - name: Mint private gate usage credentials
+        if: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && needs.maintenance.outputs.privateGateStartHead != '' }}
+        id: private-gate-token
+        env:
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}
+          SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
+        run: >-
+          deno run --frozen --no-prompt --allow-net=api.github.com
+          --allow-write="$RUNNER_TEMP,$GITHUB_OUTPUT"
+          --allow-env=GITHUB_REPOSITORY,GITHUB_REF,GITHUB_WORKFLOW_REF,GITHUB_JOB,RUNNER_TEMP,GITHUB_OUTPUT,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
+          ops/private-gate-token.ts read
       - name: Finalize hosted supervisor run
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -1131,6 +1182,9 @@ jobs:
           SENTINEL_UPKEEP_DEFERRAL: ${{ needs.maintenance.outputs.upkeepDeferral }}
           SENTINEL_DELIVERY_COUNTS: ${{ needs.maintenance.outputs.deliveryCounts }}
           SENTINEL_TIER_COUNTS: ${{ needs.maintenance.outputs.tierCounts }}
+          SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ github.repository == 'ubiquity-sentinel-private/sentinel' && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}
+          SENTINEL_PRIVATE_GATE_TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
+          SENTINEL_PRIVATE_GATE_START_HEAD: ${{ needs.maintenance.outputs.privateGateStartHead }}
           # Throughput watchdog (self-improvement): a missed threshold files at
           # most one issue per cycle on this repository for Sentinel to repair.
           # Default on; set the repository variable SENTINEL_SELF_IMPROVE to
@@ -1140,6 +1194,11 @@ jobs:
           # authenticates their deltas and applies them in one trusted write.
           SENTINEL_REPAIR_PLAN_DIGEST: ${{ needs.matrix_plan.outputs.hasRepairCells == 'true' && needs.matrix_plan.outputs.repairPlanDigest || '' }}
         run: deno task supervisor:run
+      - name: Remove private gate credentials
+        if: ${{ always() && steps.private-gate-token.outputs.token-file != '' }}
+        env:
+          TOKEN_FILE: ${{ steps.private-gate-token.outputs.token-file }}
+        run: rm -f -- "$TOKEN_FILE"
       - name: Chain the next dispatcher run
         if: >-
           always() && github.ref == 'refs/heads/sentinel-supervisor' &&

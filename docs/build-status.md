@@ -1,5 +1,9 @@
 # Build status
 
+## Private target CI gate (2026-11-30)
+
+The current coordinator owns the foundation and stacked delivery branches. The foundation adds the enrollment contract, tree-only staging, request journal and native run verifier. The delivery change binds enrolled ordinary, launcher and carried merges to current native review and a verified gate. It also wires correction, per-head comments and minute accounting. Installation and the first App-delivered repair require separate owner acceptance. [Foundation PR](https://github.com/ubiquity-sentinel/sentinel/pull/448)
+
 ## Staged delivery coverage and issue review (2026-11-30)
 
 The coordinator owns both branches. The first change checks expected CI jobs at ordinary merge admission and recovers an interrupted review refund. Trains use their existing proof on the exact synthetic SHA before entering the merging phase. Tests also cover the launcher's self and foreign targets and carried delivery. This check must be deployed before the review-first runtime so its rollback target can safely deliver an early receipt. [Delivery coverage PR](https://github.com/ubiquity-sentinel/sentinel/pull/438)

@@ -40,6 +40,16 @@ import {
   headTaskAcceptanceMissing,
 } from "./loop-review-records.ts";
 import { legacyCutoff } from "./loop-review-round-cap.ts";
+import {
+  privateGateCorrectionFinding,
+  readPrivateGateSubject,
+} from "./private-gate-delivery.ts";
+import {
+  evaluatePrivateGate,
+  privateGateTargetCheckState,
+} from "./private-gate-target-checks.ts";
+import { latestCompletedReview } from "./review-round-cap.ts";
+import { reviewAuthorizesMerge } from "./review-gate.ts";
 import { persistWork } from "./loop-state.ts";
 import { BASE_RED_WAIT_CAUSE, causedWait } from "./loop-wait-cause.ts";
 import type {
@@ -51,6 +61,7 @@ import {
   advanceToCorrection,
   advanceToDelivery,
   advanceToReview,
+  clearIntent,
   markBlocked,
   setWait,
 } from "./transitions.ts";
@@ -101,8 +112,20 @@ export async function observeHeadFailure(
 ): Promise<CiDispositionV1 | { kind: "clean" } | null> {
   const head = record.target.head;
   if (head === null) return { kind: "clean" };
-  const observed = await readCiChecks(deps.github, head);
+  const observed = deps.github.privateGate === undefined
+    ? await readCiChecks(deps.github, head)
+    : await deps.github.readChecks(head, undefined, { includeAllRuns: true });
   if (!observed.ok) return null;
+  if (deps.github.privateGate !== undefined) {
+    if (observed.value.head !== head) return null;
+    const target = privateGateTargetCheckState(
+      record.repository,
+      observed.value.checks,
+    );
+    return target.kind === "failed"
+      ? attributeAgainstBase(deps, record, target.failed)
+      : { kind: "clean" };
+  }
   const failed = failedChecks(
     selectMergeGateChecksV1(
       record.repository,
@@ -215,6 +238,29 @@ export async function routeFailedDeliveryChecks(
   }
 }
 
+/** A verified gate failure is attributed to this candidate's exact tested tree. */
+export function routeGateFailure(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+): Promise<StepResultV1> {
+  const now = deps.clock.now();
+  const ready = clearIntent(record, now);
+  if (
+    !ciCorrectionRouteOpen(deps) ||
+    !ciCorrectable(ready, context.snapshot, legacyCutoff(context))
+  ) {
+    return persistBlocked(
+      deps,
+      context,
+      ready,
+      "private gate checks failed",
+      now,
+    );
+  }
+  return persistWork(deps, context, advanceToCorrection(ready, now));
+}
+
 /**
  * Before a reviewed head is refreshed onto a moved base: a head whose checks
  * already failed through its own change is corrected first, so a known-broken
@@ -264,6 +310,43 @@ export async function confirmCiCorrection(
   }
   | StepResultV1
 > {
+  const gate = deps.github.privateGate;
+  if (gate !== undefined) {
+    const live = await readPrivateGateSubject(deps, record);
+    if (live.kind === "base_moved") {
+      return persistWork(
+        deps,
+        context,
+        advanceToDelivery(record, deps.clock.now()),
+      );
+    }
+    if (
+      live.kind !== "current" ||
+      !reviewAuthorizesMerge(
+        latestCompletedReview(context.snapshot, record),
+        record,
+        deps.github.reviewerIdentity,
+        live.task,
+      )
+    ) {
+      return {
+        kind: "deferred",
+        detail: "private gate correction identity changed",
+      };
+    }
+    const verified = await evaluatePrivateGate(
+      gate,
+      live.subject,
+      "verify",
+      record.repository,
+    );
+    if (verified.kind === "failed") {
+      return {
+        kind: "confirmed",
+        finding: privateGateCorrectionFinding(verified.receipt),
+      };
+    }
+  }
   const observed = await observeHeadFailure(deps, record);
   if (observed === null) return UNAVAILABLE;
   if (observed.kind === "candidate") {
