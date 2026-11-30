@@ -183,6 +183,15 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     });
     if (!admitted.ok) return waiting(admitted.error.detail);
     const dispatched = await remote.dispatch(value.request, async () => {
+      const current = await this.deps.store.read(value.request.key);
+      if (!current.ok) return current;
+      if (
+        current.value.revision !== admitted.value.revision ||
+        current.value.value?.canonical !== null ||
+        !sameGateValue(current.value.value, admitted.value.value)
+      ) {
+        return portError("conflict", "private gate dispatch intent changed");
+      }
       const fresh = await validate(subject);
       if (!fresh.ok) return fresh;
       return clock.now() < at + REVIEW_BOUND_MS

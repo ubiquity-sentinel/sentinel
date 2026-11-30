@@ -43,7 +43,10 @@ function strings(input: unknown): string[] | null {
     !Array.isArray(input) ||
     input.some((s) =>
       typeof s !== "string" || s.trim() !== s || !s ||
-      /[\u0000-\u001f\u007f]/u.test(s)
+      [...s].some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 0x20 || code === 0x7f;
+      })
     )
   ) return null;
   return new Set(input).size === input.length ? [...input].sort() : null;

@@ -68,6 +68,7 @@ class Fixture {
   sends: string[] = [];
   nextRun: PrivateGateRunV1 | null = RUN_1;
   dispatchInterrupted = false;
+  beforeDispatchWrite: (() => void) | null = null;
   runs = new Map<string, PrivateGateRunV1[]>();
   verified: PrivateGateRunV1[] = [];
   verdicts = new Map<number, "passed" | "failed">();
@@ -195,6 +196,7 @@ class Fixture {
           : portOk(structuredClone(this.runs.get(request.ref) ?? [])),
       ),
     dispatch: async (request, beforeWrite) => {
+      this.beforeDispatchWrite?.();
       const ready = await beforeWrite();
       if (!ready.ok) return ready;
       assert(this.staged.has(request.ref));
@@ -421,6 +423,27 @@ Deno.test("private gate takes no paid action if the admission CAS is lost or amb
       assert.deepEqual(rig.sends, []);
     });
   }
+});
+
+Deno.test("private gate refuses to send after another pass records a run", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  await rig.pass("interrupted").evaluate(SUBJECT, "advance");
+  const key = rig.request().key;
+  rig.now += REVIEW_BOUND_MS;
+  rig.beforeDispatchWrite = () => {
+    const admitted = rig.state(key);
+    rig.evidence.set(key, {
+      revision: asGitSha("9".repeat(40)),
+      value: { ...admitted, canonical: RUN_1 },
+    });
+  };
+  assert.deepEqual(await rig.pass("retry").evaluate(SUBJECT, "advance"), {
+    kind: "waiting",
+    reason: "private gate dispatch intent changed",
+  });
+  assert.deepEqual(rig.sends, [rig.request().ref]);
+  assert.deepEqual(rig.state(key).canonical, RUN_1);
 });
 
 Deno.test("private gate revalidates a closed pull, moved head/base and edited task immediately before POST", async (t) => {
