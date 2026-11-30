@@ -149,6 +149,8 @@ export interface GitHubCheckV1 {
   app?: string;
   /** Exact producer namespace on an enrolled all-runs read. Never persisted. */
   origin?: { kind: "check_run" | "commit_status"; producer: string | null };
+  /** Enrolled commit status whose producer is pending beyond the head's grace. */
+  advisory?: true;
   /** Exact job-attempt membership and execution evidence for an enrolled read. */
   actionsJob?:
     | { kind: "executed" | "not_executed"; runId: number; attempt: number }

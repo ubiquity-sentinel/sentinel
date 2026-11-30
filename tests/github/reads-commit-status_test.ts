@@ -14,6 +14,10 @@
 import assert from "node:assert/strict";
 import { decideCiGate } from "../../src/repair/loop-checks.ts";
 import {
+  privateGateRequiredChecksState,
+  privateGateTargetCheckState,
+} from "../../src/repair/private-gate-target-checks.ts";
+import {
   checkRunWire,
   checksPageWire,
   commitStatusWire,
@@ -35,13 +39,16 @@ function read(
   statuses: unknown[],
   names?: ReadonlySet<string>,
   now = RUNS_DONE + 60 * 60_000,
+  includeAllRuns = false,
 ) {
   const { port } = makePort({
     clock: new FakeClock(now),
     script: [
       httpRespond(
         "GET",
-        `${COMMIT}/check-runs?per_page=100&page=1`,
+        `${COMMIT}/check-runs?per_page=100${
+          includeAllRuns ? "&filter=all" : ""
+        }&page=1`,
         200,
         checksPageWire(runs),
       ),
@@ -53,7 +60,11 @@ function read(
       ),
     ],
   });
-  return port.readChecks(SHA1, names);
+  return port.readChecks(
+    SHA1,
+    names,
+    includeAllRuns ? { includeAllRuns } : undefined,
+  );
 }
 
 const GREEN_RUNS = [
@@ -227,4 +238,52 @@ Deno.test("readChecks (#192): a pending status is still waited for within the gr
   assert.ok(late.ok, JSON.stringify(late));
   if (!late.ok) return;
   assert.equal(decideCiGate(late.value.checks), "proceed");
+});
+
+Deno.test("enrolled pending status grace applies per producer and retains required evidence", async (t) => {
+  const pending = { ...STALE_PENDING, creator: { id: 101 } };
+  const historicalFailure = {
+    ...pending,
+    state: "failure",
+    created_at: "2026-09-06T23:59:00Z",
+  };
+  const otherFailure = { ...historicalFailure, creator: { id: 102 } };
+  const repo = { owner: "example-org", name: "target" };
+  const expired = RUNS_DONE + PENDING_STATUS_GRACE_MS;
+  for (
+    const [name, statuses, now, outcome] of [
+      [
+        "within the grace period",
+        [pending, historicalFailure],
+        expired - 1,
+        "waiting",
+      ],
+      ["after grace", [pending, historicalFailure], expired, "ready"],
+      [
+        "another producer failed",
+        [pending, historicalFailure, otherFailure],
+        expired,
+        "failed",
+      ],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const readback = await read(
+        GREEN_RUNS,
+        [...statuses],
+        undefined,
+        now,
+        true,
+      );
+      assert.ok(readback.ok, JSON.stringify(readback));
+      const { checks } = readback.value;
+      assert.equal(privateGateTargetCheckState(repo, checks).kind, outcome);
+      assert.equal(
+        privateGateRequiredChecksState(["preview/deploy"], checks, [
+          "validate",
+        ]),
+        "pending",
+      );
+    });
+  }
 });

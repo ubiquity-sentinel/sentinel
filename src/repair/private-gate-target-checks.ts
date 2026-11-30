@@ -63,7 +63,8 @@ export function privateGateTargetCheckState(
 ): TargetChecks {
   const native = selectMergeGateChecksV1(repository, checks).checks
     .filter((check) =>
-      check.backup === undefined && check.neverStarted !== true
+      check.backup === undefined && check.neverStarted !== true &&
+      check.advisory !== true
     );
   const separate: GitHubCheckV1[] = [];
   const other = new Map<string, GitHubCheckV1[]>();
