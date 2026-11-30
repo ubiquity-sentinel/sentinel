@@ -280,7 +280,7 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
           "checks collection does not match the requested head",
         );
       }
-      checks.push(parsed.value);
+      checks.push({ ...parsed.value, source: "check_run" });
       items.push(item);
     }
     // Fingerprints need only native conclusions, like the GraphQL rollup.
@@ -321,7 +321,7 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
       if (!wanted(item, "context")) continue;
       const parsed = parseWith(item, (v) => parseCommitStatusWire(v, "$", sha));
       if (!parsed.ok) return parsed;
-      statuses.push(parsed.value);
+      statuses.push({ ...parsed.value, source: "commit_status" });
     }
     // The bound counts every observation read, advisory statuses included.
     if (checks.length + statuses.length > this.maxItems) {

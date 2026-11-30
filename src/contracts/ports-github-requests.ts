@@ -98,6 +98,13 @@ export type GitHubReviewDecisionV1 =
 
 export interface GitHubCheckV1 {
   name: string;
+  /**
+   * API origin, set by the GitHub check reader before combining observations.
+   * A commit status can select a relevant suite but cannot prove a job ran.
+   * Absent on legacy fixtures; verified backup stand-ins retain check-run
+   * origin. Never persisted.
+   */
+  source?: "check_run" | "commit_status";
   status: "queued" | "in_progress" | "completed";
   conclusion:
     | "success"

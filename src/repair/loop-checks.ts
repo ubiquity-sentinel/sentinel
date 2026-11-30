@@ -190,9 +190,10 @@ export async function absentExpectedChecks(
     const suiteReported = [...names].some((name) =>
       SELF_SUITE_JOBS.some((job) => name === job || name.startsWith(`${job} (`))
     );
-    return suiteReported && !names.has(SELF_AGGREGATE_CHECK)
-      ? [SELF_AGGREGATE_CHECK]
-      : [];
+    const aggregateReported = head.some((check) =>
+      check.name === SELF_AGGREGATE_CHECK && check.source !== "commit_status"
+    );
+    return suiteReported && !aggregateReported ? [SELF_AGGREGATE_CHECK] : [];
   }
   const observed = await deps.github.readCheckSuites(record.target.base);
   if (!observed.ok) return null;

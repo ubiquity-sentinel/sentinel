@@ -22,6 +22,7 @@ import { portError } from "../../src/contracts/ports.ts";
 import type { RepositoryIdentityV1 } from "../../src/contracts/shared.ts";
 import type { GitHubPort } from "../../src/contracts/ports.ts";
 import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
+import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import { preReviewCiParked } from "../../ops/hosted-autonomy-ci-first.ts";
 import { REPO, SHA1, SHA3, T0 } from "../state/helpers.ts";
 import { assertGen80Parses, gen80Available } from "../state/gen77-contracts.ts";
@@ -39,6 +40,15 @@ import {
   routeLiveDevelopment,
   suiteCheck,
 } from "./ci-coverage-fixtures.ts";
+
+import {
+  checkRunWire,
+  checksPageWire,
+  commitStatusWire,
+  httpRespond,
+  makePort,
+  statusesPageWire,
+} from "../github/helpers.ts";
 
 const GEN80 = await gen80Available();
 
@@ -187,6 +197,84 @@ const SELF: RepositoryIdentityV1 = {
   name: "sentinel",
   installationId: 0,
 };
+
+for (const statusOnlyOverlap of [false, true]) {
+  Deno.test(`CI first: a status cannot supply the self aggregate (status-only suite overlap: ${statusOnlyOverlap})`, async () => {
+    const id = "issue-152";
+    const { rig } = await ciFirstRig("cf-self-status-aggregate", {
+      identity: { repository: SELF, id, issue: 152 },
+      checks: {},
+    });
+    const prefix = `/repos/${SELF.owner}/${SELF.name}/commits/${SHA3}`;
+    const runs = [checkRunWire({
+      name: statusOnlyOverlap ? "unrelated" : "quality",
+      head_sha: SHA3,
+    })];
+    const contexts = statusOnlyOverlap
+      ? ["quality", "test-local"]
+      : ["test-local"];
+    const headResponse = {
+      ...httpRespond(
+        "GET",
+        `${prefix}/check-runs?per_page=100&page=1`,
+        200,
+        checksPageWire(runs),
+      ),
+      repeat: true,
+    };
+    assert.ok(headResponse.kind === "respond");
+    const { client, transport } = makePort({
+      repository: SELF,
+      clock: rig.clock,
+      script: [headResponse, {
+        ...httpRespond(
+          "GET",
+          `${prefix}/statuses?per_page=100&page=1`,
+          200,
+          statusesPageWire(
+            contexts.map((context) => commitStatusWire({ context })),
+          ),
+        ),
+        repeat: true,
+      }],
+    });
+    rig.github.readChecks = client.readChecks.bind(client);
+    rig.github.readCheckSuites = () => {
+      assert.fail("self aggregate coverage must not read the base");
+    };
+    try {
+      const before = await rig.snapshot();
+      await rig.run();
+      const waiting = await rig.snapshot();
+      const work = taskRecord(waiting, id);
+      assert.equal(work.nextStep, "work");
+      assert.equal(work.wait?.reason, "ci_pending");
+      assert.equal(work.counters.reviewRounds, 0);
+      assert.deepEqual(waiting.reviews, before.reviews);
+      assert.deepEqual(waiting.reservations, before.reservations);
+      assert.equal(rig.github.calls.includes("requestReview"), false);
+      assert.equal(rig.github.calls.includes("merge"), false);
+      assert.ok(
+        transport.requests.some((request) =>
+          request.url.includes("/statuses?")
+        ),
+      );
+
+      headResponse.body = JSON.stringify(checksPageWire([
+        ...runs,
+        checkRunWire({ name: "test-local", head_sha: SHA3 }),
+      ]));
+      rig.clock.advance(CHECK_POLL_MS);
+      await rig.run();
+      const after = await rig.snapshot();
+      assert.equal(taskRecord(after, id).nextStep, "review");
+      assert.equal(taskRecord(after, id).counters.reviewRounds, 1);
+      assert.equal(reviewCharges(after, id).length, 1);
+    } finally {
+      await rig.ctx.cleanup();
+    }
+  });
+}
 
 /**
  * One green `test-local` head (a pull request head runs ci.yml alone) on a
