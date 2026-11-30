@@ -173,13 +173,13 @@ Deno.test("migration rechecks durable ownership for a park, a lost create and a 
     },
   );
   await t.step(
-    "ordinary operation without a legacy CI wait is left to its handler",
+    "an unrelated wait and an ordinary numbered PR keep their handlers",
     async () => {
       const pushed = await setup({
         pr: null,
         pull: null,
         intent: intentFor("push"),
-        wait: null,
+        wait: { ...UNAVAILABLE, reason: "backoff" },
       });
       assert.equal(await pushed.migrate(), null);
       assert.deepEqual(pushed.current(), pushed.record);

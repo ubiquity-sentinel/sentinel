@@ -124,8 +124,10 @@ export function classifyReviewFirstMigration(
     return { decision: "migrate", reason: "preserved_unpublished" };
   }
   if (intent !== null) {
-    return nextStep === "work" && wait?.reason === "unavailable" &&
-        wait.until !== null && exactLegacyPublicationIntent(record, target.head)
+    return nextStep === "work" &&
+        (wait === null ||
+          (wait.reason === "unavailable" && wait.until !== null)) &&
+        exactLegacyPublicationIntent(record, target.head)
       ? { decision: "migrate", reason: "legacy_publication_wait" }
       : { decision: "leave", reason: "recorded_operation" };
   }

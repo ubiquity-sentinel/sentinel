@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
-import type { IncompleteOperationV1 } from "../../src/contracts/work-record.ts";
+import {
+  type IncompleteOperationV1,
+  parseWorkRecordV1,
+} from "../../src/contracts/work-record.ts";
 import { CI_PRE_REVIEW_PENDING_PREFIX } from "../../src/repair/ci-first-policy.ts";
+import { isIssueCandidateMode } from "../../src/repair/issue-candidate-markers.ts";
 import {
   baseRefreshIntentKey,
   reviewOperationKey,
@@ -28,6 +32,7 @@ import { completedReceipt } from "./loop-review-fixtures.ts";
 import { seededSnapshot } from "./loop-rig.ts";
 import {
   APP,
+  BRANCH,
   intentFor,
   PR,
   pull,
@@ -325,6 +330,39 @@ Deno.test("migration correction classifies all synthetic work shapes without wri
         "legacy_publication_wait",
       ],
       [
+        "push saved before a retry wait",
+        { ...row, intent: intentFor("push"), wait: null },
+        "migrate",
+        "legacy_publication_wait",
+      ],
+      [
+        "PR creation saved before a retry wait",
+        { ...row, intent: intentFor("pull_request"), wait: null },
+        "migrate",
+        "legacy_publication_wait",
+      ],
+      [
+        "push with conflicting head and no wait",
+        {
+          ...row,
+          intent: { ...intentFor("push"), expectedHead: SHA2 },
+          wait: null,
+        },
+        "leave",
+        "recorded_operation",
+      ],
+      [
+        "PR creation with a completed review and no wait",
+        {
+          ...row,
+          intent: intentFor("pull_request"),
+          counters: { ...row.counters, reviewRounds: 1 },
+          wait: null,
+        },
+        "leave",
+        "already_reviewed",
+      ],
+      [
         "plain unavailable",
         { ...row, wait: UNAVAILABLE },
         "leave",
@@ -570,4 +608,119 @@ Deno.test("migration correction rejects an unrelated unfiltered source identity"
   assert.equal((await rig.migrate())?.kind, "deferred");
   assert.deepEqual(rig.current(), rig.record);
   assert.equal(rig.state.repairWrites, 0);
+});
+
+const WAIT_LESS_CYCLE = { stepLimit: 1, deadline: T0 + 7_000_000 };
+
+Deno.test("migration recovers legacy publication intents with no recorded wait", async (t) => {
+  for (const kind of ["push", "pull_request"] as const) {
+    await t.step(kind, async () => {
+      const publishedHead = kind === "pull_request" ? SHA3 : null;
+      const rig = await setup({
+        pr: null,
+        pull: null,
+        publishedHead,
+        branch: publishedHead,
+        intent: intentFor(kind),
+        wait: null,
+      });
+      assert.deepEqual(parseWorkRecordV1(rig.record), rig.record);
+      rig.github.restore = () => {
+        assert.ok(rig.github.calls.includes(`findPr:${BRANCH}`));
+        assert.ok(rig.github.calls.includes(`readRef:refs/heads/${BRANCH}`));
+        assert.ok(rig.github.calls.includes(`readRef:${rig.ref}`));
+        assert.deepEqual(rig.current(), rig.record);
+        return Promise.resolve(portOk(undefined));
+      };
+
+      const result = await runRepairCycle(rig.deps, WAIT_LESS_CYCLE);
+      const held = rig.current();
+      assert.equal(isIssueCandidateMode(held), true, JSON.stringify(result));
+      assert.equal(isReviewFirstMigrated(held), true);
+      assert.equal(held.intent, null);
+      assert.deepEqual(held.wait, {
+        reason: "manual",
+        since: rig.clock.now(),
+        until: null,
+      });
+      assert.deepEqual(held.target, rig.record.target);
+      assert.deepEqual(held.counters, rig.record.counters);
+      assert.deepEqual(held.evidence.slice(0, 1), rig.record.evidence);
+      assert.equal(rig.github.restoreCalls.length, 1);
+      assert.equal(rig.state.repairWrites, 1);
+      assert.deepEqual(rig.github.pushes, []);
+      assert.equal(rig.github.calls.includes("createPr"), false);
+      assert.deepEqual(rig.github.reviewRequestIdentities, []);
+      assert.deepEqual(rig.model.requests, []);
+    });
+  }
+});
+
+Deno.test("migration retries a waitless push after unavailable branch proof", async () => {
+  const rig = await setup({
+    pr: null,
+    pull: null,
+    publishedHead: null,
+    branch: null,
+    intent: intentFor("push"),
+    wait: null,
+  });
+  const readRef = rig.github.readRef.bind(rig.github);
+  let branchReads = 0;
+  rig.github.readRef = (ref) => {
+    if (ref === `refs/heads/${BRANCH}` && ++branchReads === 1) {
+      return Promise.resolve(portError("unavailable", "fixture incomplete"));
+    }
+    return readRef(ref);
+  };
+
+  const first = await runRepairCycle(rig.deps, WAIT_LESS_CYCLE);
+  assert.equal(first.status, "margin", JSON.stringify(first));
+  assert.equal(branchReads, 1);
+  assert.deepEqual(rig.current(), rig.record);
+  assert.equal(rig.state.repairWrites, 0);
+  assert.deepEqual(rig.github.restoreCalls, []);
+
+  const next = await runRepairCycle(rig.deps, WAIT_LESS_CYCLE);
+  assert.equal(next.status, "step_limit", JSON.stringify(next));
+  assert.equal(branchReads, 2);
+  assert.equal(isIssueCandidateMode(rig.current()), true);
+  assert.equal(rig.current().intent, null);
+  assert.deepEqual(rig.github.pushes, []);
+  assert.equal(rig.github.calls.includes("createPr"), false);
+});
+
+Deno.test("migration authenticates the numbered readback of a waitless PR create", async () => {
+  const rig = await setup({
+    pr: null,
+    pull: pull(),
+    intent: intentFor("pull_request"),
+    wait: null,
+  });
+  const readPull = rig.github.readPullRequest.bind(rig.github);
+  const numberedReads: number[] = [];
+  rig.github.readPullRequest = (number) => {
+    numberedReads.push(number);
+    if (numberedReads.length === 1) {
+      return Promise.resolve(portOk(pull({ author: "other[bot]" })));
+    }
+    return readPull(number);
+  };
+
+  const first = await runRepairCycle(rig.deps, WAIT_LESS_CYCLE);
+  assert.deepEqual(rig.current(), rig.record, JSON.stringify(first));
+  assert.deepEqual(numberedReads, [PR]);
+  assert.equal(rig.state.repairWrites, 0);
+  assert.deepEqual(rig.github.restoreCalls, []);
+
+  const next = await runRepairCycle(rig.deps, WAIT_LESS_CYCLE);
+  assert.equal(next.status, "step_limit", JSON.stringify(next));
+  assert.deepEqual(numberedReads, [PR, PR]);
+  assert.equal(rig.current().target.pr, PR);
+  assert.equal(rig.current().intent, null);
+  assert.equal(bypassLegacyReviewFirstCi(rig.current()), true);
+  assert.equal(rig.state.repairWrites, 1);
+  assert.deepEqual(rig.github.pushes, []);
+  assert.equal(rig.github.calls.includes("createPr"), false);
+  assert.deepEqual(rig.github.reviewRequestIdentities, []);
 });
