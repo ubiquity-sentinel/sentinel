@@ -66,6 +66,11 @@ export interface PrivateGateRunV1 {
   attempt: number;
 }
 
+/** Runs on the unique ref with another commit contribute only to accounting. */
+export interface PrivateGateListedRunV1 extends PrivateGateRunV1 {
+  differentCommit?: true;
+}
+
 export function privateGateRunUrl(
   request: PrivateGateRequestV1,
   run: PrivateGateRunV1,
@@ -209,7 +214,11 @@ export interface PrivateGateRemoteV1 {
   ): Promise<PortResultV1<number>>;
   listRuns(
     request: PrivateGateRequestV1,
-  ): Promise<PortResultV1<readonly PrivateGateRunV1[]>>;
+  ): Promise<PortResultV1<readonly PrivateGateListedRunV1[]>>;
+  readRun(
+    request: PrivateGateRequestV1,
+    id: number,
+  ): Promise<PortResultV1<PrivateGateRunV1>>;
   verify(
     request: PrivateGateRequestV1,
     run: PrivateGateRunV1,

@@ -70,7 +70,11 @@ class Fixture {
   nextRun: PrivateGateRunV1 | null = RUN_1;
   dispatchInterrupted = false;
   beforeDispatchWrite: (() => void) | null = null;
+  beforeListingResult: (() => Promise<void>) | null = null;
   runs = new Map<string, PrivateGateRunV1[]>();
+  runsById = new Map<number, PrivateGateRunV1>();
+  readRunIds: number[] = [];
+  unreadableRunIds = new Set<number>();
   verified: PrivateGateRunV1[] = [];
   verdicts = new Map<number, "passed" | "failed">();
   incompleteList = false;
@@ -196,12 +200,22 @@ class Fixture {
       this.enrollmentCalls++;
       return Promise.resolve(portOk({ workflowId: 5 }));
     },
-    listRuns: (request) =>
-      Promise.resolve(
-        this.incompleteList
-          ? portError("unavailable", "fixture run listing incomplete")
-          : portOk(structuredClone(this.runs.get(request.ref) ?? [])),
-      ),
+    readRun: (request, id) => {
+      this.readRunIds.push(id);
+      const run = this.runs.get(request.ref)?.find((run) => run.id === id) ??
+        this.runsById.get(id);
+      return Promise.resolve(
+        run === undefined || this.unreadableRunIds.has(id)
+          ? portError("unavailable", "fixture acknowledged run unavailable")
+          : portOk(run),
+      );
+    },
+    listRuns: async (request) => {
+      await this.beforeListingResult?.();
+      return this.incompleteList
+        ? portError("unavailable", "fixture run listing incomplete")
+        : portOk(structuredClone(this.runs.get(request.ref) ?? []));
+    },
     dispatch: async (request, beforeWrite) => {
       this.beforeDispatchWrite?.();
       const ready = await beforeWrite();
@@ -212,6 +226,7 @@ class Fixture {
       const run = this.nextRun;
       if (run !== null) {
         this.runs.set(request.ref, [...this.runs.get(request.ref) ?? [], run]);
+        this.runsById.set(run.id, run);
       }
       return Promise.resolve(
         this.dispatchInterrupted || run === null
@@ -403,45 +418,98 @@ Deno.test("private gate retries an unsent intent on the same ref only from a lat
   ]);
 });
 
-Deno.test("private gate retries a lost acknowledged run after an empty complete listing settles", async () => {
-  const rig = new Fixture();
-  const sending = rig.pass("sent");
-  await sending.evaluate(SUBJECT, "advance");
-  const ref = rig.request().ref;
-  rig.runs.delete(ref);
-  rig.now += REVIEW_BOUND_MS - 1;
-  await rig.pass("early").evaluate(SUBJECT, "advance");
-  rig.now++;
-  await sending.evaluate(SUBJECT, "advance");
-  rig.incompleteList = true;
-  await rig.pass("partial").evaluate(SUBJECT, "advance");
-  assert.deepEqual(rig.sends, [ref]);
-  rig.incompleteList = false;
-  rig.nextRun = RUN_2;
-  await rig.pass("complete-empty").evaluate(SUBJECT, "advance");
-  assert.deepEqual(rig.sends, [ref, ref]);
-  assert.deepEqual(rig.state().sends.map(({ runId }) => runId), [
-    RUN_1.id,
-    RUN_2.id,
-  ]);
+Deno.test("private gate acknowledged runs hold, win precedence, and prevent a second dispatch", async (t) => {
+  for (const listed of [[], [RUN_2]]) {
+    await t.step(
+      listed.length === 0 ? "empty complete listing" : "later visible run",
+      async () => {
+        const rig = new Fixture();
+        await rig.pass("sent").evaluate(SUBJECT, "advance");
+        const ref = rig.request().ref;
+        rig.runs.set(ref, listed);
+        rig.unreadableRunIds.add(RUN_1.id);
+        rig.verdicts.set(RUN_2.id, "passed");
+        rig.now += REVIEW_BOUND_MS;
+        const held = await rig.pass("acknowledged-unreadable").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.deepEqual(held, {
+          kind: "waiting",
+          reason: "fixture acknowledged run unavailable",
+        });
+        assert.deepEqual(rig.readRunIds, [RUN_1.id]);
+        assert.deepEqual(rig.verified, []);
+        assert.deepEqual(rig.sends, [ref]);
+
+        rig.unreadableRunIds.clear();
+        rig.verdicts.set(RUN_1.id, "failed");
+        const resolved = await rig.pass("read-acknowledged").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(resolved.kind, "failed");
+        assert.deepEqual(rig.state().canonical, RUN_1);
+        assert.deepEqual(rig.state().duplicates, listed.map(({ id }) => id));
+        assert.deepEqual(rig.readRunIds, [RUN_1.id, RUN_1.id]);
+        assert.deepEqual(rig.sends, [ref]);
+      },
+    );
+  }
 });
 
-Deno.test("private gate adopts the first visible valid run without discarding an unseen acknowledgement", async () => {
+Deno.test("private gate adopts an unacknowledged run that becomes visible at the retry write", async () => {
   const rig = new Fixture();
-  rig.nextRun = RUN_2;
-  await rig.pass("sent").evaluate(SUBJECT, "advance");
+  rig.nextRun = null;
+  await rig.pass("interrupted").evaluate(SUBJECT, "advance");
   const ref = rig.request().ref;
-  rig.runs.set(ref, [RUN_1]);
+  rig.now += REVIEW_BOUND_MS;
+  rig.nextRun = RUN_2;
   rig.verdicts.set(RUN_1.id, "passed");
-  const observed = await rig.pass("list").evaluate(SUBJECT, "advance");
+  rig.beforeDispatchWrite = () => rig.runs.set(ref, [RUN_1]);
+
+  const observed = await rig.pass("retry").evaluate(SUBJECT, "advance");
   assert.equal(observed.kind, "passed");
   assert.deepEqual(rig.state().canonical, RUN_1);
-  assert.equal(rig.state().sends[0].runId, RUN_2.id);
   assert.deepEqual(rig.sends, [ref]);
+});
+
+Deno.test("private gate refuses a retry when an earlier acknowledgement is saved during the final listing", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  await rig.pass("interrupted").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  rig.now += REVIEW_BOUND_MS;
+  rig.nextRun = RUN_2;
+
+  rig.beforeDispatchWrite = () => {
+    rig.beforeListingResult = async () => {
+      const saved = await rig.store.read(request.key);
+      assert(saved.ok && saved.value.value);
+      const { revision, value } = saved.value;
+      const [original, ...otherSends] = value.sends;
+      assert.equal(
+        (await rig.store.write(revision, {
+          ...value,
+          sends: [{ ...original, runId: RUN_1.id }, ...otherSends],
+        })).ok,
+        true,
+      );
+    };
+  };
+
+  const held = await rig.pass("retry").evaluate(SUBJECT, "advance");
+  assert.deepEqual(held, {
+    kind: "waiting",
+    reason: "private gate dispatch intent changed",
+  });
+  assert.deepEqual(rig.sends, [request.ref]);
+  assert.equal(rig.state().sends[0].runId, RUN_1.id);
 });
 
 Deno.test("private gate holds if a complete listing omits its observed canonical run", async () => {
   const rig = new Fixture();
+  rig.dispatchInterrupted = true;
   await rig.pass("sent").evaluate(SUBJECT, "advance");
   await rig.pass("observe").evaluate(SUBJECT, "advance");
   assert.deepEqual(rig.state().canonical, RUN_1);

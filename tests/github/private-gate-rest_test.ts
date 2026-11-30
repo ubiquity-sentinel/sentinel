@@ -678,7 +678,7 @@ Deno.test("private gate ignores later duplicates with internally consistent diff
   });
   assert.deepEqual(await remote.listRuns(exact), {
     ok: true,
-    value: [RUN, { id: 111, runNumber: 11, attempt: 1 }],
+    value: [RUN, { id: 111, runNumber: 11, attempt: 1, differentCommit: true }],
   });
 });
 

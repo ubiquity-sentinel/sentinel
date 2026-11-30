@@ -662,7 +662,9 @@ function allowsTransition(
     after.requestedAt !== before.requestedAt ||
     after.sends.length < before.sends.length ||
     after.sends.length > before.sends.length + 1 ||
-    (after.sends.length > before.sends.length && before.canonical !== null)
+    (after.sends.length > before.sends.length &&
+      (before.canonical !== null ||
+        before.sends.some((send) => send.runId !== null)))
   ) return false;
   for (const [index, old] of before.sends.entries()) {
     const candidate = after.sends[index];

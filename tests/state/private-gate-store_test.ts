@@ -388,17 +388,17 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
       ...acknowledged,
       sends: [...acknowledged.sends, { passId: "pass-2", at: 30, runId: null }],
     };
-    assert.deepEqual(
-      await store.write(await revision(store, acknowledged), retry),
-      APPLIED,
+    assert.equal(
+      (await store.write(await revision(store, acknowledged), retry)).ok,
+      false,
     );
     const received = {
-      ...retry,
+      ...acknowledged,
       canonical: run,
       receipt,
     };
     assert.deepEqual(
-      await store.write(await revision(store, retry), received),
+      await store.write(await revision(store, acknowledged), received),
       APPLIED,
     );
     const expected = await revision(store, received);

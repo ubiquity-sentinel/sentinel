@@ -11,6 +11,7 @@ import type {
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
   PrivateGateGitV1,
+  PrivateGateListedRunV1,
   PrivateGatePlanV1,
   PrivateGateReceiptV1,
   PrivateGateRemoteV1,
@@ -32,6 +33,11 @@ import {
 
 type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1];
 type GateResult = Extract<PrivateGateDecisionV1, { kind: "passed" | "failed" }>;
+
+interface ObservedRuns {
+  canonical: PrivateGateRunV1 | null;
+  duplicates: readonly number[];
+}
 
 interface SavedRequest {
   revision: GitSha;
@@ -139,21 +145,53 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       };
     }
 
-    const listed = await remote.listRuns(request);
-    if (!listed.ok) return waiting(listed.error.detail);
-    const runs = orderRuns(listed.value, saved.value);
-    if (runs === null) {
-      return waiting("private gate run listing contradicts saved state");
-    }
-    if (runs.length === 0) {
-      return mode === "advance"
+    const runs = await this.readRuns(saved.value);
+    if (!runs.ok) return waiting(runs.error.detail);
+    const { canonical, duplicates } = runs.value;
+    if (canonical === null) {
+      return mode === "advance" && duplicates.length === 0
         ? await this.send(subject, saved, plan.value)
-        : waiting("private gate run is absent");
+        : waiting("private gate exact run is absent");
     }
     if (saved.value.sends.length === 0) {
       return waiting("private gate run has no dispatch intent");
     }
-    return await this.observe(subject, mode, saved, runs);
+    return await this.observe(subject, mode, saved, canonical, duplicates);
+  }
+
+  private async readRuns(
+    state: PrivateGateStateV1,
+  ): Promise<PortResultV1<ObservedRuns>> {
+    const { remote } = this.deps;
+    const ids = new Set(
+      state.sends.map((send) => send.runId).filter(isGateNumber),
+    );
+    const [listed, acknowledged] = await Promise.all([
+      remote.listRuns(state.request),
+      Promise.all([...ids].map(async (id) => {
+        const run = await remote.readRun(state.request, id);
+        if (run.ok && run.value.id !== id) {
+          return portError(
+            "conflict",
+            "private gate acknowledgement identity mismatch",
+          );
+        }
+        return run;
+      })),
+    ]);
+    const known: PrivateGateRunV1[] = [];
+    for (const run of acknowledged) {
+      if (!run.ok) return run;
+      known.push(run.value);
+    }
+    if (!listed.ok) return listed;
+    const ordered = orderRuns(listed.value, known, state.canonical);
+    return ordered === null
+      ? portError(
+        "conflict",
+        "private gate run listing contradicts saved state",
+      )
+      : portOk(ordered);
   }
 
   private async send(
@@ -165,7 +203,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const { value, revision } = saved;
     const last = value.sends.at(-1);
     if (
-      value.sends.some((send) => send.passId === pass.id) ||
+      value.sends.some((send) =>
+        send.passId === pass.id || send.runId !== null
+      ) ||
       (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS)
     ) return waiting("private gate dispatch is settling");
 
@@ -188,7 +228,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       sends: [...value.sends, intent],
     });
     if (!admitted.ok) return waiting(admitted.error.detail);
-    const dispatched = await remote.dispatch(value.request, async () => {
+    const discovered: { runs?: ObservedRuns } = {};
+    const ownsIntent = async () => {
       const current = await this.deps.store.read(value.request.key);
       if (!current.ok) return current;
       if (
@@ -198,12 +239,43 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ) {
         return portError("conflict", "private gate dispatch intent changed");
       }
+      return portOk(undefined);
+    };
+    const dispatched = await remote.dispatch(value.request, async () => {
+      const owner = await ownsIntent();
+      if (!owner.ok) return owner;
       const fresh = await validate(subject);
       if (!fresh.ok) return fresh;
+      if (last !== undefined) {
+        const latest = await this.readRuns(admitted.value.value);
+        if (!latest.ok) return latest;
+        // A response to an earlier POST may settle while the list is in flight.
+        const current = await ownsIntent();
+        if (!current.ok) return current;
+        if (
+          latest.value.canonical !== null || latest.value.duplicates.length > 0
+        ) {
+          discovered.runs = latest.value;
+          return portError(
+            "conflict",
+            "private gate run appeared before retry",
+          );
+        }
+      }
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");
     }, plan.defaultTip);
+    if (discovered.runs?.canonical != null) {
+      const { canonical, duplicates } = discovered.runs;
+      return this.observe(
+        subject,
+        "advance",
+        admitted.value,
+        canonical,
+        duplicates,
+      );
+    }
     if (!dispatched.ok || !isGateNumber(dispatched.value)) {
       return waiting(
         dispatched.ok
@@ -268,11 +340,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: Mode,
     saved: SavedRequest,
-    runs: readonly PrivateGateRunV1[],
+    canonical: PrivateGateRunV1,
+    duplicates: readonly number[],
   ): Promise<PrivateGateDecisionV1> {
     const { validate, remote, store } = this.deps;
     const { value } = saved;
-    const [canonical, ...otherRuns] = runs;
     const matchesRun = sameGateValue(canonical, value.canonical);
     const knownReceipt = matchesRun ? value.receipt : null;
     const result = await remote.verify(value.request, canonical);
@@ -307,7 +379,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       duplicates: [
         ...new Set([
           ...value.duplicates,
-          ...otherRuns.map((run) => run.id),
+          ...duplicates,
         ]),
       ].filter((id) => id !== canonical.id).sort((a, b) => a - b),
       receipt: terminal ?? knownReceipt,
@@ -481,25 +553,55 @@ function matchesPlan(
 
 /** GitHub's workflow run number advances on creation and is stable on rerun. */
 function orderRuns(
-  listed: readonly PrivateGateRunV1[],
-  state: PrivateGateStateV1,
-): PrivateGateRunV1[] | null {
-  if (!Array.isArray(listed) || !listed.every(isGateRun)) return null;
-  const known = new Map(listed.map((run) => [run.id, run]));
+  listed: readonly PrivateGateListedRunV1[],
+  acknowledged: readonly PrivateGateRunV1[],
+  prior: PrivateGateRunV1 | null,
+): ObservedRuns | null {
   if (
-    known.size !== listed.length ||
-    new Set(listed.map((run) => run.runNumber)).size !== listed.length
-  ) return null;
-  // A dispatch acknowledgement records cost attribution. Only an observed
-  // canonical run can make absence from a complete listing contradictory.
-  if (state.canonical !== null) {
-    const prior = known.get(state.canonical.id);
+    !Array.isArray(listed) || !listed.every(isGateRun) ||
+    !acknowledged.every(isGateRun)
+  ) {
+    return null;
+  }
+  const known = new Map<number, PrivateGateListedRunV1>(
+    listed.map((run) => [run.id, run]),
+  );
+  if (known.size !== listed.length) return null;
+  for (const run of acknowledged) {
+    const fromList = known.get(run.id);
     if (
-      prior === undefined || prior.runNumber !== state.canonical.runNumber ||
-      prior.attempt < state.canonical.attempt
+      fromList?.differentCommit ||
+      (fromList && fromList.runNumber !== run.runNumber)
+    ) {
+      return null;
+    }
+    if (fromList === undefined || fromList.attempt < run.attempt) {
+      known.set(run.id, run);
+    }
+  }
+  if (
+    new Set([...known.values()].map((run) => run.runNumber)).size !== known.size
+  ) {
+    return null;
+  }
+  if (prior !== null) {
+    const seen = known.get(prior.id);
+    if (
+      seen === undefined || seen.differentCommit ||
+      seen.runNumber !== prior.runNumber || seen.attempt < prior.attempt
     ) return null;
   }
-  return [...listed].sort((a, b) => a.runNumber - b.runNumber);
+  const exact = [...known.values()]
+    .filter((run) => !run.differentCommit)
+    .sort((a, b) => a.runNumber - b.runNumber)[0];
+  return {
+    canonical: exact === undefined ? null : {
+      id: exact.id,
+      runNumber: exact.runNumber,
+      attempt: exact.attempt,
+    },
+    duplicates: [...known.keys()].filter((id) => id !== exact?.id),
+  };
 }
 
 function terminalReceipt(

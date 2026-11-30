@@ -135,7 +135,28 @@ export function createPrivateGateRestV1(
           ) gateFailure("run_mismatch");
           ids.add(run.identity.id);
         }
-        return portOk(runs.map((run) => run.identity));
+        return portOk(
+          runs.map((run) =>
+            run.commit === request.commit
+              ? run.identity
+              : { ...run.identity, differentCommit: true as const }
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async readRun(request, id) {
+      try {
+        if (!gatePositiveId(id)) gateFailure("run_mismatch");
+        const { gate } = await openRequest(request);
+        const { identity } = parseNativeGateRun(
+          await gate.json(`/actions/runs/${id}`),
+          request,
+        );
+        if (identity.id !== id) gateFailure("run_mismatch");
+        return portOk(identity);
       } catch (error) {
         return portFailure(error);
       }

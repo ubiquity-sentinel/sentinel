@@ -193,6 +193,7 @@ export function gateInstant(value: unknown): number | null {
 export interface NativePrivateGateRun {
   identity: PrivateGateRunV1;
   createdAt: number;
+  commit: GitSha;
   status: unknown;
   conclusion: unknown;
 }
@@ -224,6 +225,7 @@ export function parseNativeGateRun(
       attempt: row.run_attempt,
     },
     createdAt,
+    commit: row.head_sha,
     status: row.status,
     conclusion: row.conclusion,
   };
