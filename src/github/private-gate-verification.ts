@@ -68,6 +68,34 @@ type JobsResult =
   | { jobs: PrivateGateJobV1[] }
   | { reason: "never_started" | "job_unproven" };
 
+const EXECUTED_STEP_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "neutral",
+  "cancelled",
+  "timed_out",
+  "action_required",
+]);
+
+export function hasExecutedGateStep(job: Record<string, unknown>): boolean {
+  const start = gateInstant(job.started_at);
+  const end = gateInstant(job.completed_at);
+  if (
+    start === null || end === null || end < start || !Array.isArray(job.steps)
+  ) {
+    return false;
+  }
+  return job.steps.some((raw) => {
+    const step = gateObject(raw);
+    const began = gateInstant(step.started_at);
+    const completed = gateInstant(step.completed_at);
+    return step.status === "completed" && typeof step.conclusion === "string" &&
+      EXECUTED_STEP_CONCLUSIONS.has(step.conclusion) &&
+      began !== null && completed !== null && start <= began &&
+      began <= completed && completed <= end;
+  });
+}
+
 function verifyJobs(
   rows: unknown[],
   request: PrivateGateRequestV1,
@@ -96,14 +124,7 @@ function verifyJobs(
       job.conclusion === "failure" && job.steps.length === 0 &&
       (job.runner_id === null || job.runner_id === 0)
     ) return { reason: "never_started" };
-    const start = gateInstant(job.started_at);
-    const end = gateInstant(job.completed_at);
-    if (
-      !gatePositiveId(job.runner_id) || start === null || end === null ||
-      end < start || !job.steps.some((step) =>
-        gateInstant(gateObject(step).started_at) !== null
-      )
-    ) {
+    if (!gatePositiveId(job.runner_id) || !hasExecutedGateStep(job)) {
       return { reason: "job_unproven" };
     }
     jobs.push({

@@ -126,6 +126,8 @@ function jobWire(
     completed_at: COMPLETED,
     steps: [{
       name: "Run tests",
+      status: "completed",
+      conclusion: "success",
       started_at: STARTED,
       completed_at: COMPLETED,
     }],
@@ -543,6 +545,49 @@ Deno.test("private gate waits for pending, incomplete, skipped, cancelled, timed
       JSON.stringify(jobs),
     );
     assert(!calls.some(({ url }) => url.pathname.endsWith("/logs")));
+  }
+});
+
+Deno.test("private gate requires a completed executed step within each runner job interval", async (t) => {
+  const exact = await request();
+  const step = {
+    name: "Run tests",
+    status: "completed",
+    conclusion: "success",
+    started_at: STARTED,
+    completed_at: COMPLETED,
+  };
+  for (
+    const [label, invalid] of [
+      ["skipped despite timestamps", { ...step, conclusion: "skipped" }],
+      ["still in progress", { ...step, status: "in_progress" }],
+      ["missing conclusion", { ...step, conclusion: null }],
+      ["before job start", { ...step, started_at: "2026-01-01T11:59:59Z" }],
+      ["after job end", { ...step, completed_at: "2026-01-01T12:01:01Z" }],
+      ["backwards timestamps", {
+        ...step,
+        started_at: COMPLETED,
+        completed_at: STARTED,
+      }],
+    ] as const
+  ) {
+    await t.step(label, async () => {
+      const { remote } = fixture(exact, ({ url }) => {
+        if (url.pathname === GATE_SCOPE + ATTEMPT + "/jobs") {
+          return json({
+            total_count: 2,
+            jobs: [
+              jobWire(exact.ref),
+              jobWire(exact.ref, 12, "test", { steps: [invalid] }),
+            ],
+          });
+        }
+      });
+      assert.deepEqual(await remote.verify(exact, RUN), {
+        kind: "waiting",
+        reason: "job_unproven",
+      });
+    });
   }
 });
 
