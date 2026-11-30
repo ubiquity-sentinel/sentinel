@@ -744,6 +744,53 @@ Deno.test("a failed merge reconcile read emits one closed delivery event and kee
   }
 });
 
+Deno.test("review first: delivery awaits a missing dependent CI job before calling merge", async () => {
+  const rig = await reviewFirstRig("review-first-expected-check");
+  try {
+    // GitHub reports a dependent job only when that job is ready to run.
+    const baseChecks: SuitedCheckV1[] = [
+      { ...check("validate", rig.base, "success"), suite: 41 },
+      { ...check("verify-artifact", rig.base, "success"), suite: 41 },
+    ];
+    rig.checks.set(rig.base, baseChecks);
+    const visible = check("validate", rig.head, "success");
+    rig.checks.set(rig.head, [visible]);
+
+    await rig.runPass();
+
+    const waiting = await rig.snapshot();
+    const record = waiting.work.find(({ id }) => id === rig.taskId)!;
+    assert.equal(rig.starts.length, 1);
+    assert.equal(rig.comments.size, 1);
+    assert.equal(
+      rig.github.candidatePullRequests.get(record.target.pr!)?.state,
+      "open",
+    );
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(record.nextStep, "delivery");
+    assert.equal(record.wait?.reason, "ci_pending");
+    assert.equal(record.intent, null);
+
+    rig.checks.set(rig.head, [
+      visible,
+      check("verify-artifact", rig.head, "success"),
+    ]);
+    await rig.elapsed();
+
+    assert.equal(
+      rig.github.calls.filter((effect) => effect === "merge").length,
+      1,
+    );
+    assert.equal(rig.starts.length, 1);
+    assert.deepEqual(
+      chargedReviews(await rig.snapshot()),
+      chargedReviews(waiting),
+    );
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 Deno.test("review first: a lost App COMMENT readback resumes the same exact verdict without a charge", async () => {
   const rig = await reviewFirstRig("review-first-comment-readback");
   try {
