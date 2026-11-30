@@ -31,6 +31,18 @@ export function issueCandidateEvidenceOverCapacity(
     hasReviewFirstMarker(record);
 }
 
+/** Reserve space for both preservation and its acknowledged review hold. */
+export function issueCandidateStartEvidenceOverCapacity(
+  record: WorkRecordV1,
+  now: number,
+): boolean {
+  return issueCandidateEvidenceOverCapacity(holdIssueCandidate({
+    ...record,
+    intent: null,
+    evidence: issueCandidateHoldEvidence(record, true),
+  }, now));
+}
+
 function hasV2Mode(record: WorkRecordV1): boolean {
   return record.evidence.some((e) =>
     e.kind === "review_receipt" && e.ref === MODE_V2
@@ -94,6 +106,18 @@ export function candidateHoldReason(
     : "manual";
 }
 
+function issueCandidateHoldEvidence(
+  record: WorkRecordV1,
+  preserving: boolean,
+): WorkRecordV1["evidence"] {
+  const prior = preserving ? clearIssueCandidateMode(record) : record;
+  return prior.evidence.filter((e) =>
+    e.kind !== "review_receipt" ||
+    (!e.ref.startsWith(PENDING) &&
+      (!preserving || e.ref !== REVIEW_FIRST_MIGRATED_REF))
+  );
+}
+
 export function holdIssueCandidate(
   record: WorkRecordV1,
   now: number,
@@ -108,12 +132,7 @@ export function holdIssueCandidate(
       ),
     ]
     : [hasV2Mode(record) ? MODE_V2 : MODE, REVIEW_FIRST_MIGRATED_REF];
-  const prior = preserving ? clearIssueCandidateMode(record) : record;
-  const evidence = prior.evidence.filter((e) =>
-    e.kind !== "review_receipt" ||
-    (!e.ref.startsWith(PENDING) &&
-      (!preserving || e.ref !== REVIEW_FIRST_MIGRATED_REF))
-  );
+  const evidence = issueCandidateHoldEvidence(record, preserving);
   for (const ref of refs) {
     if (!evidence.some((e) => e.kind === "review_receipt" && e.ref === ref)) {
       evidence.push({ kind: "review_receipt", ref });

@@ -10,6 +10,7 @@ import {
   holdIssueCandidate,
   isIssueCandidateHeld,
   isIssueCandidateMode,
+  issueCandidateStartEvidenceOverCapacity,
   issueReviewFirstEnabled,
 } from "./issue-candidate-markers.ts";
 import { routeExistingPr } from "./loop-existing-pr.ts";
@@ -80,6 +81,7 @@ import {
 } from "./loop-carried-delivery.ts";
 import { legacyFinalRoundOpen } from "./review-round-cap.ts";
 import { persistTransition, persistWork } from "./loop-state.ts";
+import { candidateEvidenceCapacityDeferral } from "./loop-types.ts";
 import type {
   CarryV1,
   LoopContextV1,
@@ -381,6 +383,15 @@ export async function executeImplementationStep(
 ): Promise<StepResultV1> {
   if (deps.externalImplementations === true) {
     return MATRIX_IMPLEMENTATION_DEFERRED;
+  }
+  // A serial receipt has no matrix artifact to replay. Project preservation's
+  // marker replacement and eventual review hold before reserving a start.
+  if (
+    record.source.kind === "issue" &&
+    (issueReviewFirstEnabled(deps) || isIssueCandidateHeld(record)) &&
+    issueCandidateStartEvidenceOverCapacity(record, deps.clock.now())
+  ) {
+    return candidateEvidenceCapacityDeferral(record);
   }
   const prepared = await prepareImplementationStart(
     deps,

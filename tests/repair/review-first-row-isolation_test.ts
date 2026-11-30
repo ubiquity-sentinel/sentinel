@@ -23,6 +23,7 @@ import {
 } from "../../src/repair/issue-candidate-markers.ts";
 import {
   candidateBranch,
+  candidatePreservationRef,
   implementationIntentKey,
 } from "../../src/repair/keys.ts";
 import { runRepairCycle } from "../../src/repair/loop-cycle.ts";
@@ -36,6 +37,7 @@ import {
   existingPrLifecycleRig,
   seedFreshTakeoverIssue,
 } from "./existing-pr-lifecycle-fixtures.ts";
+import { FakeModel } from "./helpers.ts";
 import { seededSnapshot } from "./loop-rig.ts";
 import {
   BRANCH,
@@ -278,6 +280,165 @@ Deno.test("review-first isolation defers a malformed journal in pre-ranking char
     ),
     JSON.stringify(deferrals),
   );
+});
+
+async function serialRig(evidence: WorkRecordV1["evidence"]) {
+  const rig = await setup({ ...UNPUBLISHED, preserve: false });
+  const record = parseWorkRecordV1({
+    ...rig.record,
+    target: {
+      base: SHA1,
+      branch: BRANCH,
+      head: null,
+      pr: null,
+      checkpoint: null,
+    },
+    counters: { attempts: 0, retries: 0, reviewRounds: 0 },
+    classification: { severity: "P3", priority: 2 },
+    evidence,
+    stepInputs: STAMP,
+  });
+  const model = new FakeModel({ head: SHA3, changedPaths: ["src/fix.ts"] });
+  rig.deps.model = model;
+  rig.state.repair = parseRepairStateSnapshotV1(seededSnapshot([record]));
+  const admissions: string[] = [], settlements: string[] = [];
+  const reserve = rig.deps.budget.reserveModelStart.bind(rig.deps.budget);
+  const settle = rig.deps.budget.settleModelStart.bind(rig.deps.budget);
+  rig.deps.budget.reserveModelStart = (request) => {
+    admissions.push(request.taskId);
+    return reserve(request);
+  };
+  rig.deps.budget.settleModelStart = (request) => {
+    settlements.push(request.id);
+    return settle(request);
+  };
+  return { ...rig, record, model, admissions, settlements };
+}
+
+Deno.test("review-first serial isolation checks evidence before reserving across two passes", async () => {
+  const rig = await serialRig(historicalEvidence(CAPACITY - 1));
+  const rows = seedPeer(rig, rig.record);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { result, deferrals } = await pass(rig);
+    assert.equal(result.status, "step_limit", JSON.stringify(result));
+    assert.deepEqual(rows.current(), rig.record);
+    assert.deepEqual(rows.current()?.evidence, rig.record.evidence);
+    assert.equal(rig.admissions.includes(rig.record.id), false);
+    assert.equal(
+      rig.model.requests.some(({ taskId }) => taskId === rig.record.id),
+      false,
+    );
+    assert.equal(
+      rig.state.repair!.reservations.some(({ taskId }) =>
+        taskId === rig.record.id
+      ),
+      false,
+    );
+    assert.ok(
+      deferrals.some((line) =>
+        line?.recordId === rig.record.id &&
+        line.reason === "review_first_evidence_capacity"
+      ),
+      JSON.stringify(deferrals),
+    );
+  }
+  assert.equal(rows.peer()?.target.branch, rows.peerBranch);
+  assert.equal(rows.peer()?.target.head, SHA3);
+  assert.equal(rig.model.requests.length, 1);
+  assert.deepEqual(rig.admissions, [rows.peer()!.id]);
+});
+
+Deno.test("review-first serial exact fit preserves and holds the produced head once", async (t) => {
+  const pending = {
+    kind: "review_receipt" as const,
+    ref:
+      `artifact:issue-review-first/v1/preserving/${SHA1}/${SHA3}/${PRODUCER}`,
+  };
+  for (
+    const [name, markers] of [
+      ["no existing markers", []],
+      ["deduplicated migration marker", [MIGRATED]],
+      ["replaced duplicate migration markers", [MIGRATED, MIGRATED]],
+      ["replaced preservation marker", [pending]],
+      ["both existing markers", [MIGRATED, pending]],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const history = historicalEvidence(CAPACITY - 2);
+      const rig = await serialRig([...history, ...markers]);
+      rig.github.preserveCandidate = (request) => {
+        rig.github.preservationRequests.push(structuredClone(request));
+        return Promise.resolve(portOk(undefined));
+      };
+      const started = await pass(rig);
+      assert.equal(
+        started.result.status,
+        "step_limit",
+        JSON.stringify(started.result),
+      );
+      assert.equal(rig.model.requests.length, 1);
+      assert.deepEqual(rig.admissions, [rig.record.id]);
+      const producing = rig.state.repair!.reservations[0]!;
+      assert.equal(rig.state.repair!.reservations.length, 1);
+      assert.equal(producing.taskId, rig.record.id);
+      assert.equal(producing.outcome, "submitted");
+      assert.deepEqual(rig.settlements, [producing.id]);
+      const preserving = rig.current();
+      assert.equal(preserving.target.head, SHA3);
+      assert.equal(preserving.intent?.kind, "candidate_preservation");
+      assert.equal(preserving.intent?.requestId, producing.id);
+      assert.equal(
+        preserving.intent?.key,
+        implementationIntentKey(producing.id),
+      );
+      assert.deepEqual(preserving.evidence.slice(0, history.length), history);
+      assert.equal(preserving.evidence.length, CAPACITY - 1);
+      assert.equal(rig.github.preservationRequests.length, 0);
+
+      const preserved = await pass(rig);
+      assert.equal(
+        preserved.result.status,
+        "step_limit",
+        JSON.stringify(preserved.result),
+      );
+      const held = rig.current();
+      assert.equal(held.intent, null);
+      assert.equal(held.target.head, SHA3);
+      assert.ok(isIssueCandidateMode(held));
+      assert.equal(held.wait?.reason, "manual");
+      assert.equal(held.wait?.until, null);
+      assert.deepEqual(held.evidence.slice(0, history.length), history);
+      assert.equal(held.evidence.length, CAPACITY);
+      assert.equal(
+        held.evidence.filter(({ ref }) => ref === MIGRATED.ref).length,
+        1,
+      );
+      assert.deepEqual(held.target.candidateState?.preserved, {
+        operationKey: implementationIntentKey(producing.id),
+        base: SHA1,
+        head: SHA3,
+        ref: await candidatePreservationRef(
+          rig.record.repository,
+          rig.record.id,
+          implementationIntentKey(producing.id),
+        ),
+      });
+      assert.equal(held.target.candidateState?.publishedHead, null);
+      assert.equal(rig.github.preservationRequests.length, 1);
+      assert.deepEqual(
+        rig.github.preservationRequests[0]!.candidate,
+        held.target.candidateState?.preserved,
+      );
+      assert.equal(rig.model.requests.length, 1);
+      assert.deepEqual(rig.admissions, [rig.record.id]);
+      assert.deepEqual(rig.settlements, [producing.id]);
+      assert.deepEqual(rig.state.repair!.reservations, [producing]);
+      assert.equal(
+        rig.github.calls.some((call) => call.startsWith("push")),
+        false,
+      );
+    });
+  }
 });
 
 Deno.test("review-first isolation checks the eventual hold before starting preservation", async () => {
