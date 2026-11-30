@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { portOk, type ReviewSubmissionV1 } from "../../src/contracts/ports.ts";
+import { applyHostedRetirements } from "../../ops/hosted-autonomy-closures.ts";
+import { applyRetiredPullClosures } from "../../ops/hosted-autonomy-retired-pulls.ts";
+import {
+  portError,
+  portOk,
+  type ReviewObservationRequestV1,
+  type ReviewSubmissionV1,
+} from "../../src/contracts/ports.ts";
 import { BaseTaskReviewService } from "../../src/github/base-review-service.ts";
 import type { BaseReviewCommentV1 } from "../../src/github/base-review-comments.ts";
 import { GitHubCodexReviewTransport } from "../../src/github/codex-review-transport.ts";
@@ -88,57 +95,266 @@ function checkoutFixture(now: () => number) {
   return { checkout, session };
 }
 
+function ordinaryTransport(
+  rig: Awaited<ReturnType<typeof ciFirstRig>>["rig"],
+  store: DurableReviewStore,
+  beforeReviews?: () => void,
+) {
+  const { checkout, session } = checkoutFixture(() => rig.clock.now());
+  const http: HttpTransportV1 = (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === `/repos/${REPO.owner}/${REPO.name}/pulls/7`) {
+      return Promise.resolve(jsonResponse(
+        200,
+        pullWire({
+          number: 7,
+          head: { ref: BRANCH, sha: SHA3 },
+          base: { ref: "development", sha: SHA1 },
+        }),
+      ));
+    }
+    if (path.endsWith("/pulls/7/comments")) {
+      return Promise.resolve(jsonResponse(200, []));
+    }
+    if (request.method === "GET" && path.endsWith("/pulls/7/reviews")) {
+      beforeReviews?.();
+    }
+    return store.handle(request);
+  };
+  const options = { repository: REPO, clock: rig.clock, apiBaseUrl: API, http };
+  const { client } = makePort(options);
+  const transport = new GitHubCodexReviewTransport({
+    ...checkout,
+    client,
+    repository: REPO,
+    publisher: REVIEWER,
+    clock: rig.clock,
+    ownerRunId: "fixture-checkout-accounting",
+  });
+  const { port } = makePort({ ...options, review: transport });
+  let requests = 0;
+  rig.github.requestReview = (request) => {
+    requests++;
+    return port.requestReview(request as ReviewSubmissionV1);
+  };
+  rig.github.observeReview = (request) =>
+    port.observeReview(request as ReviewObservationRequestV1);
+  return { checkout, session, transport, requests: () => requests };
+}
+
+for (const preLease of [false, true]) {
+  Deno.test(`review checkout accounting: a busy retry retains the reservation for an earlier native start ${preLease ? "with" : "without"} a pre-admission lease`, async () => {
+    const { rig, record } = await ciFirstRig("review-checkout-reused-start", {
+      checks: {},
+    });
+    const store = new DurableReviewStore();
+    const first = ordinaryTransport(rig, store);
+    const drain = (transport: GitHubCodexReviewTransport) =>
+      transport.drain({
+        deadline: rig.clock.now() + 25 * 60_000,
+        interrupt: false,
+      });
+    try {
+      const write = rig.store.writeRepair.bind(rig.store);
+      rig.store.writeRepair = (next, head) => {
+        if (reviewCharges(next)[0]?.outcome === "submitted") {
+          return Promise.resolve(portError("unavailable", "lost charge write"));
+        }
+        return write(next, head);
+      };
+      const firstOutcome = await rig.run();
+      rig.store.writeRepair = write;
+      await drain(first.transport);
+      assert.equal(firstOutcome.status, "state_error");
+      assert.equal(first.session.turnStarts(), 1);
+      assert.equal(first.session.closed, 1);
+      assert.equal(store.creates, 1);
+      assert.equal(store.submits, 1, "the earlier native verdict was durable");
+
+      const saved = await rig.store.readRepair();
+      assert.ok(saved.ok && saved.value.status === "found");
+      const { snapshot, head } = saved.value;
+      const [charge] = reviewCharges(snapshot);
+      assert.equal(charge?.outcome, "reserved");
+      assert.equal(taskRecord(snapshot).intent?.requestId, charge.id);
+
+      const now = rig.clock.now();
+      const retired = applyHostedRetirements(
+        snapshot,
+        head,
+        [{ id: record.id, issueNumber: 1 }],
+        now,
+      );
+      const retiredWrite = await write(retired, head);
+      assert.ok(retiredWrite.ok && retiredWrite.value.status === "applied");
+      const reopened = applyRetiredPullClosures(
+        retired,
+        retiredWrite.value.head,
+        new Map([[record.id, "reopened"]]),
+        now,
+      );
+      const reopenedWrite = await write(reopened, retiredWrite.value.head);
+      assert.ok(reopenedWrite.ok && reopenedWrite.value.status === "applied");
+      assert.equal(taskRecord(reopened).intent, null);
+      assert.equal(taskRecord(reopened).counters.reviewRounds, 0);
+
+      const busy = ordinaryTransport(rig, store);
+      if (preLease) {
+        Object.assign(rig.github, {
+          tryAcquireOrdinaryReviewCheckout: busy.checkout.acquireOrdinary,
+        });
+      }
+      const lease = busy.checkout.acquireCandidate();
+      assert.ok(lease);
+      try {
+        const outcome = await rig.run();
+        assert.notEqual(outcome.status, "state_error", JSON.stringify(outcome));
+        if (preLease) {
+          const untouched = await rig.snapshot();
+          assert.deepEqual(reviewCharges(untouched), [charge]);
+          assert.equal(taskRecord(untouched).intent, null);
+          assert.equal(busy.requests(), 0);
+          lease();
+          const afterRelease = await rig.run();
+          assert.notEqual(
+            afterRelease.status,
+            "state_error",
+            JSON.stringify(afterRelease),
+          );
+        }
+        assert.equal(
+          busy.requests(),
+          0,
+          "duplicates only observe the earlier review",
+        );
+        assert.equal(busy.session.turnStarts(), 0);
+        assert.equal(store.creates, 1);
+        const recovered = await rig.snapshot();
+        const charges = reviewCharges(recovered);
+        assert.deepEqual(charges.map(({ id }) => id), [charge.id]);
+        assert.equal(charges[0].outcome, "ambiguous");
+        assert.equal(recovered.reviews.length, 1);
+        assert.equal(recovered.reviews[0].outcome, "completed");
+        assert.equal(recovered.reviews[0].pullRequest.head, SHA3);
+      } finally {
+        lease();
+        await drain(busy.transport);
+      }
+    } finally {
+      await drain(first.transport);
+      await rig.ctx.cleanup();
+    }
+  });
+}
+
+Deno.test("review checkout accounting: cold repair completes a written refund and reaches a peer", async () => {
+  const { rig, record } = await ciFirstRig("review-checkout-cold-refund", {
+    checks: {},
+  });
+  try {
+    const write = rig.store.writeRepair.bind(rig.store);
+    let advanced = false;
+    let cleanupRefused = false;
+    rig.store.writeRepair = async (next, head) => {
+      const [review] = reviewCharges(next);
+      if (
+        review?.outcome === "confirmed_not_submitted" &&
+        taskRecord(next).intent === null
+      ) {
+        cleanupRefused = true;
+        return portError("unavailable", "interrupted refund cleanup");
+      }
+      const written = await write(next, head);
+      if (!advanced && review?.outcome === "reserved") {
+        advanced = true;
+        rig.clock.advance(61 * 60_000);
+      }
+      return written;
+    };
+    const interrupted = await rig.run();
+    rig.store.writeRepair = write;
+    assert.equal(
+      interrupted.status,
+      "state_error",
+      JSON.stringify(interrupted),
+    );
+    assert.equal(cleanupRefused, true);
+    assert.ok(!rig.github.calls.includes("requestReview"));
+
+    const saved = await rig.store.readRepair();
+    assert.ok(saved.ok && saved.value.status === "found");
+    const { snapshot, head } = saved.value;
+    const [refund] = reviewCharges(snapshot);
+    assert.equal(refund?.outcome, "confirmed_not_submitted");
+    assert.equal(taskRecord(snapshot).intent?.requestId, refund.id);
+    assert.equal(taskRecord(snapshot).counters.reviewRounds, 0);
+
+    const now = rig.clock.now();
+    const peer = workRecord("issue-62", {
+      repository: record.repository,
+      source: { kind: "issue", id: "62", revision: record.target.base },
+      related: { incidentId: null, issueNumber: 62 },
+      target: {
+        base: record.target.base,
+        branch: null,
+        checkpoint: null,
+        head: null,
+        pr: null,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const written = await write({
+      ...snapshot,
+      stateHead: head,
+      sequence: snapshot.sequence + 1,
+      updatedAt: now,
+      work: [...snapshot.work, peer],
+    }, head);
+    assert.ok(written.ok && written.value.status === "applied");
+
+    const coldOutcome = await rig.run();
+    assert.notEqual(
+      coldOutcome.status,
+      "state_error",
+      JSON.stringify(coldOutcome),
+    );
+    const recovered = await rig.snapshot();
+    assert.deepEqual(reviewCharges(recovered), [refund]);
+    assert.equal(taskRecord(recovered).intent, null);
+    assert.equal(taskRecord(recovered).counters.reviewRounds, 1);
+    assert.ok(taskRecord(recovered, peer.id).target.branch, "peer progressed");
+    assert.ok(
+      rig.github.reviewRequestIdentities.every((request) =>
+        request.prNumber !== record.target.pr
+      ),
+    );
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 for (const contention of ["capture", "after capture"] as const) {
   Deno.test(`review checkout accounting: ordinary PR contention at ${contention}`, async () => {
     const { rig } = await ciFirstRig("review-checkout-accounting", {
       checks: {},
     });
-    const { checkout, session } = checkoutFixture(() => rig.clock.now());
     const store = new DurableReviewStore();
+    let raced = false;
+    const { checkout, session, transport } = ordinaryTransport(
+      rig,
+      store,
+      () => {
+        if (contention === "after capture" && !raced) {
+          raced = true;
+          lease = checkout.acquireCandidate();
+        }
+      },
+    );
     let lease: (() => void) | null = contention === "capture"
       ? checkout.acquireCandidate()
       : null;
-    let raced = false;
     if (contention === "capture") assert.ok(lease);
-    const http: HttpTransportV1 = (request) => {
-      const path = new URL(request.url).pathname;
-      if (path === `/repos/${REPO.owner}/${REPO.name}/pulls/7`) {
-        return Promise.resolve(jsonResponse(
-          200,
-          pullWire({
-            number: 7,
-            head: { ref: BRANCH, sha: SHA3 },
-            base: { ref: "development", sha: SHA1 },
-          }),
-        ));
-      }
-      if (
-        contention === "after capture" && !raced && request.method === "GET" &&
-        path.endsWith("/pulls/7/reviews")
-      ) {
-        raced = true;
-        lease = checkout.acquireCandidate();
-      }
-      return store.handle(request);
-    };
-    const options = {
-      repository: REPO,
-      clock: rig.clock,
-      apiBaseUrl: API,
-      http,
-    };
-    const { client } = makePort(options);
-    const transport = new GitHubCodexReviewTransport({
-      ...checkout,
-      client,
-      repository: REPO,
-      publisher: REVIEWER,
-      clock: rig.clock,
-      ownerRunId: "fixture-checkout-accounting",
-    });
-    const { port } = makePort({ ...options, review: transport });
-    rig.github.requestReview = (request) =>
-      port.requestReview(request as ReviewSubmissionV1);
     try {
       await rig.run();
       const snapshot = await rig.snapshot();
@@ -182,7 +398,52 @@ for (const contention of ["capture", "after capture"] as const) {
   });
 }
 
-Deno.test("review checkout accounting: base-only contention refunds the unstarted review and retains the original hold", async () => {
+Deno.test("review checkout accounting: an occupied ordinary checkout writes no reservation or intent before admission", async () => {
+  const { rig, record } = await ciFirstRig("review-checkout-before-admission", {
+    checks: {},
+  });
+  const store = new DurableReviewStore();
+  const { checkout, session, transport } = ordinaryTransport(rig, store);
+  Object.assign(rig.github, {
+    tryAcquireOrdinaryReviewCheckout: checkout.acquireOrdinary,
+  });
+  const lease = checkout.acquireCandidate();
+  assert.ok(lease);
+  try {
+    const result = await rig.run();
+    assert.notEqual(result.status, "state_error", JSON.stringify(result));
+    const busy = await rig.snapshot();
+    assert.deepEqual(reviewCharges(busy), []);
+    assert.deepEqual(taskRecord(busy), record);
+    assert.equal(store.creates, 0);
+    assert.equal(session.turnStarts(), 0);
+
+    lease();
+    await rig.run();
+    assert.equal(reviewCharges(await rig.snapshot())[0]?.outcome, "submitted");
+    assert.equal(store.creates, 1);
+    assert.equal(session.turnStarts(), 1);
+  } finally {
+    lease();
+    await transport.drain({
+      deadline: rig.clock.now() + 25 * 60_000,
+      interrupt: true,
+    });
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test(
+  "review checkout accounting: base-only contention refunds the unstarted review and retains the original hold",
+  () => assertBaseOnlyContention(false),
+);
+
+Deno.test(
+  "review checkout accounting: base-only contention writes no reservation or review intent before admission and retains the original hold",
+  () => assertBaseOnlyContention(true),
+);
+
+async function assertBaseOnlyContention(preLease: boolean) {
   const github = new RelationsFakeGithub({ baseSha: SHA1 });
   const rig = makeMemoryRig(github);
   const issue = issueRecord(31, {
@@ -253,6 +514,11 @@ Deno.test("review checkout accounting: base-only contention refunds the unstarte
     },
   });
   Object.assign(github, { baseTaskReview: baseReview });
+  if (preLease) {
+    Object.assign(github, {
+      tryAcquireOrdinaryReviewCheckout: checkout.acquireOrdinary,
+    });
+  }
   try {
     await rig.run();
     const after = await rig.snapshot();
@@ -261,9 +527,14 @@ Deno.test("review checkout accounting: base-only contention refunds the unstarte
     );
     assert.equal(session.turnStarts(), 0);
     assert.equal(comments.size, 0);
-    assert.equal(charges.length, 1);
-    assert.equal(charges[0].outcome, "confirmed_not_submitted");
-    assert.ok(charges[0].proofRef);
+    if (preLease) {
+      assert.deepEqual(charges, []);
+      assert.deepEqual(after.work[0], held);
+    } else {
+      assert.equal(charges.length, 1);
+      assert.equal(charges[0].outcome, "confirmed_not_submitted");
+      assert.ok(charges[0].proofRef);
+    }
     assert.equal(after.work[0].wait?.until, held.wait?.until);
     assert.deepEqual(after.work[0].intent, held.intent);
 
@@ -277,9 +548,9 @@ Deno.test("review checkout accounting: base-only contention refunds the unstarte
     assert.deepEqual(
       retried.reservations.filter((row) => row.purpose === "review_request")
         .map((row) => row.outcome).sort(),
-      ["confirmed_not_submitted", "submitted"],
+      preLease ? ["submitted"] : ["confirmed_not_submitted", "submitted"],
     );
   } finally {
     lease();
   }
-});
+}
