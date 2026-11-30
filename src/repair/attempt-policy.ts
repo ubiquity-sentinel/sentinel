@@ -272,6 +272,9 @@ export interface AttemptEquivalencePolicyV1 {
 
 export const ATTEMPT_TRANSIENT_DECAY_MS = 6 * 60 * 60 * 1000;
 
+/** Repeated failures after which a repair waits for its owner. */
+export const REPEAT_FAILURE_PARK_THRESHOLD = 3;
+
 export const DEFAULT_ATTEMPT_EQUIVALENCE_POLICY_V1: AttemptEquivalencePolicyV1 =
   {
     maxEquivalentOutcomes: {

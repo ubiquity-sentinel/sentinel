@@ -10,6 +10,8 @@ import {
 } from "../contracts/canonical.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
+  isPrivateGateAdoptableTerminalReason,
+  PRIVATE_GATE_UNPROVEN_REASONS,
   type PrivateGateCommentAddressV1,
   type PrivateGateCommentStateV1,
   privateGateKey,
@@ -558,6 +560,7 @@ export async function isGateRequest(
   return request !== null && request.version === 1 && binding !== null &&
     isSha256Hex(request.key) && (key === undefined || request.key === key) &&
     request.ref === privateGateRef(request.key) && isGitSha(request.commit) &&
+    (request.generation === undefined || isGateNumber(request.generation)) &&
     gateRepository(binding.target) && gateRepository(binding.gate) &&
     isWorkItemId(binding.workId) && isGateNumber(binding.pullNumber) &&
     isGateNumber(binding.issueNumber) &&
@@ -571,6 +574,7 @@ export async function isGateRequest(
     new Set(binding.expectedJobs).size === binding.expectedJobs.length &&
     await privateGateKey(
         binding as unknown as PrivateGateRequestV1["binding"],
+        request.generation,
       ) ===
       request.key;
 }
@@ -590,7 +594,8 @@ export function isGateReceipt(
     // Job diagnostic content belongs only in the live correction feedback.
     (receipt.feedback !== undefined && typeof receipt.feedback !== "string") ||
     !Array.isArray(receipt.jobs) ||
-    receipt.jobs.length !== request.binding.expectedJobs.length
+    (receipt.outcome === "passed" &&
+      receipt.jobs.length !== request.binding.expectedJobs.length)
   ) return false;
   const jobs = new Set(request.binding.expectedJobs);
   const ids = new Set<number>();
@@ -617,6 +622,8 @@ async function isStoredState(
   if (
     row?.version !== 1 || !await isGateRequest(row.request, key) ||
     !isGateTime(row.requestedAt) || !Array.isArray(row.sends) ||
+    (row.adopted !== undefined &&
+      (row.adopted !== true || row.sends.length > 0)) ||
     !Array.isArray(row.duplicates) ||
     (row.canonical !== null && !isGateRun(row.canonical)) ||
     (row.commentId !== null && !isGateNumber(row.commentId))
@@ -640,14 +647,28 @@ async function isStoredState(
   ) return false;
   if (canonical === null) {
     return row.duplicates.length === 0 && row.receipt === null &&
-      row.commentId === null;
+      row.commentId === null && row.adopted === undefined &&
+      row.unproven === undefined;
   }
-  return row.sends.length > 0 &&
-    (row.receipt === null ? row.commentId === null : isGateReceipt(
-      row.receipt,
-      row.request as PrivateGateRequestV1,
-      canonical,
-    ) && record(row.receipt)?.feedback === undefined);
+  if (row.unproven !== undefined) {
+    const settled = record(row.unproven);
+    return row.receipt === null && row.commentId === null &&
+      settled !== null && isGateTime(settled.at) && settled.at >= previous &&
+      PRIVATE_GATE_UNPROVEN_REASONS.some((reason) =>
+        reason === settled.reason
+      ) &&
+      (row.adopted === true
+        ? isPrivateGateAdoptableTerminalReason(settled.reason)
+        : row.sends.length > 0);
+  }
+  return (row.sends.length > 0 || row.adopted === true) &&
+    (row.receipt === null
+      ? row.commentId === null && row.adopted === undefined
+      : isGateReceipt(
+        row.receipt,
+        row.request as PrivateGateRequestV1,
+        canonical,
+      ) && record(row.receipt)?.feedback === undefined);
 }
 
 function allowsTransition(
@@ -655,10 +676,17 @@ function allowsTransition(
   after: PrivateGateStateV1,
 ): boolean {
   if (before === null) {
-    return after.sends.length === 0 && after.canonical === null;
+    return after.sends.length === 0 &&
+      (after.adopted === true
+        ? after.receipt !== null || after.unproven !== undefined
+        : after.canonical === null);
   }
   if (
     !sameGateValue(after.request, before.request) ||
+    after.adopted !== before.adopted ||
+    (before.unproven !== undefined &&
+      (!sameGateValue(after.unproven, before.unproven) ||
+        !sameGateValue(after.canonical, before.canonical))) ||
     after.requestedAt !== before.requestedAt ||
     after.sends.length < before.sends.length ||
     after.sends.length > before.sends.length + 1 ||

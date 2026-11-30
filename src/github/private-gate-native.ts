@@ -44,7 +44,8 @@ export async function requirePrivateGateRequest(
       typeof name === "string" && name.trim() !== ""
     ) ||
     new Set(binding.expectedJobs).size !== binding.expectedJobs.length ||
-    request.key !== await privateGateKey(binding) ||
+    (request.generation !== undefined && !gatePositiveId(request.generation)) ||
+    request.key !== await privateGateKey(binding, request.generation) ||
     request.ref !== privateGateRef(request.key)
   ) gateFailure("run_mismatch");
 }
@@ -150,18 +151,32 @@ export async function requireGateDefaultTip(
   ) gateFailure("default_tip_changed");
 }
 
-export async function requireGateStagedRef(
+export async function readGateStagedRef(
   gate: PrivateGateRepoRead,
   request: PrivateGateRequestV1,
-): Promise<void> {
-  const row = gateObject(
-    await gate.json(`/git/ref/heads/${gatePath(request.ref)}`),
+): Promise<"absent" | "exact"> {
+  const response = await gate.request(
+    "GET",
+    `/git/ref/heads/${gatePath(request.ref)}`,
   );
+  if (response.status === 404) return "absent";
+  if (response.status !== 200) gateFailure("github_unavailable");
+  const row = gateObject(gate.responseJson(response));
   const object = gateObject(row.object);
   if (
     row.ref !== `refs/heads/${request.ref}` || object.type !== "commit" ||
     object.sha !== request.commit
   ) gateFailure("ref_mismatch");
+  return "exact";
+}
+
+export async function requireGateStagedRef(
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+): Promise<void> {
+  if (await readGateStagedRef(gate, request) !== "exact") {
+    gateFailure("ref_mismatch");
+  }
 }
 
 export async function requireGateOpenPull(

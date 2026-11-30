@@ -12,6 +12,7 @@ import {
 import {
   gateWorkflowPath,
   parseNativeGateRun,
+  readGateStagedRef,
   readGateWorkflow,
   requireGateDefaultTip,
   requireGateGitBinding,
@@ -142,6 +143,15 @@ export function createPrivateGateRestV1(
               : { ...run.identity, differentCommit: true as const }
           ),
         );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async stageState(request) {
+      try {
+        const { gate } = await openRequest(request);
+        return portOk(await readGateStagedRef(gate, request));
       } catch (error) {
         return portFailure(error);
       }

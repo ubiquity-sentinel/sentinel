@@ -94,6 +94,31 @@ const ready = {
   reviewRounds: 1,
 } as const;
 
+Deno.test("exhausted unproven private gates persist an owner stop for that repair", async () => {
+  const { rig } = await ciFirstRig("gate-unproven-park", {
+    ...ready,
+    checks: noCi(),
+  });
+  enroll(rig, () => ({
+    kind: "parked",
+    reason: "unproven gate attempts exhausted",
+  }));
+  try {
+    await rig.entry();
+    const work = taskRecord(await rig.snapshot());
+    assert.equal(work.nextStep, "blocked");
+    assert.match(
+      work.blocker?.message ?? "",
+      /unproven gate attempts exhausted/,
+    );
+    assert.equal(work.intent, null);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(rig.model.requests.length, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 Deno.test("private gate resumes the launcher's V1 merge intent and delivers with no started target check", async () => {
   const { rig, record, writes } = await ciFirstRig("gate-launcher-intent", {
     ...ready,

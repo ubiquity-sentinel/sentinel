@@ -1,9 +1,10 @@
 import {
-  type PrivateGateDecisionV1,
   type PrivateGateJobV1,
   type PrivateGateRequestV1,
   privateGateRunUrl,
   type PrivateGateRunV1,
+  type PrivateGateUnprovenReasonV1,
+  type PrivateGateVerificationV1,
 } from "../contracts/private-gate.ts";
 import {
   capChars,
@@ -52,7 +53,7 @@ export async function requireCurrentGateRun(
   gate: PrivateGateRepoRead,
   request: PrivateGateRequestV1,
   run: PrivateGateRunV1,
-  conclusion: "success" | "failure",
+  conclusion: unknown,
 ): Promise<void> {
   const current = parseNativeGateRun(
     await gate.json(gateRunPath(run)),
@@ -64,9 +65,10 @@ export async function requireCurrentGateRun(
   ) gateFailure("run_mismatch");
 }
 
-type JobsResult =
-  | { jobs: PrivateGateJobV1[] }
-  | { reason: "never_started" | "job_unproven" };
+interface JobsResult {
+  jobs: PrivateGateJobV1[];
+  neverStarted: boolean;
+}
 
 const EXECUTED_STEP_CONCLUSIONS = new Set([
   "success",
@@ -102,7 +104,8 @@ function verifyJobs(
   run: PrivateGateRunV1,
 ): JobsResult {
   const expected = new Set(request.binding.expectedJobs);
-  if (rows.length !== expected.size) return { reason: "job_unproven" };
+  let neverStarted = false;
+  let incomplete = false;
   const ids = new Set<number>();
   const jobs: PrivateGateJobV1[] = [];
   for (const raw of rows) {
@@ -116,16 +119,27 @@ function verifyJobs(
     ) gateFailure("job_mismatch");
     ids.add(job.id);
     if (
+      job.status === "completed" &&
+      (job.conclusion === "skipped" || job.conclusion === "cancelled")
+    ) continue;
+    if (
       job.status !== "completed" ||
       (job.conclusion !== "success" && job.conclusion !== "failure") ||
       !Array.isArray(job.steps)
-    ) return { reason: "job_unproven" };
+    ) {
+      incomplete = true;
+      continue;
+    }
     if (
       job.conclusion === "failure" && job.steps.length === 0 &&
       (job.runner_id === null || job.runner_id === 0)
-    ) return { reason: "never_started" };
+    ) {
+      neverStarted = true;
+      continue;
+    }
     if (!gatePositiveId(job.runner_id) || !hasExecutedGateStep(job)) {
-      return { reason: "job_unproven" };
+      incomplete = true;
+      continue;
     }
     jobs.push({
       id: job.id,
@@ -139,7 +153,10 @@ function verifyJobs(
     request.binding.expectedJobs.map((name, index) => [name, index]),
   );
   jobs.sort((a, b) => order.get(a.name)! - order.get(b.name)!);
-  return { jobs };
+  return {
+    jobs,
+    neverStarted: neverStarted && !incomplete && expected.size === 0,
+  };
 }
 
 function sanitizedTail(bytes: Uint8Array): string | undefined {
@@ -222,41 +239,71 @@ async function failingJobFeedback(
   }
 }
 
+function unprovenRunReason(conclusion: unknown): PrivateGateUnprovenReasonV1 {
+  switch (conclusion) {
+    case "cancelled":
+      return "run_cancelled";
+    case "timed_out":
+      return "run_timed_out";
+    case "skipped":
+      return "run_skipped";
+    case "startup_failure":
+      return "run_startup_failure";
+    default:
+      return "run_unproven";
+  }
+}
+
 export async function verifyGateAttempt(
   gate: PrivateGateRepoRead,
   http: HttpTransportV1,
   request: PrivateGateRequestV1,
   run: PrivateGateRunV1,
-): Promise<PrivateGateDecisionV1> {
+): Promise<PrivateGateVerificationV1> {
   const attemptPath = `${gateRunPath(run)}/attempts/${run.attempt}`;
   const native = parseNativeGateRun(await gate.json(attemptPath), request);
   if (!sameGateRun(native.identity, run)) gateFailure("run_mismatch");
-  if (
-    typeof native.status === "string" && PENDING.has(native.status) &&
-    native.conclusion === null
-  ) return { kind: "waiting", reason: "run_pending" };
-  if (
-    native.status !== "completed" ||
-    (native.conclusion !== "success" && native.conclusion !== "failure")
-  ) return { kind: "waiting", reason: "run_unproven" };
+  if (native.status !== "completed") {
+    return {
+      kind: "waiting",
+      reason: typeof native.status === "string" && PENDING.has(native.status) &&
+          native.conclusion === null
+        ? "run_pending"
+        : "run_unproven",
+    };
+  }
 
-  const evidence = verifyJobs(
-    await gate.pages(attemptPath + "/jobs", "jobs"),
-    request,
-    run,
-  );
-  if ("reason" in evidence) {
-    if (
-      evidence.reason === "never_started" && native.conclusion === "success"
-    ) {
-      gateFailure("job_mismatch");
-    }
-    return { kind: "waiting", reason: evidence.reason };
+  const unproven = async (reason: PrivateGateUnprovenReasonV1) => {
+    await requireCurrentGateRun(gate, request, run, native.conclusion);
+    return { kind: "unproven" as const, reason };
+  };
+  if (native.conclusion !== "success" && native.conclusion !== "failure") {
+    return await unproven(unprovenRunReason(native.conclusion));
+  }
+
+  let evidence: JobsResult;
+  try {
+    evidence = verifyJobs(
+      await gate.pages(attemptPath + "/jobs", "jobs"),
+      request,
+      run,
+    );
+  } catch {
+    return await unproven("job_unproven");
   }
   const failed = evidence.jobs.find((job) => job.conclusion === "failure");
-  if ((failed === undefined) !== (native.conclusion === "success")) {
-    gateFailure("job_mismatch");
+  if (
+    (failed === undefined) !== (native.conclusion === "success") ||
+    (failed === undefined &&
+      evidence.jobs.length !== request.binding.expectedJobs.length)
+  ) {
+    return await unproven(
+      native.conclusion === "failure" && evidence.neverStarted
+        ? "never_started"
+        : "job_unproven",
+    );
   }
+
   const feedback = failed === undefined
     ? undefined
     : await failingJobFeedback(gate, http, failed.id);

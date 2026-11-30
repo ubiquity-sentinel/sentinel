@@ -20,7 +20,13 @@ import type {
   PrivateGateStateV1,
   PrivateGateStoreV1,
   PrivateGateSubjectV1,
+  PrivateGateVerificationV1,
 } from "../contracts/private-gate.ts";
+import {
+  isPrivateGateAdoptableTerminalReason,
+  privateGateRequestForGeneration,
+} from "../contracts/private-gate.ts";
+import { REPEAT_FAILURE_PARK_THRESHOLD } from "../repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../repair/loop-bounds.ts";
 import {
   isGateNumber,
@@ -80,7 +86,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: Mode,
   ): Promise<PrivateGateDecisionV1> {
-    const { enrollment, remote, git, store, pass, clock } = this.deps;
+    const { enrollment, remote, git, pass } = this.deps;
     if (!enrollment.dispatchCoversPullRequest) {
       return waiting("private gate dispatch coverage is unqualified");
     }
@@ -110,53 +116,137 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       );
     }
 
-    let saved: SavedRequest;
-    const existing = await store.read(request.key);
-    if (!existing.ok) return waiting(existing.error.detail);
-    if (existing.value.value === null) {
-      if (existing.value.revision !== null) {
-        return waiting("private gate request state is malformed");
-      }
-      if (mode === "verify") return waiting("private gate request is absent");
-      const requestedAt = clock.now();
-      if (!isGateTime(requestedAt) || requestedAt < pass.startedAt) {
-        return waiting("private gate clock precedes this pass");
-      }
-      const started = await this.save(null, {
-        version: 1,
-        request,
-        requestedAt,
-        sends: [],
-        canonical: null,
-        duplicates: [],
-        receipt: null,
-        commentId: null,
-      });
-      if (!started.ok) return waiting(started.error.detail);
-      saved = started.value;
-    } else {
-      if (
-        !isGitSha(existing.value.revision) ||
-        !sameGateValue(existing.value.value.request, request)
-      ) return waiting("private gate request does not match saved state");
-      saved = {
-        revision: existing.value.revision,
-        value: existing.value.value,
-      };
-    }
+    return this.processRequests(subject, mode, plan.value);
+  }
 
-    const runs = await this.readRuns(saved.value);
+  private async processRequests(
+    subject: PrivateGateSubjectV1,
+    mode: Mode,
+    firstPlan: PrivateGatePlanV1,
+  ): Promise<PrivateGateDecisionV1> {
+    const { store, pass } = this.deps;
+    for (
+      let generation = 0;
+      generation < REPEAT_FAILURE_PARK_THRESHOLD;
+      generation++
+    ) {
+      const request = await privateGateRequestForGeneration(
+        firstPlan.request,
+        generation,
+      );
+      const plan = { ...firstPlan, request };
+      const existing = await store.read(request.key);
+      if (!existing.ok) return waiting(existing.error.detail);
+      const { value, revision } = existing.value;
+      if (value === null) {
+        if (revision !== null) {
+          return waiting("private gate request state is malformed");
+        }
+        return mode === "advance"
+          ? await this.startRequest(subject, plan)
+          : waiting("private gate request is absent");
+      }
+      if (!isGitSha(revision) || !sameGateValue(value.request, request)) {
+        return waiting("private gate request does not match saved state");
+      }
+      if (value.unproven !== undefined) {
+        if (
+          generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ||
+          pass.startedAt < value.unproven.at + REVIEW_BOUND_MS
+        ) return unprovenDecision(value, value.unproven.reason);
+        continue;
+      }
+      const saved = { revision, value };
+      const runs = await this.readRuns(value);
+      if (!runs.ok) return waiting(runs.error.detail);
+      const { canonical, duplicates } = runs.value;
+      if (canonical === null) {
+        return mode === "advance" && duplicates.length === 0
+          ? await this.send(subject, saved, plan)
+          : waiting("private gate exact run is absent");
+      }
+      if (value.sends.length === 0 && value.adopted !== true) {
+        return waiting("private gate run has no dispatch intent");
+      }
+      return await this.observe(subject, mode, saved, canonical, duplicates);
+    }
+    return waiting("private gate generation state is unavailable");
+  }
+
+  private async startRequest(
+    subject: PrivateGateSubjectV1,
+    plan: PrivateGatePlanV1,
+  ): Promise<PrivateGateDecisionV1> {
+    const { clock, pass, remote, validate } = this.deps;
+    const { request } = plan;
+    const requestedAt = clock.now();
+    if (!isGateTime(requestedAt) || requestedAt < pass.startedAt) {
+      return waiting("private gate clock precedes this pass");
+    }
+    const initial: PrivateGateStateV1 = {
+      version: 1,
+      request,
+      requestedAt,
+      sends: [],
+      canonical: null,
+      duplicates: [],
+      receipt: null,
+      commentId: null,
+    };
+    const [staged, runs] = await Promise.all([
+      remote.stageState(request),
+      this.readRuns(initial),
+    ]);
+    if (!staged.ok) return waiting(staged.error.detail);
     if (!runs.ok) return waiting(runs.error.detail);
     const { canonical, duplicates } = runs.value;
-    if (canonical === null) {
-      return mode === "advance" && duplicates.length === 0
-        ? await this.send(subject, saved, plan.value)
-        : waiting("private gate exact run is absent");
+    if (
+      staged.value === "absent" && canonical === null && duplicates.length === 0
+    ) {
+      const started = await this.save(null, initial);
+      return started.ok
+        ? await this.send(subject, started.value, plan)
+        : waiting(started.error.detail);
     }
-    if (saved.value.sends.length === 0) {
-      return waiting("private gate run has no dispatch intent");
+    if (
+      staged.value !== "exact" || canonical === null || duplicates.length > 0
+    ) {
+      return waiting(
+        "private gate request journal is missing and adoption is unproven",
+      );
     }
-    return await this.observe(subject, mode, saved, canonical, duplicates);
+    const result = await remote.verify(request, canonical);
+    if (
+      result.kind === "waiting" ||
+      (result.kind === "unproven" &&
+        !isPrivateGateAdoptableTerminalReason(result.reason))
+    ) return waiting("private gate orphan run verification is incomplete");
+    const receipt = terminalReceipt(result, request, canonical);
+    if (receipt === "invalid") {
+      return waiting("private gate orphan run contradicts its binding");
+    }
+    const live = await validate(subject);
+    if (!live.ok) return waiting(live.error.detail);
+    const unproven = result.kind === "unproven"
+      ? { at: clock.now(), reason: result.reason }
+      : undefined;
+    if (
+      unproven !== undefined &&
+      (!isGateTime(unproven.at) || unproven.at < requestedAt)
+    ) {
+      return waiting("private gate clock precedes this request");
+    }
+    const adopted = await this.save(null, {
+      ...initial,
+      adopted: true,
+      canonical,
+      receipt,
+      ...(unproven === undefined ? {} : { unproven }),
+    });
+    if (!adopted.ok) return waiting(adopted.error.detail);
+    return result.kind === "unproven"
+      ? unprovenDecision(adopted.value.value, result.reason)
+      : await this.comment(subject, adopted.value, result);
   }
 
   private async readRuns(
@@ -343,7 +433,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     canonical: PrivateGateRunV1,
     duplicates: readonly number[],
   ): Promise<PrivateGateDecisionV1> {
-    const { validate, remote, store } = this.deps;
+    const { validate, remote, store, clock } = this.deps;
     const { value } = saved;
     const matchesRun = sameGateValue(canonical, value.canonical);
     const knownReceipt = matchesRun ? value.receipt : null;
@@ -353,12 +443,14 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return waiting("private gate result contradicts the canonical run");
     }
     if (
-      knownReceipt !== null && terminal !== null &&
-      !sameGateValue(knownReceipt, terminal)
+      knownReceipt !== null &&
+      (result.kind === "unproven" ||
+        (terminal !== null && !sameGateValue(knownReceipt, terminal)))
     ) return waiting("private gate result changed for the same run attempt");
 
     if (mode === "verify") {
-      if (result.kind !== "passed" && result.kind !== "failed") return result;
+      if (result.kind === "unproven") return waiting(result.reason);
+      if (result.kind === "waiting") return result;
       if (knownReceipt === null) {
         return waiting("private gate result awaits durable settlement");
       }
@@ -373,8 +465,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return fresh.ok ? result : waiting(fresh.error.detail);
     }
 
+    const unproven = result.kind === "unproven"
+      ? { at: clock.now(), reason: result.reason }
+      : undefined;
+    if (
+      unproven !== undefined &&
+      (!isGateTime(unproven.at) || unproven.at < value.requestedAt)
+    ) {
+      return waiting("private gate clock precedes this request");
+    }
     const next: PrivateGateStateV1 = {
       ...value,
+      ...(unproven === undefined ? {} : { unproven }),
       canonical,
       duplicates: [
         ...new Set([
@@ -389,7 +491,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ? portOk(saved)
       : await this.save(saved.revision, next);
     if (!observed.ok) return waiting(observed.error.detail);
-    if (result.kind !== "passed" && result.kind !== "failed") return result;
+    if (result.kind === "unproven") {
+      return unprovenDecision(observed.value.value, result.reason);
+    }
+    if (result.kind === "waiting") return result;
 
     const fresh = await validate(subject);
     if (!fresh.ok) return waiting(fresh.error.detail);
@@ -605,13 +710,13 @@ function orderRuns(
 }
 
 function terminalReceipt(
-  result: PrivateGateDecisionV1,
+  result: PrivateGateVerificationV1,
   request: PrivateGateRequestV1,
   run: PrivateGateRunV1,
 ): PrivateGateReceiptV1 | "invalid" | null {
-  if (result.kind === "waiting") return null;
+  if (result.kind === "waiting" || result.kind === "unproven") return null;
   if (
-    result.kind === "changed_ci" || result.receipt.outcome !== result.kind ||
+    result.receipt.outcome !== result.kind ||
     !isGateReceipt(result.receipt, request, run)
   ) return "invalid";
   // The verifier can supply fresh private diagnostics to the correction, but
@@ -630,6 +735,16 @@ function terminalReceipt(
     })).sort((a, b) => a.id - b.id),
     url,
   };
+}
+
+function unprovenDecision(
+  value: PrivateGateStateV1,
+  reason: string,
+): PrivateGateDecisionV1 {
+  const detail = `private gate finished without a verdict: ${reason}`;
+  return (value.request.generation ?? 0) + 1 >= REPEAT_FAILURE_PARK_THRESHOLD
+    ? { kind: "parked", reason: detail }
+    : waiting(detail);
 }
 
 function waiting(reason: string): PrivateGateDecisionV1 {

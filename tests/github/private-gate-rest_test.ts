@@ -514,7 +514,7 @@ Deno.test("private gate refuses a mismatching tree, workflow blob, or any parent
   }
 });
 
-Deno.test("private gate waits for pending, incomplete, skipped, cancelled, timed-out and never-started jobs", async () => {
+Deno.test("private gate waits for pending work and closes completed attempts without proven jobs", async () => {
   const exact = await request();
   const pending = fixture(exact, ({ url }) => {
     if (url.pathname === GATE_SCOPE + ATTEMPT) {
@@ -553,10 +553,54 @@ Deno.test("private gate waits for pending, incomplete, skipped, cancelled, timed
     });
     assert.equal(
       (await remote.verify(exact, RUN)).kind,
-      "waiting",
+      "unproven",
       JSON.stringify(jobs),
     );
     assert(!calls.some(({ url }) => url.pathname.endsWith("/logs")));
+  }
+});
+
+Deno.test("private gate distinguishes authenticated never-started jobs from contradictory or incomplete evidence", async (t) => {
+  const exact = await request();
+  const zero = jobWire(exact.ref, 12, "test", {
+    conclusion: "failure",
+    runner_id: 0,
+    steps: [],
+  });
+  for (
+    const [label, conclusion, jobs, reason] of [
+      [
+        "verified runner zero",
+        "failure",
+        [jobWire(exact.ref), zero],
+        "never_started",
+      ],
+      [
+        "contradictory run success",
+        "success",
+        [jobWire(exact.ref), zero],
+        "job_unproven",
+      ],
+      ["expected job absent", "failure", [zero], "job_unproven"],
+    ] as const
+  ) {
+    await t.step(label, async () => {
+      const { remote } = fixture(exact, ({ url }) => {
+        if (
+          [GATE_SCOPE + ATTEMPT, `${GATE_SCOPE}/actions/runs/${RUN.id}`]
+            .includes(url.pathname)
+        ) {
+          return json(runWire(exact.ref, { conclusion }));
+        }
+        if (url.pathname === GATE_SCOPE + ATTEMPT + "/jobs") {
+          return json({ total_count: jobs.length, jobs });
+        }
+      });
+      assert.deepEqual(await remote.verify(exact, RUN), {
+        kind: "unproven",
+        reason,
+      });
+    });
   }
 });
 
@@ -596,10 +640,74 @@ Deno.test("private gate requires a completed executed step within each runner jo
         }
       });
       assert.deepEqual(await remote.verify(exact, RUN), {
-        kind: "waiting",
+        kind: "unproven",
         reason: "job_unproven",
       });
     });
+  }
+});
+
+Deno.test("private gate retains an executed runner failure when expected peers finish without proof", async (t) => {
+  const exact = await request();
+  const failed = jobWire(exact.ref, 11, "validate", { conclusion: "failure" });
+  const peers = [
+    [
+      "skipped",
+      jobWire(exact.ref, 12, "test", {
+        conclusion: "skipped",
+        runner_id: null,
+        steps: [],
+      }),
+    ],
+    [
+      "cancelled",
+      jobWire(exact.ref, 12, "test", {
+        conclusion: "cancelled",
+        runner_id: null,
+        steps: [],
+      }),
+    ],
+    [
+      "never started",
+      jobWire(exact.ref, 12, "test", {
+        conclusion: "failure",
+        runner_id: 0,
+        steps: [],
+      }),
+    ],
+    ["timed out", jobWire(exact.ref, 12, "test", { conclusion: "timed_out" })],
+    ["missing", null],
+  ] as const;
+  for (const [label, peer] of peers) {
+    for (const reverse of peer === null ? [false] : [false, true]) {
+      await t.step(
+        `${label}, runner failure ${reverse ? "last" : "first"}`,
+        async () => {
+          const failedRun = runWire(exact.ref, { conclusion: "failure" });
+          const { remote } = fixture(exact, ({ url }) => {
+            if (
+              [GATE_SCOPE + ATTEMPT, `${GATE_SCOPE}/actions/runs/${RUN.id}`]
+                .includes(url.pathname)
+            ) {
+              return json(failedRun);
+            }
+            if (url.pathname === GATE_SCOPE + ATTEMPT + "/jobs") {
+              const jobs = peer === null
+                ? [failed]
+                : reverse
+                ? [peer, failed]
+                : [failed, peer];
+              return json({ total_count: jobs.length, jobs });
+            }
+          });
+          const result = await remote.verify(exact, RUN);
+          assert.equal(result.kind, "failed");
+          assert.deepEqual(result.receipt.jobs, [
+            { id: 11, name: "validate", runnerId: 123, conclusion: "failure" },
+          ]);
+        },
+      );
+    }
   }
 });
 
@@ -733,11 +841,17 @@ function commentWire(body: string, id = COMMENT_ID) {
 Deno.test("private gate uses exact REST proof across a Git journal restart and replaces a deleted comment", async (t) => {
   const exact = await request();
   let dispatches = 0;
+  let staged = false;
   let deleted = false;
   const replacementId = COMMENT_ID + 1;
   const replacementPath = `${TARGET_SCOPE}/issues/comments/${replacementId}`;
   let comment: ReturnType<typeof commentWire> | null = null;
   const { remote, calls } = fixture(exact, ({ url, method, body }) => {
+    if (
+      url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}` && !staged
+    ) {
+      return json({ message: "Not Found" }, 404);
+    }
     if (
       url.pathname ===
         `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/dispatches`
@@ -802,7 +916,10 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
             Promise.resolve(
               portOk({ request: exact, defaultTip: DEFAULT_TIP }),
             ),
-          stage: allowWrite,
+          stage: () => {
+            staged = true;
+            return allowWrite();
+          },
         },
       });
     assert.equal(

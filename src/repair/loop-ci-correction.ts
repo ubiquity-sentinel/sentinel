@@ -64,6 +64,7 @@ import {
   advanceToReview,
   clearIntent,
   markBlocked,
+  markTerminalBlocked,
   setWait,
 } from "./transitions.ts";
 
@@ -262,6 +263,20 @@ export function routeGateFailure(
   return persistWork(deps, context, advanceToCorrection(ready, now));
 }
 
+export function parkUnprovenPrivateGate(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  reason: string,
+): Promise<StepResultV1> {
+  const now = deps.clock.now();
+  return persistWork(
+    deps,
+    context,
+    markTerminalBlocked(clearIntent(record, now), "other", reason, now),
+  );
+}
+
 /**
  * Before a reviewed head is refreshed onto a moved base: a head whose checks
  * already failed through its own change is corrected first, so a known-broken
@@ -342,6 +357,9 @@ export async function confirmCiCorrection(
       "verify",
       record.repository,
     );
+    if (verified.kind === "parked") {
+      return parkUnprovenPrivateGate(deps, context, record, verified.reason);
+    }
     if (verified.kind === "failed") {
       return {
         kind: "confirmed",

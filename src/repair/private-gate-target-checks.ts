@@ -105,7 +105,10 @@ export async function evaluatePrivateGate(
   try {
     const decision = await gate.evaluate(subject, mode);
     if (decision.kind === "changed_ci") return decision;
-    if (decision.kind === "waiting" && typeof decision.reason === "string") {
+    if (
+      (decision.kind === "waiting" || decision.kind === "parked") &&
+      typeof decision.reason === "string"
+    ) {
       return decision;
     }
     if (decision.kind !== "passed" && decision.kind !== "failed") {

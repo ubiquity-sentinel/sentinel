@@ -18,6 +18,7 @@ import {
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
+import { REPEAT_FAILURE_PARK_THRESHOLD } from "../../src/repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 
 const BASE = asGitSha("a".repeat(40));
@@ -77,6 +78,10 @@ class Fixture {
   unreadableRunIds = new Set<number>();
   verified: PrivateGateRunV1[] = [];
   verdicts = new Map<number, "passed" | "failed">();
+  unproven = new Map<
+    number,
+    "run_cancelled" | "never_started" | "job_unproven"
+  >();
   incompleteList = false;
   badReceipt = false;
   comments = new Map<GitSha, {
@@ -200,6 +205,10 @@ class Fixture {
       this.enrollmentCalls++;
       return Promise.resolve(portOk({ workflowId: 5 }));
     },
+    stageState: (request) =>
+      Promise.resolve(
+        portOk(this.staged.has(request.ref) ? "exact" : "absent"),
+      ),
     readRun: (request, id) => {
       this.readRunIds.push(id);
       const run = this.runs.get(request.ref)?.find((run) => run.id === id) ??
@@ -236,6 +245,10 @@ class Fixture {
     },
     verify: (request, run) => {
       this.verified.push(run);
+      const unproven = this.unproven.get(run.id);
+      if (unproven !== undefined) {
+        return Promise.resolve({ kind: "unproven", reason: unproven });
+      }
       const outcome = this.verdicts.get(run.id);
       if (outcome === undefined) {
         return Promise.resolve({
@@ -505,6 +518,117 @@ Deno.test("private gate refuses a retry when an earlier acknowledgement is saved
   });
   assert.deepEqual(rig.sends, [request.ref]);
   assert.equal(rig.state().sends[0].runId, RUN_1.id);
+});
+
+Deno.test("private gate closes terminal unproven generations and parks at the existing repeat failure bound", async () => {
+  const rig = new Fixture();
+  const refs: string[] = [];
+  for (
+    let generation = 0;
+    generation < REPEAT_FAILURE_PARK_THRESHOLD;
+    generation++
+  ) {
+    const run = { id: 50 + generation, runNumber: 5 + generation, attempt: 1 };
+    rig.nextRun = run;
+    await rig.pass(`send-${generation}`).evaluate(SUBJECT, "advance");
+    const saved = rig.state();
+    refs.push(saved.request.ref);
+    assert.equal(saved.request.generation ?? 0, generation);
+    rig.unproven.set(run.id, "run_cancelled");
+
+    const outcome = await rig.pass(`finish-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.deepEqual(rig.state(saved.request.key).unproven, {
+      at: rig.now,
+      reason: "run_cancelled",
+    });
+    assert(outcome.kind === "parked" || outcome.kind === "waiting");
+    assert.equal(
+      outcome.kind,
+      generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ? "parked" : "waiting",
+    );
+    assert.match(outcome.reason, /run_cancelled/);
+    await rig.pass(`too-soon-${generation}`).evaluate(SUBJECT, "advance");
+    assert.deepEqual(rig.sends, refs);
+    rig.now += REVIEW_BOUND_MS;
+  }
+  assert.equal(new Set(refs).size, REPEAT_FAILURE_PARK_THRESHOLD);
+  const parked = await rig.pass("later").evaluate(SUBJECT, "advance");
+  assert.equal(parked.kind, "parked");
+  assert.deepEqual(rig.sends, refs);
+});
+
+Deno.test("private gate adopts one fully proved orphan run and holds orphan staging without exact evidence", async (t) => {
+  for (
+    const variant of [
+      "verified",
+      "terminal unproven",
+      "never started",
+      "ambiguous jobs",
+      "no run",
+      "duplicate runs",
+      "contradictory proof",
+    ]
+  ) {
+    await t.step(variant, async () => {
+      const rig = new Fixture();
+      await rig.pass("initial").evaluate(SUBJECT, "advance");
+      const request = rig.request();
+      rig.evidence.clear();
+      rig.verdicts.set(RUN_1.id, "passed");
+      const terminal = variant === "terminal unproven"
+        ? "run_cancelled"
+        : variant === "never started"
+        ? "never_started"
+        : undefined;
+      if (terminal !== undefined) rig.unproven.set(RUN_1.id, terminal);
+      if (variant === "ambiguous jobs") {
+        rig.unproven.set(RUN_1.id, "job_unproven");
+      }
+      if (variant === "no run") rig.runs.delete(request.ref);
+      if (variant === "duplicate runs") {
+        rig.runs.set(request.ref, [RUN_1, RUN_2]);
+      }
+      if (variant === "contradictory proof") rig.badReceipt = true;
+
+      const recovered = await rig.pass("recover-orphan").evaluate(
+        SUBJECT,
+        "advance",
+      );
+      if (variant === "verified") {
+        assert.equal(recovered.kind, "passed");
+        const adopted = rig.state(request.key);
+        assert.equal(adopted.adopted, true);
+        assert.deepEqual(adopted.canonical, RUN_1);
+        assert.deepEqual(adopted.sends, []);
+      } else if (terminal !== undefined) {
+        assert(recovered.kind === "waiting");
+        assert(recovered.reason.includes(terminal));
+        const adopted = rig.state(request.key);
+        assert.equal(adopted.adopted, true);
+        assert.deepEqual(adopted.canonical, RUN_1);
+        assert.deepEqual(adopted.unproven, {
+          at: rig.now,
+          reason: terminal,
+        });
+        await rig.pass("too-soon").evaluate(SUBJECT, "advance");
+      } else {
+        assert.equal(recovered.kind, "waiting");
+        assert(!rig.evidence.has(request.key));
+      }
+      assert.deepEqual(rig.sends, [request.ref]);
+      assert.equal(rig.stageCalls, 1);
+      if (terminal !== undefined) {
+        rig.now += REVIEW_BOUND_MS;
+        rig.nextRun = RUN_2;
+        await rig.pass("after-settlement").evaluate(SUBJECT, "advance");
+        assert.equal(rig.sends.length, 2);
+        assert.notEqual(rig.sends[1], request.ref);
+      }
+    });
+  }
 });
 
 Deno.test("private gate holds if a complete listing omits its observed canonical run", async () => {

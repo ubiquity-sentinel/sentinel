@@ -30,6 +30,7 @@ import { CI_EVIDENCE_FENCE_LABEL } from "./ci-evidence-render.ts";
 import { headCiChange } from "./ci-success-rule.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import {
+  parkUnprovenPrivateGate,
   routeFailedDeliveryChecks,
   routeGateFailure,
 } from "./loop-ci-correction.ts";
@@ -240,6 +241,8 @@ export async function gateReviewedDelivery(
   });
   const wait = async (reason: string) =>
     step(await waitForGate(deps, context, record, reason));
+  const park = async (reason: string) =>
+    step(await parkUnprovenPrivateGate(deps, context, record, reason));
   if (task === null) return wait("task-bound review unavailable");
   const live = await readPrivateGateSubject(deps, record, task.digest);
   switch (live.kind) {
@@ -290,6 +293,7 @@ export async function gateReviewedDelivery(
       "verify",
       record.repository,
     );
+    if (plan.kind === "parked") return park(plan.reason);
     return plan.kind === "waiting" ? wait(plan.reason) : { kind: "changed_ci" };
   }
   if (change === "unknown") return wait("candidate change set unavailable");
@@ -335,6 +339,8 @@ export async function gateReviewedDelivery(
       return decision;
     case "waiting":
       return wait(decision.reason);
+    case "parked":
+      return park(decision.reason);
     case "failed":
       return step(await routeGateFailure(deps, context, record));
     case "passed": {

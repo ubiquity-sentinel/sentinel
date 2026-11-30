@@ -192,6 +192,9 @@ export async function authorizePrivateGateMerge(
       "verify",
       record.repository,
     );
+    if (verified.kind === "parked") {
+      return { kind: "runtime", reason: "private_gate_attempts_exhausted" };
+    }
     const checks = await scope.surface?.privateGateChecks?.(subject.head);
     if (checks === null || checks === undefined) {
       return { kind: "refused", reason: "target_checks_unavailable" };

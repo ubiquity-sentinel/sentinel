@@ -50,10 +50,26 @@ export interface PrivateGateRequestV1 {
   ref: string;
   /** Deterministic parentless commit of binding.tree. */
   commit: GitSha;
+  /** Absent on the first generation, preserving its deterministic Stage 2 ref. */
+  generation?: number;
 }
 
-export function privateGateKey(binding: PrivateGateBindingV1): Promise<string> {
-  return canonicalStringifySha256(binding);
+export function privateGateKey(
+  binding: PrivateGateBindingV1,
+  generation?: number,
+): Promise<string> {
+  return canonicalStringifySha256(
+    generation === undefined ? binding : { binding, generation },
+  );
+}
+
+export async function privateGateRequestForGeneration(
+  first: PrivateGateRequestV1,
+  generation: number,
+): Promise<PrivateGateRequestV1> {
+  if (generation === 0) return first;
+  const key = await privateGateKey(first.binding, generation);
+  return { ...first, generation, key, ref: privateGateRef(key) };
 }
 
 export function privateGateRef(key: string): string {
@@ -101,7 +117,35 @@ export type PrivateGateDecisionV1 =
   | { kind: "passed"; receipt: PrivateGateReceiptV1 }
   | { kind: "failed"; receipt: PrivateGateReceiptV1 }
   | { kind: "waiting"; reason: string }
+  | { kind: "parked"; reason: string }
   | { kind: "changed_ci" };
+
+const PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS = [
+  "run_cancelled",
+  "run_timed_out",
+  "run_skipped",
+  "run_startup_failure",
+  "never_started",
+] as const;
+
+export function isPrivateGateAdoptableTerminalReason(reason: unknown): boolean {
+  return PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS.some((known) =>
+    known === reason
+  );
+}
+
+export const PRIVATE_GATE_UNPROVEN_REASONS = [
+  ...PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS,
+  "run_unproven",
+  "job_unproven",
+] as const;
+
+export type PrivateGateUnprovenReasonV1 =
+  typeof PRIVATE_GATE_UNPROVEN_REASONS[number];
+
+export type PrivateGateVerificationV1 =
+  | Exclude<PrivateGateDecisionV1, { kind: "changed_ci" | "parked" }>
+  | { kind: "unproven"; reason: PrivateGateUnprovenReasonV1 };
 
 export interface PrivateGateMergeProofV1 {
   workId: string;
@@ -131,6 +175,10 @@ export interface PrivateGateStateV1 {
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1 | null;
   commentId: number | null;
+  /** A fully verified run whose deterministic ref survived its journal. */
+  adopted?: true;
+  /** A completed generation that supplied neither a pass nor an executed failure. */
+  unproven?: { at: number; reason: PrivateGateUnprovenReasonV1 };
 }
 
 /** One comment across all tested bases and run attempts of a published head. */
@@ -215,6 +263,9 @@ export interface PrivateGateRemoteV1 {
   listRuns(
     request: PrivateGateRequestV1,
   ): Promise<PortResultV1<readonly PrivateGateListedRunV1[]>>;
+  stageState(
+    request: PrivateGateRequestV1,
+  ): Promise<PortResultV1<"absent" | "exact">>;
   readRun(
     request: PrivateGateRequestV1,
     id: number,
@@ -222,7 +273,7 @@ export interface PrivateGateRemoteV1 {
   verify(
     request: PrivateGateRequestV1,
     run: PrivateGateRunV1,
-  ): Promise<PrivateGateDecisionV1>;
+  ): Promise<PrivateGateVerificationV1>;
   commentDeleted(
     request: PrivateGateRequestV1,
     id: number,

@@ -20,6 +20,7 @@ import {
   type PrivateGatePlanV1,
   privateGateRef,
   type PrivateGateRepositoryV1,
+  privateGateRequestForGeneration,
   type PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
 import { normalizePathPrefix } from "../repair/loop-records.ts";
@@ -337,7 +338,12 @@ export function createPrivateGateGitV1(
         request.binding.workflowId,
         async (plan) => {
           if (
-            canonicalStringify(plan.request) !== canonicalStringify(request)
+            canonicalStringify(
+              await privateGateRequestForGeneration(
+                plan.request,
+                request.generation ?? 0,
+              ),
+            ) !== canonicalStringify(request)
           ) {
             return portError("conflict", "gate_request_changed");
           }
@@ -346,7 +352,7 @@ export function createPrivateGateGitV1(
             plan.defaultTip.commit !== defaultTip.commit
           ) return portError("conflict", "gate_default_tip_changed");
           const { commit, binding: { tree } } = plan.request;
-          const ref = `refs/heads/${plan.request.ref}`;
+          const ref = `refs/heads/${request.ref}`;
           const remote = githubRemote(enrollment.gate);
           const defaultStillCurrent = async () =>
             await authenticatedDefaultBranch(
