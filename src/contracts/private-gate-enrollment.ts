@@ -61,6 +61,7 @@ function parseTarget(
     ? undefined
     : strings(raw.expectedJobs);
   const paths = raw.ciPaths === undefined ? undefined : strings(raw.ciPaths);
+  const exclusiveBaseWriterWindow = raw.exclusiveBaseWriterWindow;
   if (
     !target || !gate || target.id === gate.id ||
     target.fullName === gate.fullName ||
@@ -74,6 +75,8 @@ function parseTarget(
     ) ||
     !isGitSha(raw.workflowBlob) || raw.event !== "workflow_dispatch" ||
     typeof raw.dispatchCoversPullRequest !== "boolean" ||
+    (exclusiveBaseWriterWindow !== undefined &&
+      typeof exclusiveBaseWriterWindow !== "boolean") ||
     jobs === null || jobs?.length === 0 || paths === null ||
     paths?.some((p) =>
       p.startsWith("/") || p.includes("\\") ||
@@ -87,6 +90,9 @@ function parseTarget(
     workflowBlob: raw.workflowBlob,
     event: raw.event,
     dispatchCoversPullRequest: raw.dispatchCoversPullRequest,
+    ...(exclusiveBaseWriterWindow === undefined
+      ? {}
+      : { exclusiveBaseWriterWindow }),
     ...(jobs === undefined ? {} : { expectedJobs: jobs }),
     ...(paths === undefined ? {} : { ciPaths: paths }),
   };

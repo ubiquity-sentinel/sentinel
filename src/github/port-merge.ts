@@ -448,13 +448,17 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     expectedTree?: GitSha,
   ): Promise<PortResultV1<MergeOutcomeV1>> {
     const head = merge.expectedHead;
-    if (observed && queueMayHaveMerged(this.repository)) {
+    const enrolled = this.privateGate !== undefined;
+    if (observed && !enrolled && queueMayHaveMerged(this.repository)) {
       return portOk({ outcome: "merged", head, mergeSha });
     }
     const landing = await mergeLanding(
       {
         parents: (sha) => this.client.readCommitParents(sha),
         tree: (sha) => this.client.readCommitTree(sha),
+        ...(enrolled && expectedTree === undefined
+          ? { requireTree: true }
+          : {}),
       },
       mergeSha,
       merge.expectedBase,

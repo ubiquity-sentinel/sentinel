@@ -782,6 +782,23 @@ export async function reconcileMergeIntent(
     );
   }
   if (pull.state === "merged" && pull.mergeSha !== null) {
+    if (
+      deps.github.privateGate !== undefined &&
+      (pull.number !== record.target.pr ||
+        pull.headRef !== record.target.branch ||
+        pull.head !== record.target.head)
+    ) {
+      return persistWork(
+        deps,
+        context,
+        markTerminalBlocked(
+          record,
+          "other",
+          "private gate merge landed outside its recorded pull and head",
+          deps.clock.now(),
+        ),
+      );
+    }
     if (pull.head !== record.target.head) {
       if (
         pull.number === record.target.pr &&

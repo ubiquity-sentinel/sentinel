@@ -2,7 +2,7 @@
 
 ## Opt-in gate for private target CI (2026-11-30)
 
-An enrolled private controller can run a target's own CI in a separate private repository in its billing organization. Enrollment pins both repository IDs, the workflow path and blob, the dispatch event and a coverage assertion. A changed base workflow needs a new assertion. A public controller refuses enrollment. Unenrolled targets continue on the existing delivery path.
+An enrolled private controller can run a target's own CI in a separate private repository in its billing organization. Enrollment pins both repository IDs, the workflow path and blob, the dispatch event and a coverage assertion. A changed base workflow needs a new assertion. The pilot also requires its owner to assert an exclusive base-writer window for the enrolled base. GitHub's merge request accepts an expected head. The existing per-base queue orders Sentinel writes, and the operator excludes other writers during the window. An unexpected landed tree or parent prevents a success receipt. A public controller refuses enrollment. Unenrolled targets continue on the existing delivery path.
 
 The controller stages the exact PR merge tree as a parentless commit and records its request before dispatch. A subsequent controller pass verifies the original ref, commit, workflow, run attempt and expected runner jobs. Recovery uses the first-created run on the request ref. After an ambiguous send, a later pass can retry the same ref once the existing review settlement interval has elapsed. Additional runs contribute to the minutes estimate.
 

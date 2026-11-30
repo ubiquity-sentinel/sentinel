@@ -178,6 +178,101 @@ Deno.test("private gate resumes the launcher's V1 merge intent and delivers with
   }
 });
 
+Deno.test("private gate reconciles a process-loss landing using the immutable tested candidate", async (t) => {
+  for (
+    const landing of [
+      "exact",
+      "different tree",
+      "reversed parents",
+      "unreadable tree",
+    ] as const
+  ) {
+    await t.step(landing, async () => {
+      const { rig, record } = await ciFirstRig("gate-process-loss", {
+        ...ready,
+        checks: noCi(),
+      });
+      const enrollment = enroll(rig, () => {
+        throw new Error("a merged pull has no live gate subject");
+      });
+      try {
+        const before = await rig.snapshot();
+        const review = before.reviews[0]!;
+        const state = await rig.store.readRepair();
+        assert.ok(state.ok && state.value.status === "found");
+        const head = state.value.head;
+        const written = await rig.store.writeRepair({
+          ...before,
+          sequence: before.sequence + 1,
+          stateHead: head,
+          work: [{
+            ...record,
+            intent: {
+              kind: "merge",
+              key: mergeIntentKey(7, SHA3),
+              branch: BRANCH,
+              startedAt: T0,
+              expectedHead: SHA3,
+              observedBase: SHA1,
+              pr: 7,
+              requestId: review.requestId,
+              resultId: review.resultId,
+            },
+          }],
+        }, head);
+        assert.ok(written.ok && written.value.status === "applied");
+        const pull = rig.github.candidatePullRequests.get(7)!;
+        rig.github.candidatePullRequests.set(7, {
+          ...pull,
+          state: "merged",
+          mergeSha: SHA4,
+        });
+        const treeReads: string[] = [];
+        Object.assign(rig.github, {
+          readCommitParents: (sha: typeof SHA1) => {
+            assert.equal(sha, SHA4);
+            return Promise.resolve(portOk(
+              landing === "reversed parents" ? [SHA3, SHA1] : [SHA1, SHA3],
+            ));
+          },
+          readCommitTree: (sha: typeof SHA1) => {
+            treeReads.push(sha);
+            const tree = sha === SHA3 || landing === "exact"
+              ? SHA2
+              : landing === "unreadable tree"
+              ? null
+              : SHA1;
+            return Promise.resolve(portOk(tree));
+          },
+        });
+        await rig.entry();
+        const observed = await rig.snapshot();
+        assert.equal(
+          observed.releaseRequests.length,
+          landing === "exact" ? 1 : 0,
+        );
+        const current = taskRecord(observed);
+        if (landing === "exact") {
+          assert.deepEqual(treeReads, [SHA4, SHA3]);
+        } else if (landing === "unreadable tree") {
+          assert.equal(current.wait?.reason, "unavailable");
+          assert.equal(current.intent?.kind, "merge");
+        } else {
+          assert.match(
+            current.blocker?.message ?? "",
+            /different tree|parents/,
+          );
+        }
+        assert.equal(rig.github.calls.includes("merge"), false);
+        assert.equal(enrollment.calls.length, 0);
+        assert.deepEqual(observed.reservations, before.reservations);
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
+});
+
 Deno.test("private gate preserves a red target job when another job and status use that name", async () => {
   const { rig } = await ciFirstRig("gate-native-red", {
     ...ready,

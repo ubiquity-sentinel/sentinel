@@ -338,6 +338,12 @@ export async function gateReviewedDelivery(
       return step(await routeGateFailure(deps, context, record));
     case "passed": {
       if (target.kind === "waiting") return wait("target checks still running");
+      const deliveryOrder = () =>
+        record.intent?.kind === "merge"
+          ? null
+          : deliveryQueueDeferral(deps, context, record, live.subject.base);
+      const ahead = deliveryOrder();
+      if (ahead !== null) return step(ahead);
       const { workId, tree } = decision.receipt.request.binding;
       return {
         kind: "passed",
@@ -395,12 +401,13 @@ export async function gateReviewedDelivery(
               : beforeIntent.kind;
             return { kind: "deferred", detail: `private gate: ${reason}` };
           }
-          return deps.clock.now() >= context.bounds.runDeadline
-            ? {
+          if (deps.clock.now() >= context.bounds.runDeadline) {
+            return {
               kind: "margin",
               detail: "private gate crossed the merge deadline",
-            }
-            : null;
+            };
+          }
+          return deliveryOrder();
         },
       };
     }
