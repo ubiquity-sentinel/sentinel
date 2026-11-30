@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { INACTIVE_CI_MINUTES } from "../../src/budget/ci-minutes.ts";
 import { runHostedClosurePass } from "../../ops/hosted-autonomy-closure-pass.ts";
+import {
+  isHostedRetired,
+  planHostedRetirements,
+} from "../../ops/hosted-autonomy-closures.ts";
+import { runHostedRetiredPullPass } from "../../ops/hosted-autonomy-retired-pulls.ts";
+import { refundedReviewIntentStatus } from "../../src/repair/loop-accounting.ts";
+import { reviewOperationKey } from "../../src/repair/keys.ts";
 import { HOSTED_AUTONOMY_RETIRED } from "../../ops/hosted-autonomy-policy.ts";
 import {
   createHostedAutonomyScopes,
@@ -11,7 +18,7 @@ import { makeRig, repairSnapshot } from "./hosted-autonomy-rig.ts";
 import { hostedIssueKey } from "../../ops/hosted-autonomy-policy.ts";
 import { reservation, T0 } from "../state/helpers.ts";
 
-async function fixture(count: number) {
+async function fixture(count: number, unprovedRefund = false) {
   const records = Array.from({ length: count }, (_, index) => {
     const original = foreignRecord();
     const issue = index + 1;
@@ -25,6 +32,23 @@ async function fixture(count: number) {
         branch: `sentinel/repair/${id}`,
         pr: issue,
       },
+      intent: unprovedRefund
+        ? {
+          kind: "review_request",
+          key: reviewOperationKey(
+            issue,
+            original.target.head!,
+            original.counters.reviewRounds + 1,
+          ),
+          startedAt: T0 + 1000,
+          branch: `sentinel/repair/${id}`,
+          expectedHead: original.target.head,
+          observedBase: original.target.base,
+          pr: issue,
+          requestId: `retirement-charge-${index}`,
+          resultId: null,
+        }
+        : null,
     });
   });
   const charges = records.map((record, index) =>
@@ -32,8 +56,13 @@ async function fixture(count: number) {
       repository: record.repository,
       taskId: record.id,
       head: record.target.head,
-      outcome: "submitted",
+      purpose: unprovedRefund ? "review_request" : "implementation",
+      attempt: unprovedRefund ? record.counters.reviewRounds + 1 : 1,
+      outcome: unprovedRefund ? "confirmed_not_submitted" : "submitted",
       settledAt: T0 + 2000,
+      proofRef: unprovedRefund
+        ? "artifact://sentinel/review-checkout/another-reservation"
+        : null,
     })
   );
   const { rig, github } = await makeRig("retirement-throughput", {
@@ -203,6 +232,123 @@ Deno.test("retirement throughput: slow and failed reads drain without manufactur
   } finally {
     releaseFirst();
     await scanning;
+    await Deno.remove(f.rig.tmp, { recursive: true });
+  }
+});
+
+Deno.test("retirement throughput: an unproved refund retires once and its orphaned pull settles next pass", async () => {
+  const f = await fixture(1, true);
+  try {
+    const [record] = f.records;
+    const { pr, branch, head } = record.target;
+    assert.ok(pr !== null && branch !== null && head !== null);
+    assert.equal(
+      refundedReviewIntentStatus(f.context.snapshot, record),
+      "unproved",
+    );
+    let statusReads = 0, pullReads = 0, closes = 0, comments = 0;
+    let open = true;
+    f.github.readPullStatus = (number) => {
+      statusReads++;
+      return Promise.resolve({ number, state: "open", merged: false });
+    };
+    f.github.listPullsByHeadRef = (ref) => {
+      assert.equal(ref, branch);
+      pullReads++;
+      return Promise.resolve([{
+        number: pr,
+        state: open ? "open" : "closed",
+        merged: false,
+        headSha: head,
+        headRef: branch,
+        baseRef: "main",
+        author: "ubiquity-sentinel[bot]",
+      }]);
+    };
+    f.github.readIssueClosingCommit = (issue) => {
+      assert.equal(issue, record.related.issueNumber);
+      return Promise.resolve({ open: false, closingCommit: null });
+    };
+    f.github.closePull = (number) => {
+      assert.equal(number, pr);
+      closes++;
+      open = false;
+      return Promise.resolve(true);
+    };
+    f.github.commentIssue = (number) => {
+      assert.equal(number, pr);
+      comments++;
+      return Promise.resolve(true);
+    };
+
+    const deps = f.context.deps;
+    const firstPass = f.now();
+    const retirement = await runHostedClosurePass(f.context);
+    assert.equal(retirement?.reason, "retired_records");
+    assert.equal(f.rig.writes, 1);
+    assert.deepEqual(f.context.snapshot.work[0].intent, record.intent);
+    assert.deepEqual(
+      await runHostedRetiredPullPass(deps, Infinity, deps.state, firstPass),
+      [],
+      "the retirement cycle must not read or close the pull",
+    );
+    assert.equal(pullReads, 0);
+
+    f.advance(1);
+    const secondPass = f.now();
+    await runHostedClosurePass(f.context);
+    assert.equal(
+      f.rig.writes,
+      1,
+      "retirement must not rewrite the row next pass",
+    );
+    assert.equal(
+      statusReads,
+      1,
+      "retired intents must not trigger status reads",
+    );
+    assert.ok(isHostedRetired(f.context.snapshot.work[0]));
+    for (const closed of [false, true]) {
+      assert.deepEqual(
+        planHostedRetirements(
+          f.context.snapshot,
+          f.context.closedIssues,
+          closed ? new Set([record.id]) : new Set(),
+          undefined,
+          closed ? new Set() : new Set([record.id]),
+        ),
+        [],
+        "an open or closed pull cannot re-plan an already retired intent",
+      );
+    }
+    await runHostedRetiredPullPass(deps, Infinity, deps.state, secondPass);
+    assert.equal(pullReads, 1);
+    assert.equal(closes, 1);
+    assert.equal(comments, 1);
+    assert.equal(f.rig.writes, 2, "settlement is the only later write");
+    const read = await f.rig.state.readRepair();
+    assert.ok(read.ok && read.value.status === "found");
+    const settled = read.value.snapshot.work[0];
+    assert.equal(settled.blocker?.since, firstPass);
+    assert.equal(settled.retiredPullClosure?.outcome, "closed");
+    assert.deepEqual(settled.intent, record.intent);
+    assert.deepEqual(settled.counters, record.counters);
+    assert.deepEqual(read.value.snapshot.reservations, f.charges);
+
+    f.context.snapshot = read.value.snapshot;
+    f.context.observedHead = read.value.head;
+    f.advance(1);
+    await runHostedClosurePass(f.context);
+    assert.deepEqual(
+      await runHostedRetiredPullPass(deps, Infinity, deps.state, f.now()),
+      [],
+    );
+    assert.equal(statusReads, 1);
+    assert.equal(pullReads, 1);
+    assert.equal(closes, 1);
+    assert.equal(comments, 1);
+    assert.equal(f.rig.writes, 2, "a settled retired record is a no-op");
+  } finally {
     await Deno.remove(f.rig.tmp, { recursive: true });
   }
 });
