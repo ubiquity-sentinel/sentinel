@@ -264,7 +264,10 @@ export async function resumeBaseSatisfaction(
   }
   using checkout = deps.github.tryAcquireOrdinaryReviewCheckout?.();
   if (checkout === null) {
-    return { kind: "deferred", detail: "independent review checkout is in use" };
+    return {
+      kind: "deferred",
+      detail: "independent review checkout is in use",
+    };
   }
   const round = Math.max(
     record.counters.reviewRounds,
