@@ -16,6 +16,7 @@ import {
 } from "../contracts/ports.ts";
 import type {
   PrivateGateDeliveryPortV1,
+  PrivateGateGitV1,
   PrivateGateRepositoryV1,
   PrivateGateStoreV1,
   PrivateGateSubjectV1,
@@ -39,7 +40,6 @@ import { GitPrivateGateStore } from "../state/private-gate-store.ts";
 import { SENTINEL_APP_ID, SENTINEL_APP_SLUG } from "./hosted-app-grant.ts";
 import { isLocalRepairIssue } from "./local-github.ts";
 import { createPrivateGateController } from "./private-gate-controller.ts";
-import { createPrivateGateGitV1 } from "./private-gate-git.ts";
 import {
   consumePrivateGateTokenFileV1,
   PRIVATE_GATE_TOKEN_FILE_ENV,
@@ -210,19 +210,26 @@ export function createPrivateGateHostV1(
       clock: input.clock,
       http: boundedHttp,
     });
-    const git = createPrivateGateGitV1({
-      readRepository: (repo) => readJson(repo, ""),
-      targetToken: (repo) =>
-        Promise.resolve(
-          sameRepository(repo, enrollment.target) ? targetToken : null,
-        ),
-      gateToken: (repo) =>
-        Promise.resolve(
-          sameRepository(repo, enrollment.gate) ? gateToken : null,
-        ),
-      tempRoot: input.scratch,
-      path: input.trustedPath,
-    });
+    // The workflow parser belongs to an opted-in gate operation. Keep its
+    // dependency out of cold ordinary and matrix startup graphs.
+    let gateGit: Promise<PrivateGateGitV1> | undefined;
+    const loadGateGit = () =>
+      gateGit ??= import("./private-gate-git.ts").then(
+        ({ createPrivateGateGitV1 }) =>
+          createPrivateGateGitV1({
+            readRepository: (repo) => readJson(repo, ""),
+            targetToken: (repo) =>
+              Promise.resolve(
+                sameRepository(repo, enrollment.target) ? targetToken : null,
+              ),
+            gateToken: (repo) =>
+              Promise.resolve(
+                sameRepository(repo, enrollment.gate) ? gateToken : null,
+              ),
+            tempRoot: input.scratch,
+            path: input.trustedPath,
+          }),
+      );
     const validate = async (subject: PrivateGateSubjectV1) => {
       const current = await validatePrivateGateSubjectV1(
         enrollment.target,
@@ -236,7 +243,10 @@ export function createPrivateGateHostV1(
     const coordinator = createPrivateGateController({
       enrollment,
       store,
-      git,
+      git: {
+        prepare: async (...args) => (await loadGateGit()).prepare(...args),
+        stage: async (...args) => (await loadGateGit()).stage(...args),
+      },
       remote: createPrivateGateRestV1({
         tokenFor,
         http: privateHttp,

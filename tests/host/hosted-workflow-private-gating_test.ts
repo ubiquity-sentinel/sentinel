@@ -319,3 +319,30 @@ Deno.test("private gating: the paced cycle and the weekly sync run on the privat
     /private="https:\/\/github\.com\/\$\{GITHUB_REPOSITORY\}\.git"/,
   );
 });
+
+Deno.test("private gate inputs reach only the scoped repair and matrix planner launchers", async () => {
+  const supervisor = jobs(await workflow("supervisor.yml"));
+  const gateInputs = [
+    "SENTINEL_PRIVATE_GATE_ENROLLMENT",
+    "SENTINEL_PRIVATE_GATE_TOKEN_FILE",
+  ];
+  for (const jobName of ["repair", "matrix_plan"]) {
+    const launch = steps(supervisor[jobName]).find(({ run }) =>
+      typeof run === "string" && run.includes("src/host/hosted-runtime.ts")
+    );
+    assert.ok(launch, `${jobName} must launch the protected runtime`);
+    const env = launch.env as Obj;
+    const granted = /--allow-env=([A-Z0-9_,]+)/.exec(String(launch.run))?.[1]
+      .split(",");
+    for (const input of gateInputs) {
+      assert.ok(Object.hasOwn(env, input), `${jobName} must bind ${input}`);
+      assert.ok(granted?.includes(input), `${jobName} must grant ${input}`);
+    }
+  }
+  for (const jobName of ["matrix_cell", "repair_cell"]) {
+    const job = JSON.stringify(supervisor[jobName]);
+    for (const input of gateInputs) {
+      assert.ok(!job.includes(input), `${jobName} must lack ${input}`);
+    }
+  }
+});
