@@ -469,6 +469,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     workflowBlob: HEAD,
     event: "workflow_dispatch" as const,
     dispatchCoversPullRequest: true,
+    ciPaths: [],
   };
   const result = await readFinalizedPrivateGateMinutes({
     startHead: start,

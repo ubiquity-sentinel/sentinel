@@ -39,6 +39,7 @@ const enrollment: PrivateGateEnrollmentV1 = {
   workflowBlob: head,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
+  ciPaths: [],
 };
 const raw = JSON.stringify({ version: 1, targets: [enrollment] });
 const privateTokenFile = "/runner-temp/sentinel-private-gate-test";

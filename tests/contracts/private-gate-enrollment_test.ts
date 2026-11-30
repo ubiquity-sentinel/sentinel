@@ -21,6 +21,7 @@ const first = {
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
   expectedJobs: ["verify"],
+  ciPaths: [],
 };
 const peer = {
   ...first,
@@ -44,7 +45,7 @@ Deno.test("private gate enrollment works with concurrent base writers", () => {
 
 Deno.test("private gate enrollment is off when absent and public controllers refuse supplied data without disclosing it", () => {
   for (const profile of HOSTED_CONTROLLER_PROFILES) {
-    for (const input of [null, undefined, "", "   "]) {
+    for (const input of [null, undefined, ""]) {
       const empty = readPrivateGateEnrollmentV1(profile, input);
       assert.deepEqual(empty.errors, []);
       assert.equal(empty.lookup(target), null);

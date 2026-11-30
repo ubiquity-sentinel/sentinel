@@ -596,6 +596,7 @@ export async function main(): Promise<void> {
   });
   if (job === "finalize" && HOSTED_CONTROLLER_PROFILE.privateGate) {
     await emitHostedPrivateGateMinutes({
+      profile: HOSTED_CONTROLLER_PROFILE,
       env: (name) => {
         try {
           return Deno.env.get(name);

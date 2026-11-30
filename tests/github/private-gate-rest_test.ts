@@ -49,6 +49,7 @@ const ENROLLMENT: PrivateGateEnrollmentV1 = {
   workflowBlob: BLOB,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
+  ciPaths: [],
   expectedJobs: ["validate", "test"],
 };
 

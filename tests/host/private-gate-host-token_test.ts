@@ -24,6 +24,7 @@ const enrollment: PrivateGateEnrollmentV1 = {
   workflowBlob: "a".repeat(40) as GitSha,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
+  ciPaths: [],
 };
 const now = () => Date.parse("2026-01-01T00:00:00Z");
 const token = "fixture-gate-credential";

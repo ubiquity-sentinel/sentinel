@@ -17,7 +17,7 @@ export interface PrivateGateEnrollmentV1 {
   dispatchCoversPullRequest: boolean;
   expectedJobs?: readonly string[];
   /** Additional target-owned CI control files/directories that must match the base. */
-  ciPaths?: readonly string[];
+  ciPaths: readonly string[];
 }
 
 export interface PrivateGateSubjectV1 {

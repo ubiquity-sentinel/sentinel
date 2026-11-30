@@ -1,6 +1,7 @@
-import { HOSTED_CONTROLLER_PROFILE } from "../src/contracts/hosted-controller-deployment.ts";
+import type { HostedControllerProfileV1 } from "../src/contracts/hosted-controller-deployment.ts";
 import type { StateReadView } from "../src/contracts/ports.ts";
 import {
+  PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
   PRIVATE_GATE_ENROLLMENT_VARIABLE,
   readPrivateGateEnrollmentV1,
 } from "../src/contracts/private-gate-enrollment.ts";
@@ -19,19 +20,28 @@ import {
 
 /** Compose reporting only on the protected, enrolled private finalizer. */
 export async function emitHostedPrivateGateMinutes(input: {
+  profile: HostedControllerProfileV1;
   env(name: string): string | undefined;
   stepSummaryPath: string | undefined;
   targetToken: string;
   state: Pick<StateReadView, "readRepair" | "readRepairAt">;
   gateStore: Omit<GitStateStoreOptions, "role">;
 }): Promise<void> {
-  if (!HOSTED_CONTROLLER_PROFILE.privateGate || !input.stepSummaryPath) {
+  if (!input.profile.privateGate || !input.stepSummaryPath) {
     return;
   }
-  const { enrollments } = readPrivateGateEnrollmentV1(
-    HOSTED_CONTROLLER_PROFILE,
+  const { enrollments, documentFault } = readPrivateGateEnrollmentV1(
+    input.profile,
     input.env(PRIVATE_GATE_ENROLLMENT_VARIABLE),
   );
+  if (documentFault) {
+    await Deno.writeTextFile(
+      input.stepSummaryPath,
+      `\n${PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR}\n`,
+      { append: true },
+    );
+    return;
+  }
   if (enrollments.length === 0) return;
   const store = new GitPrivateGateStore(input.gateStore);
   const tokens = consumePrivateGateTokenFileV1(
