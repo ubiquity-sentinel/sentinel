@@ -10,6 +10,7 @@ import {
 } from "../../src/repair/owner-landing.ts";
 import { asWorkItemId } from "../../src/contracts/brands.ts";
 import { candidateBranch } from "../../src/repair/keys.ts";
+import { PRIVATE_GATE_AUTHORITY_PATHS } from "../fixtures/private-gate-authority-paths.ts";
 import { SHA1, workRecord } from "../state/helpers.ts";
 import { positiveLifecycle } from "../repair/loop-candidate-fixtures.ts";
 import {
@@ -182,34 +183,6 @@ Deno.test("hosted authority: configured paths stay in the template and self sele
     new Set(REDUCED_AUTHORITY_PATHS),
   );
 });
-
-const PRIVATE_GATE_AUTHORITY_PATHS = [
-  "ops/hosted-autonomy-private-gate.ts",
-  "ops/private-gate-minutes-finalize-host.ts",
-  "ops/private-gate-minutes-finalize.ts",
-  "ops/private-gate-minutes-main.ts",
-  "ops/private-gate-token.ts",
-  "src/contracts/private-gate-enrollment.ts",
-  "src/contracts/private-gate.ts",
-  "src/github/port-merge-private-gate.ts",
-  "src/github/private-gate-comment.ts",
-  "src/github/private-gate-native.ts",
-  "src/github/private-gate-read.ts",
-  "src/github/private-gate-rest.ts",
-  "src/github/private-gate-verification.ts",
-  "src/host/private-gate-controller.ts",
-  "src/host/private-gate-git-objects.ts",
-  "src/host/private-gate-git-workflows.ts",
-  "src/host/private-gate-git.ts",
-  "src/host/private-gate-host.ts",
-  "src/host/private-gate-token.ts",
-  "src/repair/private-gate-delivery-queue.ts",
-  "src/repair/private-gate-delivery.ts",
-  "src/repair/private-gate-landing.ts",
-  "src/repair/private-gate-target-checks.ts",
-  "src/state/private-gate-landing.ts",
-  "src/state/private-gate-store.ts",
-];
 
 Deno.test("hosted authority: every private gate authority path requires owner landing", () => {
   const priorConfig = createLocalRepositoryConfig();

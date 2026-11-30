@@ -19,6 +19,7 @@ import {
   sentinelNeverMerges,
   withOwnerLanding,
 } from "../../src/repair/owner-landing.ts";
+import { PRIVATE_GATE_AUTHORITY_PATHS } from "../fixtures/private-gate-authority-paths.ts";
 import { T0, workRecord } from "../state/helpers.ts";
 
 const named = {
@@ -114,7 +115,7 @@ Deno.test("owner landing policy: a target's publication validates only credentia
   // A flag can never lift a credential path, on any repository; Sentinel's
   // own `.github/` is refused whole.
   const forged = { ownerLanding: { paths: [".env"], since: 1 } };
-  assert.equal(GATE_AUTHORITY_PATHS.length, 22);
+  assert.deepEqual(GATE_AUTHORITY_PATHS, PRIVATE_GATE_AUTHORITY_PATHS);
   assert.deepEqual(
     publicationProtectedPaths(named.protectedPaths, SELF, forged),
     [
@@ -122,7 +123,7 @@ Deno.test("owner landing policy: a target's publication validates only credentia
       "ops/",
       ".github/workflows/",
       ".env",
-      ...GATE_AUTHORITY_PATHS,
+      ...PRIVATE_GATE_AUTHORITY_PATHS,
       ".github/",
     ],
   );
@@ -225,7 +226,7 @@ Deno.test("owner landing policy: Sentinel's own protected changes publish for it
     [
       "src/repair/loop-records.ts",
       ".github/workflows/",
-      ...GATE_AUTHORITY_PATHS,
+      ...PRIVATE_GATE_AUTHORITY_PATHS,
       ".github/",
     ],
   );
