@@ -105,22 +105,36 @@ Deno.test("step line: one cycle prints at most its bound, and junk is never prin
 });
 
 Deno.test("step line: a recognized deferral carries its closed reason code", () => {
+  const reviewFirstReasons = [
+    "review_first_evidence_capacity",
+    "review_first_missing_pull_identity",
+    "review_first_invalid_operation",
+    "review_first_invalid_evidence",
+    "review_first_review_authorization",
+    "review_first_accounting",
+    "review_first_invalid_work_transition",
+  ] as const;
   const lines: string[] = [];
-  const log = createStepLog((line) => lines.push(line), 10);
+  const log = createStepLog((line) => lines.push(line));
   const record = {
     id: asWorkItemId("issue-ubiquity-sentinel-254"),
     nextStep: "work",
   } as const;
   log(record, "deferred", 1, `${DELIVERY_QUEUE_DEFERRED_PREFIX}issue-9 first`);
   log(record, "deferred", 2, `${CI_VALIDATION_DEFERRED_PREFIX}issue-9 first`);
-  log(record, "deferred", 3, "review PR observation unavailable");
+  const detail = "review PR observation unavailable for issue-9";
+  log(record, "deferred", 3, detail);
   log(record, "progress", 4);
+  for (const [index, reason] of reviewFirstReasons.entries()) {
+    log(record, "deferred", index + 5, detail, reason);
+  }
   const parsed = lines.map((line) => JSON.parse(line));
   assert.deepEqual(parsed.map((line) => line.reason ?? null), [
     "delivery_line",
     "ci_line",
     null,
     null,
+    ...reviewFirstReasons,
   ], "only a recognized deferral names a reason");
   for (const line of parsed) {
     assert.deepEqual(parseStepLine(line), line, "exact closed shape");
@@ -133,9 +147,18 @@ Deno.test("step line: a recognized deferral carries its closed reason code", () 
   // The reason is a closed vocabulary: anything else is not a step line.
   assert.equal(parseStepLine({ ...parsed[0], reason: "something" }), null);
   assert.equal(parseStepLine({ ...parsed[0], reason: 7 }), null);
-  assert.deepEqual([...STEP_LINE_REASONS], ["delivery_line", "ci_line"]);
+  assert.equal(
+    parseStepLine({ ...parsed[0], reason: `${reviewFirstReasons[0]} issue-9` }),
+    null,
+  );
+  assert.deepEqual(STEP_LINE_REASONS, [
+    "delivery_line",
+    "ci_line",
+    ...reviewFirstReasons,
+  ]);
   assert.equal(stepLineReason(undefined), null);
   assert.equal(stepLineReason("delivery queue"), null);
+  assert.equal(stepLineReason(reviewFirstReasons[0]), null);
 });
 
 Deno.test("step line: a matrix-skip summary above the step-line bound round-trips", () => {
