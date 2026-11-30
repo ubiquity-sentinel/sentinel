@@ -14,6 +14,8 @@ import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import {
   mergeIntentKey,
   privateGateMergeIntentReference,
+  reviewOperationKey,
+  reviewReceiptId,
 } from "../../src/repair/keys.ts";
 import { buildPrompt } from "../../src/repair/model-port-prompt.ts";
 import { completedReceipt } from "./loop-review-fixtures.ts";
@@ -393,9 +395,12 @@ Deno.test("private gate preserves a red target job when another job and status u
   }
 });
 
-Deno.test("private gate can retry a verified red candidate without native base CI evidence", async () => {
+async function assertPrivateGateRedCorrection(
+  legacy?: ReturnType<typeof completedReceipt>,
+) {
   const { rig } = await ciFirstRig("gate-red-correction", {
     ...ready,
+    ...(legacy === undefined ? {} : { reviewRounds: 2, reviews: [legacy] }),
     checks: noCi(),
   });
   const baseModes: string[] = [];
@@ -436,6 +441,12 @@ Deno.test("private gate can retry a verified red candidate without native base C
     assert.match(prompt, /untrusted diagnostic data/);
     assert.doesNotMatch(prompt, /passed on its base/);
     const after = await rig.snapshot();
+    if (legacy !== undefined) {
+      assert.deepEqual(
+        after.reviews.find((item) => item.id === legacy.id),
+        legacy,
+      );
+    }
     assert.equal(taskRecord(after).target.head, SHA4);
     assert.equal(taskRecord(after).target.pr, 7);
     assert.equal(modelCharges(after).length, modelCharges(before).length + 1);
@@ -444,6 +455,19 @@ Deno.test("private gate can retry a verified red candidate without native base C
   } finally {
     await rig.ctx.cleanup();
   }
+}
+
+Deno.test("private gate can retry a verified red candidate without native base CI evidence", () =>
+  assertPrivateGateRedCorrection());
+
+Deno.test("the standing task-bound review lets a red private gate reach correction despite a retained legacy receipt", async () => {
+  const legacy = completedReceipt(7, SHA3, SHA1, {
+    id: await reviewReceiptId(reviewOperationKey(7, SHA3, 1), SHA3),
+    taskAcceptance: null,
+    completedAt: T0 + 500,
+    observedAt: T0 + 501,
+  });
+  await assertPrivateGateRedCorrection(legacy);
 });
 
 Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
