@@ -24,6 +24,8 @@
  * judges a workflow run's jobs with `completedJobNeverStarted`.
  */
 
+import type { GitHubCheckV1 } from "../contracts/ports.ts";
+
 /** GitHub's own Actions app on a check run. */
 export const ACTIONS_APP_SLUG = "github-actions";
 
@@ -180,4 +182,65 @@ export async function neverStartedRunIndexes(
   cache?: Map<string, boolean>,
 ): Promise<Set<number>> {
   return (await neverStartedRunVerdicts(runs, head, readJob, cache)).marked;
+}
+
+function positiveId(input: unknown): input is number {
+  return typeof input === "number" && Number.isSafeInteger(input) && input > 0;
+}
+
+/** Enrolled delivery judges each relevant completed job with its exact attempt. */
+export async function readEnrolledActionsJobs(
+  runs: readonly unknown[],
+  checks: readonly GitHubCheckV1[],
+  readJob: ActionsJobReadV1,
+): Promise<GitHubCheckV1[]> {
+  const { hasExecutedGateStep } = await import(
+    "./private-gate-verification.ts"
+  );
+  const failedNames = new Set(
+    checks.filter((check) =>
+      check.app === ACTIONS_APP_SLUG && check.status === "completed" &&
+      check.conclusion !== "success" && check.conclusion !== "skipped" &&
+      check.conclusion !== "neutral"
+    ).map((check) => check.name),
+  );
+  const observed: GitHubCheckV1[] = [];
+  for (const [index, check] of checks.entries()) {
+    if (
+      check.app !== ACTIONS_APP_SLUG || check.status !== "completed" ||
+      !failedNames.has(check.name) || check.conclusion === "skipped" ||
+      check.conclusion === "neutral"
+    ) {
+      observed.push(check);
+      continue;
+    }
+    const id = row(runs[index])?.id;
+    const body = positiveId(id)
+      ? row(await readJob(id).catch(() => null))
+      : null;
+    if (
+      body === null || !positiveId(id) || body.id !== id ||
+      body.head_sha !== check.head || body.status !== check.status ||
+      body.conclusion !== check.conclusion || body.name !== check.name
+    ) {
+      observed.push({ ...check, actionsJob: { kind: "unreadable" } });
+    } else if (completedJobNeverStarted(body, id, check.head) === true) {
+      observed.push({ ...check, neverStarted: true });
+    } else if (
+      positiveId(body.runner_id) && hasExecutedGateStep(body) &&
+      positiveId(body.run_id) && positiveId(body.run_attempt)
+    ) {
+      observed.push({
+        ...check,
+        actionsJob: {
+          kind: "executed",
+          runId: body.run_id,
+          attempt: body.run_attempt,
+        },
+      });
+    } else {
+      observed.push({ ...check, actionsJob: { kind: "unreadable" } });
+    }
+  }
+  return observed;
 }

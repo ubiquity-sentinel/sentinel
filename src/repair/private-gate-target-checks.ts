@@ -17,6 +17,30 @@ type TargetChecks =
   | { kind: "waiting" }
   | { kind: "failed"; failed: GitHubCheckV1[]; detail: string };
 
+function supersededBySuccessfulAttempt(
+  failed: GitHubCheckV1,
+  checks: readonly GitHubCheckV1[],
+): boolean {
+  const run = failed.actionsJob;
+  if (run?.kind !== "executed") return false;
+  const siblings = checks.filter((check) =>
+    check.actionsJob?.kind === "executed" &&
+    check.actionsJob.runId === run.runId &&
+    check.name === failed.name && check.head === failed.head
+  );
+  return siblings.filter((check) =>
+        check.actionsJob?.kind === "executed" &&
+        check.actionsJob.attempt === run.attempt
+      ).length === 1 && siblings.some((check) => {
+      const newer = check.actionsJob;
+      return newer?.kind === "executed" && newer.attempt > run.attempt &&
+        check.conclusion === "success" && siblings.filter((entry) =>
+            entry.actionsJob?.kind === "executed" &&
+            entry.actionsJob.attempt === newer.attempt
+          ).length === 1;
+    });
+}
+
 /**
  * GitHub's current check-run listing can contain jobs of the same name from
  * different workflows, alongside commit statuses of that name. A newer
@@ -45,8 +69,14 @@ export function privateGateTargetCheckState(
     other.set(producer, group);
   }
   const reported = [...separate, ...[...other.values()].flatMap(latestChecks)];
+  if (
+    reported.some((check) =>
+      check.status !== "completed" || check.actionsJob?.kind === "unreadable"
+    )
+  ) return { kind: "waiting" };
   const failed = reported.filter((check) =>
-    check.status === "completed" && !isGreenConclusion(check.conclusion)
+    !isGreenConclusion(check.conclusion) &&
+    !supersededBySuccessfulAttempt(check, reported)
   );
   if (failed.length > 0) {
     const names = [
@@ -62,12 +92,6 @@ export function privateGateTargetCheckState(
       detail: `CI checks failed: ${names.join(", ")}`,
     };
   }
-  if (
-    reported.some((check) =>
-      check.status === "in_progress" ||
-      (check.status === "queued" && check.startedAt !== null)
-    )
-  ) return { kind: "waiting" };
   return { kind: "ready" };
 }
 

@@ -199,15 +199,17 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     if (checks.value.head !== merge.expectedHead) {
       return blocked("checks_pending", pull.value.head);
     }
-    const checkState = requiredChecksState(
-      protections.requiredCheckNames,
-      checks.value.checks,
-    );
-    if (checkState === "pending") {
-      return blocked("checks_pending", pull.value.head);
-    }
-    if (checkState === "failed") {
-      return blocked("checks_failed", pull.value.head);
+    if (this.privateGate === undefined) {
+      const checkState = requiredChecksState(
+        protections.requiredCheckNames,
+        checks.value.checks,
+      );
+      if (checkState === "pending") {
+        return blocked("checks_pending", pull.value.head);
+      }
+      if (checkState === "failed") {
+        return blocked("checks_failed", pull.value.head);
+      }
     }
     // 2026-11-17: the executor's own content gate (`merge-content-gate.ts`):
     // no unprotected caller is the only barrier. The native self merge

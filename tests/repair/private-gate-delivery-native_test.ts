@@ -16,12 +16,14 @@ import {
   issueWire,
   makePort,
   mergeResponseWire,
+  rulesetWire,
   type ScriptEntry,
   SHA1,
   SHA2,
   SHA3,
   SHA4,
   SHA5,
+  statusChecksRuleWire,
   structuredCompletedFixture,
   T0,
 } from "../github/helpers.ts";
@@ -123,6 +125,8 @@ function nativePort(options: {
   liveStatuses?: unknown[];
   editedIssueBody?: string;
   optedOutIssue?: boolean;
+  requiredCheck?: boolean;
+  actionsJobs?: Record<number, unknown>;
 } = {}) {
   const latest = options.liveRuns ?? [];
   const service = new FakeReviewService();
@@ -134,8 +138,18 @@ function nativePort(options: {
     pullEntry(pull),
     reviewsRead([completion.review]),
     commentsRead([]),
-    ...rulesRead([], []),
-    ...checksRead([], false, []),
+    ...rulesRead(
+      options.requiredCheck
+        ? [statusChecksRuleWire({
+          parameters: {
+            required_status_checks: [{ context: "validate" }],
+            strict_required_status_checks_policy: false,
+          },
+        })]
+        : [],
+      options.requiredCheck ? [rulesetWire()] : [],
+    ),
+    ...checksRead(options.requiredCheck ? latest : [], false, []),
     ...checksRead(latest, true, options.liveStatuses ?? []).map((entry) =>
       entry.urlPart.includes("/check-runs?")
         ? {
@@ -144,17 +158,17 @@ function nativePort(options: {
         }
         : entry
     ),
-    {
-      ...httpRespond("GET", ORIGINAL + "/actions/jobs/501", 200, {
-        id: 501,
-        head_sha: SHA1,
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "validate" }],
-        runner_id: 2,
-      }),
+    ...Object.entries(options.actionsJobs ?? { 501: actionsJob(501) }).map((
+      [id, job],
+    ) => ({
+      ...httpRespond(
+        "GET",
+        ORIGINAL + `/actions/jobs/${id}`,
+        job === null ? 404 : 200,
+        job,
+      ),
       repeat: true,
-    },
+    })),
     httpRespond("GET", `/issues/${ISSUE}`, 200, issueWire()),
     {
       ...httpRespond(
@@ -200,6 +214,117 @@ function nativePort(options: {
   Object.assign(port, { privateGate: gate });
   return { port, transport, calls };
 }
+
+function actionsJob(
+  id: number,
+  overrides: Record<string, unknown> = {},
+) {
+  const started = new Date(T0).toISOString();
+  const completed = new Date(T0 + 2_000).toISOString();
+  return {
+    id,
+    run_id: 71,
+    run_attempt: 1,
+    name: "validate",
+    head_sha: SHA1,
+    status: "completed",
+    conclusion: "failure",
+    runner_id: 3,
+    started_at: started,
+    completed_at: completed,
+    steps: [{
+      name: "validate",
+      status: "completed",
+      conclusion: "failure",
+      started_at: started,
+      completed_at: completed,
+    }],
+    ...overrides,
+  };
+}
+
+const actionsCheck = (id: number, overrides: Record<string, unknown> = {}) =>
+  checkRunWire({
+    id,
+    name: "validate",
+    app: { slug: "github-actions" },
+    conclusion: "failure",
+    started_at: new Date(T0 + id).toISOString(),
+    ...overrides,
+  });
+
+Deno.test("enrolled required contexts substitute only never-started jobs and genuine later success", async (t) => {
+  const failed = actionsCheck(501);
+  const later = actionsCheck(502, { conclusion: "success" });
+  for (
+    const [name, runs, jobs, expected] of [
+      ["two runner-zero failures", [failed, actionsCheck(502)], {
+        501: actionsJob(501, { runner_id: 0, steps: [] }),
+        502: actionsJob(502, { runner_id: 0, steps: [] }),
+      }, "merged"],
+      [
+        "started required failure",
+        [failed],
+        { 501: actionsJob(501) },
+        "checks_failed",
+      ],
+      ["later genuine attempt", [failed, later], {
+        501: actionsJob(501),
+        502: actionsJob(502, { run_attempt: 2, conclusion: "success" }),
+      }, "merged"],
+      ["unrelated later workflow run", [failed, later], {
+        501: actionsJob(501),
+        502: actionsJob(502, {
+          run_id: 72,
+          run_attempt: 2,
+          conclusion: "success",
+        }),
+      }, "checks_failed"],
+      ["later skipped job", [
+        failed,
+        actionsCheck(502, { conclusion: "skipped" }),
+      ], {
+        501: actionsJob(501),
+      }, "checks_failed"],
+      [
+        "later queued job",
+        [
+          failed,
+          actionsCheck(502, {
+            status: "queued",
+            conclusion: null,
+            started_at: null,
+            completed_at: null,
+          }),
+        ],
+        { 501: actionsJob(501) },
+        "checks_pending",
+      ],
+      ["unreadable job", [failed], { 501: null }, "checks_pending"],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport } = nativePort({
+        requiredCheck: true,
+        liveRuns: [...runs],
+        actionsJobs: jobs,
+        liveStatuses: [
+          commitStatusWire({ context: "validate", state: "success" }),
+        ],
+      });
+      const output = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      assert.ok(output.ok, JSON.stringify(output));
+      if (expected === "merged") assert.equal(output.value.outcome, "merged");
+      else assert.equal(blockedReason(output), expected);
+      assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
 
 Deno.test("private gate native entrypoint refuses an enrolled caller with no gate proof", async () => {
   const { port, transport, calls } = nativePort();
@@ -273,6 +398,10 @@ Deno.test("private gate native entrypoint refuses moved base and stale gate tree
 
 Deno.test("private gate native entrypoint requests all target runs and preserves an older failure", async () => {
   const { port, transport } = nativePort({
+    actionsJobs: {
+      501: actionsJob(501),
+      502: actionsJob(502, { run_id: 72, conclusion: "success" }),
+    },
     liveRuns: [
       checkRunWire({
         id: 501,

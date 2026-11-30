@@ -16,7 +16,10 @@ import {
 } from "./client-backup-ci.ts";
 import { GitHubClientIssues } from "./client-issues.ts";
 import { parseWith, repoPath } from "./client-response.ts";
-import { neverStartedRunIndexes } from "./never-started-job.ts";
+import {
+  neverStartedRunIndexes,
+  readEnrolledActionsJobs,
+} from "./never-started-job.ts";
 import {
   parseCheckRunWire,
   parseCheckSuiteMemberWire,
@@ -317,14 +320,26 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
     if (options?.liveInputsOnly !== true) {
       // A failed Actions run whose job never started is marked (bounded job
       // reads; an unreadable job keeps the run as reported).
-      const neverStarted = await neverStartedRunIndexes(
-        items,
-        sha,
-        (jobId) => this.readActionsJob(jobId),
-        this.jobVerdicts,
-      );
-      for (const index of neverStarted) {
-        checks[index] = { ...checks[index], neverStarted: true };
+      if (options?.includeAllRuns === true) {
+        checks.splice(
+          0,
+          checks.length,
+          ...await readEnrolledActionsJobs(
+            items,
+            checks,
+            (jobId) => this.readActionsJob(jobId),
+          ),
+        );
+      } else {
+        const neverStarted = await neverStartedRunIndexes(
+          items,
+          sha,
+          (jobId) => this.readActionsJob(jobId),
+          this.jobVerdicts,
+        );
+        for (const index of neverStarted) {
+          checks[index] = { ...checks[index], neverStarted: true };
+        }
       }
       checks.splice(
         0,
