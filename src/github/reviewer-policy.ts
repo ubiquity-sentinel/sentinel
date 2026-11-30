@@ -22,10 +22,6 @@ export function reviewCheckoutBusyProofRef(reservationId: string): string {
   return `artifact://sentinel/review-checkout/${reservationId}`;
 }
 
-export function reviewCheckoutBusyProofRef(reservationId: string): string {
-  return `artifact://sentinel/review-checkout/${reservationId}`;
-}
-
 /** Hard whole-review bound including owned settlement: twenty minutes. */
 export const MAX_REVIEW_TOTAL_MS = 1_200_000;
 
