@@ -208,8 +208,7 @@ export async function readEnrolledActionsJobs(
   for (const [index, check] of checks.entries()) {
     if (
       check.app !== ACTIONS_APP_SLUG || check.status !== "completed" ||
-      !failedNames.has(check.name) || check.conclusion === "skipped" ||
-      check.conclusion === "neutral"
+      !failedNames.has(check.name)
     ) {
       observed.push(check);
       continue;
@@ -224,23 +223,27 @@ export async function readEnrolledActionsJobs(
       body.conclusion !== check.conclusion || body.name !== check.name
     ) {
       observed.push({ ...check, actionsJob: { kind: "unreadable" } });
-    } else if (completedJobNeverStarted(body, id, check.head) === true) {
-      observed.push({ ...check, neverStarted: true });
-    } else if (
-      positiveId(body.runner_id) && hasExecutedGateStep(body) &&
-      positiveId(body.run_id) && positiveId(body.run_attempt)
-    ) {
-      observed.push({
-        ...check,
-        actionsJob: {
-          kind: "executed",
-          runId: body.run_id,
-          attempt: body.run_attempt,
-        },
-      });
-    } else {
-      observed.push({ ...check, actionsJob: { kind: "unreadable" } });
+      continue;
     }
+    const neverStarted =
+      completedJobNeverStarted(body, id, check.head) === true;
+    const attempt = positiveId(body.run_id) && positiveId(body.run_attempt)
+      ? { runId: body.run_id, attempt: body.run_attempt }
+      : undefined;
+    const nonExecuting = neverStarted || check.conclusion === "skipped" ||
+      check.conclusion === "neutral";
+    const actionsJob: GitHubCheckV1["actionsJob"] = attempt === undefined
+      ? { kind: "unreadable" }
+      : nonExecuting
+      ? { kind: "not_executed", ...attempt }
+      : positiveId(body.runner_id) && hasExecutedGateStep(body)
+      ? { kind: "executed", ...attempt }
+      : { kind: "unreadable", ...attempt };
+    observed.push({
+      ...check,
+      actionsJob,
+      ...(neverStarted ? { neverStarted } : {}),
+    });
   }
   return observed;
 }

@@ -149,10 +149,10 @@ export interface GitHubCheckV1 {
   app?: string;
   /** Exact producer namespace on an enrolled all-runs read. Never persisted. */
   origin?: { kind: "check_run" | "commit_status"; producer: string | null };
-  /** Exact started-job proof for an enrolled Actions check, or an unresolved read. */
+  /** Exact job-attempt membership and execution evidence for an enrolled read. */
   actionsJob?:
-    | { kind: "executed"; runId: number; attempt: number }
-    | { kind: "unreadable" };
+    | { kind: "executed" | "not_executed"; runId: number; attempt: number }
+    | { kind: "unreadable"; runId?: number; attempt?: number };
 }
 
 /** The backup CI receipt a stand-in check carries (never persisted). */

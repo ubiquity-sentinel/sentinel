@@ -348,6 +348,49 @@ Deno.test("enrolled required contexts substitute only never-started jobs and gen
   }
 });
 
+Deno.test("a private gate rerun cannot clear a failure when either attempt has a same-name sibling", async (t) => {
+  for (
+    const [name, runId, attempt, expected] of [
+      ["skipped sibling of the failed job", 71, 1, "checks_failed"],
+      ["skipped sibling of the successful job", 71, 2, "checks_failed"],
+      ["same name in a different workflow run", 72, 2, "merged"],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport } = nativePort({
+        liveRuns: [
+          actionsCheck(501),
+          actionsCheck(502, { conclusion: "skipped" }),
+          actionsCheck(503, { conclusion: "success" }),
+        ],
+        actionsJobs: {
+          501: actionsJob(501),
+          502: actionsJob(502, {
+            run_id: runId,
+            run_attempt: attempt,
+            conclusion: "skipped",
+            runner_id: null,
+            steps: [],
+          }),
+          503: actionsJob(503, { run_attempt: 2, conclusion: "success" }),
+        },
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      if (expected === "merged") {
+        assert.ok(result.ok && result.value.outcome === "merged");
+      } else {
+        assert.equal(blockedReason(result), expected);
+      }
+      assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
+
 Deno.test("a verified private gate cannot waive an unrelated required context", async (t) => {
   for (
     const [name, liveStatuses, expected] of [
