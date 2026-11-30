@@ -1,3 +1,11 @@
+import {
+  migrateReviewFirstRecord,
+  needsReviewFirstMigration,
+} from "./loop-review-first-migration.ts";
+import {
+  isIssueCandidateMode,
+  issueReviewFirstEnabled,
+} from "./issue-candidate-markers.ts";
 import { reconcileExistingPrs } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: cycle. */
@@ -133,6 +141,7 @@ async function* advanceSerialPass(
     }
   };
   const baseReviewAttempted = new Set<string>();
+  const migrationAttempted = new Set<string>();
 
   // One run-local attempt per task and legacy-loss phase: a phase is never
   // proved twice in the same run, even after a state reload.
@@ -266,6 +275,36 @@ async function* advanceSerialPass(
       continue;
     }
     if (takeover?.kind === "deferred") continue;
+
+    if (
+      !bootstrap &&
+      issueReviewFirstEnabled(deps)
+    ) {
+      const row = context.snapshot.work.find((r) =>
+        needsReviewFirstMigration(r) &&
+        !migrationAttempted.has(r.id) && !options.excludeRecords?.has(r.id) &&
+        deps.configs.some((c) =>
+          c.repository.owner === r.repository.owner &&
+          c.repository.name === r.repository.name &&
+          c.repository.installationId === r.repository.installationId
+        )
+      );
+      if (row) {
+        migrationAttempted.add(row.id);
+        const migrated = await migrateReviewFirstRecord(deps, context, row);
+        if (migrated?.kind === "state_error" || migrated?.kind === "margin") {
+          return { status: migrated.kind, detail: migrated.detail };
+        }
+        if (migrated?.kind === "progress") {
+          didWork = true;
+          tracking.steps++;
+          receiveWake(yield { kind: "progress" });
+        } else {
+          deferred.add(row.id);
+        }
+        continue;
+      }
+    }
 
     const baseReview = await resumeBaseSatisfaction(
       deps,
@@ -490,7 +529,8 @@ async function* advanceSerialPass(
       // only repeat that deferral, so it is skipped with no write or charge.
       // A record a review completion woke is always stepped.
       if (
-        !bootstrap && !awakened.has(id) && await gate.skips(context, record)
+        !bootstrap && !isIssueCandidateMode(record) && !awakened.has(id) &&
+        await gate.skips(context, record)
       ) continue;
       if (
         deps.externalImplementations === true &&

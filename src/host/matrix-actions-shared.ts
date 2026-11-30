@@ -105,6 +105,7 @@ export function targetDeps(
     budget: input.budget,
     ciMinutes: input.ciMinutes,
     externalImplementations: true,
+    issueReviewFirst: input.issueReviewFirst,
     // #335: hosted cells and ingest persist wait causes.
     recordWaitCauses: input.recordWaitCauses ?? HOSTED_RECORD_WAIT_CAUSES,
     legacyReviewCutoff: input.legacyReviewCutoff ?? null,

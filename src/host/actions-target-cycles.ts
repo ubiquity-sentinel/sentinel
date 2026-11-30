@@ -176,6 +176,7 @@ export interface ActionsRepairHostResultV1 {
 
 /** The exact capability set one multi-target host pass runs on. */
 export interface ActionsTargetCyclesInputV1 {
+  issueReviewFirst?: boolean;
   clock: Clock;
   state: StateReadView & RepairStateWriter;
   /** Every committed, usable target configuration, in setting order. */
@@ -320,7 +321,11 @@ export async function runActionsTargetCycles(
 ): Promise<ActionsTargetCyclesResultV1> {
   const flow = createActionsTargetFlow(input);
   try {
-    while (await flow.advance()) { /* one authoritative operation at a time */ }
+    do {
+      while (await flow.advance()) {
+        /* one authoritative operation at a time */
+      }
+    } while (await flow.waitForCandidateCompletion());
   } catch {
     // finish settles all owned sessions and preserves the recorded failure.
   }

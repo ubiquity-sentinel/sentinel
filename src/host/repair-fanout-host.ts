@@ -81,6 +81,7 @@ export function noRepairFanoutOutputs(): string {
  * plan file and the native outputs. Returns the published plan.
  */
 export async function publishRepairFanoutPlan(input: {
+  issueReviewFirst?: boolean;
   snapshot: RepairStateSnapshotV1;
   head: GitSha;
   configs: ActionsTargetCyclesInputV1["configs"];
@@ -89,6 +90,7 @@ export async function publishRepairFanoutPlan(input: {
   output: string;
 }): Promise<RepairFanoutPlanV1> {
   const plan = await planRepairFanoutV1({
+    issueReviewFirst: input.issueReviewFirst,
     snapshot: input.snapshot,
     head: input.head,
     configs: input.configs,
@@ -117,6 +119,7 @@ export async function publishRepairFanoutPlan(input: {
 
 /** Publish the plan, or the no-cell outputs when it cannot be planned. */
 export async function publishRepairFanoutOrNone(input: {
+  issueReviewFirst?: boolean;
   state: Pick<ActionsTargetCyclesInputV1["state"], "readRepair">;
   configs: ActionsTargetCyclesInputV1["configs"];
   run: { runId: number; runAttempt: number };
@@ -127,6 +130,7 @@ export async function publishRepairFanoutOrNone(input: {
     const read = await input.state.readRepair();
     if (read.ok && read.value.status === "found") {
       return await publishRepairFanoutPlan({
+        issueReviewFirst: input.issueReviewFirst,
         snapshot: read.value.snapshot,
         head: read.value.head,
         configs: input.configs,

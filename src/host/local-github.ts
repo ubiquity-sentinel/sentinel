@@ -72,6 +72,10 @@ import { codexChildEnv, type LocalSessionTracker } from "./local-client.ts";
 import { prepareReviewCheckout } from "./local-review-checkout.ts";
 import { refreshDevelopment } from "./local-git.ts";
 import { trustedGitPath } from "./local-io.ts";
+import { shareCandidateReviewCheckout } from "./issue-review-checkout.ts";
+import { CandidateReviewService } from "../github/candidate-review-service.ts";
+import { createIssueCandidateVerdictPublisher } from "../github/candidate-verdict-publication.ts";
+import { DEFAULT_FINDING_CAP } from "../github/port-contracts.ts";
 import { BaseTaskReviewService } from "../github/base-review-service.ts";
 import type { BaseTaskReviewGitHubV1 } from "../repair/loop-base-satisfaction.ts";
 
@@ -80,6 +84,9 @@ import type { BaseTaskReviewGitHubV1 } from "../repair/loop-base-satisfaction.ts
 // ---------------------------------------------------------------------------
 
 export interface LocalGitHubInputV1 {
+  /** Active trusted controller revision, independent of the original work record. */
+  controllerRevision?: GitSha;
+  priorIssuePublicationIdentity?: string;
   /** Trusted runtime composition only; produces a durable non-PR owner journal. */
   onOwnerSuccessorReviewPorts?: (
     ports: import("./owner-successor-acceptance.ts").OwnerSuccessorReviewPorts,
@@ -304,7 +311,7 @@ export function composeLocalGitHub(
   // checkout under trusted ownership and captures the immutable manifest from
   // that exact checkout. A failed restore or preparation propagates as this
   // operation's sanitized unavailability, never a host-wide exception.
-  const snapshotSource = {
+  const rawSnapshot = {
     capture: async (value: { base: GitSha; head: GitSha }) => {
       if (ensureCandidateObjects !== undefined) {
         const ensured = await ensureCandidateObjects({
@@ -325,7 +332,7 @@ export function composeLocalGitHub(
       return await snapshot.capture(value);
     },
   };
-  const reviewer = new CodexStructuredReviewer({
+  const rawReviewer = new CodexStructuredReviewer({
     // Trusted isolated client config retains gateway auth/routing; native mode
     // owns reviewer selection and sends no caller selection overrides.
     provider: GATEWAY_PROVIDER,
@@ -348,6 +355,20 @@ export function composeLocalGitHub(
           })
         ),
   });
+  const checkoutOwnership = shareCandidateReviewCheckout(
+    rawSnapshot,
+    rawReviewer,
+  );
+  const hostedCandidateReview =
+    input.state.issueCandidateReviews !== undefined &&
+    input.controllerRevision !== undefined &&
+    ensureCandidateObjects !== undefined;
+  const snapshotSource = hostedCandidateReview
+    ? checkoutOwnership.snapshot
+    : rawSnapshot;
+  const reviewer = hostedCandidateReview
+    ? checkoutOwnership.reviewer
+    : rawReviewer;
   if (
     isPublicControllerScopeV1(repository)
   ) {
@@ -596,6 +617,98 @@ export function composeLocalGitHub(
       trustedPath: input.trustedPath,
     }),
   });
+  const store = input.state.issueCandidateReviews;
+  if (store && input.controllerRevision && ensureCandidateObjects) {
+    const shared = {
+      client,
+      repository,
+      controllerRevision: input.controllerRevision,
+      clock: input.clock,
+      store,
+    };
+    const candidateReview = new CandidateReviewService({
+      ...shared,
+      baseBranch,
+      state: input.state,
+      ownerRunId: input.ownerExecution?.id ?? input.invocationId,
+      snapshot: rawSnapshot,
+      reviewer: rawReviewer,
+      acquireReviewCheckout: checkoutOwnership.acquireCandidate,
+      restoreCandidate: ensureCandidateObjects,
+      ...(custody instanceof ReviewOwnerChannelClient ? { custody } : {}),
+    });
+    const port: GitHubPort = host.port;
+    if (input.priorIssuePublicationIdentity !== undefined) {
+      Object.assign(port, {
+        priorIssuePublicationIdentity: input.priorIssuePublicationIdentity,
+      });
+    }
+    port.issueCandidateReview = {
+      restore: (record) => {
+        if (record.target.candidateState !== undefined) {
+          return candidateReview.restore(record);
+        }
+        const head = record.target.head;
+        if (
+          head === null || record.target.pr === null ||
+          record.repository.name !== repository.name ||
+          record.repository.owner !== repository.owner ||
+          record.repository.installationId !== repository.installationId
+        ) {
+          return Promise.resolve(
+            portError("invalid", "legacy candidate readback unavailable"),
+          );
+        }
+        return ensureCandidateObjects({
+          base: record.target.base,
+          head,
+          repository,
+        });
+      },
+      run: (request) => candidateReview.run(request),
+      submit: (request) => candidateReview.submit(request),
+      nextCompletion: () => candidateReview.nextCompletion(),
+      owns: (requestId) => candidateReview.owns(requestId),
+      recover: (request) => candidateReview.recover(request),
+      publish: createIssueCandidateVerdictPublisher({
+        ...shared,
+        reviewService,
+        baseBranch,
+        trustedPrAuthor: input.login,
+        publisher: input.login,
+        findingCap: DEFAULT_FINDING_CAP,
+      }),
+    };
+    const listen = port.onReviewCompletion?.bind(port);
+    port.onReviewCompletion = (listener) => {
+      const legacy = listen?.(listener);
+      const candidate = candidateReview.onCompletion(listener);
+      const checkout = checkoutOwnership.onAvailable(() =>
+        listener("issue-review:checkout-available")
+      );
+      return () => {
+        legacy?.();
+        candidate();
+        checkout();
+      };
+    };
+    const drain = port.drainReviews.bind(port);
+    port.drainReviews = async (request) => {
+      const [legacy, candidates] = await Promise.all([
+        drain(request),
+        candidateReview.drain(request),
+      ]);
+      if (!legacy.ok) return legacy;
+      return portOk({
+        ok: legacy.value.ok && candidates.ok,
+        operations: [...legacy.value.operations, ...candidates.operations],
+        faults: [...legacy.value.faults, ...candidates.faults],
+        deadline: request.deadline,
+        completedAt: Math.max(legacy.value.completedAt, candidates.completedAt),
+        interrupted: legacy.value.interrupted || candidates.interrupted,
+      });
+    };
+  }
   (host.port as BaseTaskReviewGitHubV1).baseTaskReview =
     new BaseTaskReviewService({
       client,

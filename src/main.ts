@@ -88,6 +88,7 @@ export class RepairReviewDrainError extends Error {
 
 /** The trusted capability set one repair entrypoint run receives. */
 export interface RepairEntrypointDepsV1 {
+  issueReviewFirst?: boolean;
   clock: Clock;
   /** Read-only repair/release view plus the one trusted repair writer.
    * Never a release writer: release records are mutated only by the release
@@ -254,6 +255,7 @@ export function createRepairInvocation(
       budget: deps.budget,
       ciMinutes: deps.ciMinutes,
       externalImplementations: deps.externalImplementations,
+      issueReviewFirst: deps.issueReviewFirst,
       legacyReviewCutoff: deps.legacyReviewCutoff ?? null,
     },
     {

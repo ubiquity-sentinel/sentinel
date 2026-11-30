@@ -1,3 +1,8 @@
+import {
+  isIssueCandidateMode,
+  pendingIssueCandidatePreservation,
+} from "./issue-candidate-markers.ts";
+import { needsReviewFirstMigration } from "./loop-review-first-migration.ts";
 /**
  * The repository fan-out plan of one supervisor run (issue #328).
  *
@@ -95,7 +100,14 @@ export function repairFanoutCellIdV1(
 const NON_DELEGATED_INTENTS = new Set(["implementation", "replay"]);
 
 /** True when a repository cell may step `record` (see the module notes). */
-export function delegableRecordV1(record: WorkRecordV1): boolean {
+export function delegableRecordV1(
+  record: WorkRecordV1,
+  issueReviewFirst = false,
+): boolean {
+  if (
+    isIssueCandidateMode(record) || pendingIssueCandidatePreservation(record) ||
+    (issueReviewFirst && needsReviewFirstMigration(record))
+  ) return false;
   return record.nextStep !== "done" && record.nextStep !== "blocked" &&
     record.stepInputs !== undefined &&
     !NON_DELEGATED_INTENTS.has(record.intent?.kind ?? "") &&
@@ -103,6 +115,7 @@ export function delegableRecordV1(record: WorkRecordV1): boolean {
 }
 
 export async function planRepairFanoutV1(input: {
+  issueReviewFirst?: boolean;
   snapshot: RepairStateSnapshotV1;
   head: GitSha;
   configs: readonly RepositoryConfigV1[];
@@ -121,7 +134,7 @@ export async function planRepairFanoutV1(input: {
     const records = input.snapshot.work
       .filter((record) =>
         sameRepositoryV1(record.repository, repository) &&
-        delegableRecordV1(record)
+        delegableRecordV1(record, input.issueReviewFirst)
       )
       .map((record) => record.id as string)
       .sort()

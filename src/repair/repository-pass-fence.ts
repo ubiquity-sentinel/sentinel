@@ -102,6 +102,13 @@ function fenceGithub(
   const takeover = github.existingPrTakeover === undefined
     ? undefined
     : fenceMembers(github.existingPrTakeover, TAKEOVER_EFFECTS, fence);
+  const candidate = github.issueCandidateReview === undefined
+    ? undefined
+    : fenceMembers(
+      github.issueCandidateReview,
+      new Set(["submit", "run", "recover", "publish"]),
+      fence,
+    );
   let queue: [NativeQueueGuardV1, NativeQueueGuardV1] | undefined;
   return new Proxy(github, {
     get(target, property, _receiver) {
@@ -109,6 +116,7 @@ function fenceGithub(
         return undefined;
       }
       if (property === "existingPrTakeover") return takeover;
+      if (property === "issueCandidateReview") return candidate;
       const value = Reflect.get(target, property, target);
       if (property === "nativeQueue" && value !== undefined) {
         const cached = queue?.[0] === value ? queue : undefined;
@@ -142,9 +150,22 @@ export function fencedRepositoryDeps(
   fence: RepositoryPassFence,
 ): RepairCycleDepsV1 {
   const refuse = fenced(fence);
+  const journal = deps.state.issueCandidateReviews;
+  const protectedJournal = journal
+    ? fenceMembers(journal, new Set(["append"]), fence)
+    : undefined;
+  const fork = protectedJournal
+    ? new Proxy(state, {
+      get(target, property) {
+        if (property === "issueCandidateReviews") return protectedJournal;
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    })
+    : state;
   return {
     ...deps,
-    state,
+    state: fork,
     configs,
     github: fenceGithub(deps.github, fence, state),
     githubCooldown: {

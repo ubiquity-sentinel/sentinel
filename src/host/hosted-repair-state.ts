@@ -16,6 +16,7 @@ import {
   type PortResultV1,
   type StateReadView,
 } from "../contracts/ports.ts";
+import { GitIssueCandidateReviewStore } from "../state/issue-candidate-review-store.ts";
 import { GitDeliveryTrainStore } from "../state/delivery-train-store.ts";
 import {
   createRepairStateStore,
@@ -80,6 +81,11 @@ export function createHostedRepairStateStore(input: {
     ),
   );
   return Object.assign(store, {
+    issueCandidateReviews: new GitIssueCandidateReviewStore({
+      scratchDir: joinPath(input.scratch, "issue-candidate-reviews"),
+      remoteUrl: input.remoteUrl,
+      runner: input.runner,
+    }),
     readDeliveryTrainHolds: () => trains.readHolds(),
   });
 }
