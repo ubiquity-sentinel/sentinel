@@ -60,18 +60,17 @@ export async function persistAfterSettlement(
   return persistTransition(deps, fresh, mutate);
 }
 
-/** Finish an ordinary review refund whose charge was already settled. */
-export async function reconcileRefundedReviewIntent(
-  deps: RepairCycleDepsV1,
-  context: LoopContextV1,
+/** Classify the exact evidence for an already-settled ordinary review refund. */
+export function refundedReviewIntentStatus(
+  snapshot: RepairStateSnapshotV1,
   record: WorkRecordV1,
-): Promise<StepResultV1 | null> {
+): "none" | "unproved" | "proved" {
   const intent = record.intent;
   if (intent?.kind !== "review_request" || intent.requestId === null) {
-    return null;
+    return "none";
   }
-  const charge = findReservationV1(context.snapshot, intent.requestId);
-  if (charge?.outcome !== "confirmed_not_submitted") return null;
+  const charge = findReservationV1(snapshot, intent.requestId);
+  if (charge?.outcome !== "confirmed_not_submitted") return "none";
 
   const { pr, head, base } = record.target;
   const branch = hasTakeoverCustody(record)
@@ -89,7 +88,19 @@ export async function reconcileRefundedReviewIntent(
     (charge.proofRef !== runBoundsProofRef(charge.id) &&
       charge.proofRef !== cooldownProofRef(charge.id) &&
       charge.proofRef !== reviewCheckoutBusyProofRef(charge.id))
-  ) {
+  ) return "unproved";
+  return "proved";
+}
+
+/** Finish an ordinary review refund whose charge was already settled. */
+export async function reconcileRefundedReviewIntent(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+): Promise<StepResultV1 | null> {
+  const status = refundedReviewIntentStatus(context.snapshot, record);
+  if (status === "none") return null;
+  if (status === "unproved") {
     return {
       kind: "deferred",
       detail: "refunded review intent identity unproved",

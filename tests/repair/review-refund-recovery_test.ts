@@ -1,4 +1,11 @@
 import assert from "node:assert/strict";
+import { applyHostedRetirements } from "../../ops/hosted-autonomy-closures.ts";
+import { runHostedRetiredPullPass } from "../../ops/hosted-autonomy-retired-pulls.ts";
+import type {
+  HostedAutonomyDepsV1,
+  HostedAutonomyGitHubV1,
+} from "../../ops/hosted-autonomy-types.ts";
+import { asWorkItemId, type GitSha } from "../../src/contracts/brands.ts";
 import { portError } from "../../src/contracts/ports.ts";
 import { reviewOperationKey } from "../../src/repair/keys.ts";
 import {
@@ -18,6 +25,7 @@ async function interruptRefund(
   cooldown: boolean,
   historicalProof?: (reservationId: string) => string,
   loseSettlementAcknowledgement = false,
+  expireCooldown = true,
 ) {
   const write = rig.store.writeRepair.bind(rig.store);
   let triggered = false;
@@ -102,8 +110,60 @@ async function interruptRefund(
   const task = taskRecord(snapshot);
   assert.equal(task.intent?.requestId, refund.id);
   assert.equal(task.counters.reviewRounds, 0);
-  if (cooldown) rig.clock.advance(60_000);
+  if (cooldown && expireCooldown) rig.clock.advance(60_000);
   return { head, snapshot, refund };
+}
+
+/** Retire while the issue is closed, then let the real pass observe it reopened. */
+async function retireAndReopen(rig: RigV1) {
+  // Replay retirement too: finishing this cleanup must not count it twice.
+  for (let pass = 0; pass < 2; pass++) {
+    const read = await rig.store.readRepair();
+    assert.ok(read.ok && read.value.status === "found");
+    const { head, snapshot } = read.value;
+    const task = taskRecord(snapshot);
+    assert.ok(task.related.issueNumber !== null);
+    const retired = applyHostedRetirements(snapshot, head as GitSha, [{
+      id: task.id,
+      issueNumber: task.related.issueNumber,
+    }], rig.clock.now());
+    const saved = await rig.store.writeRepair(retired, head);
+    assert.ok(saved.ok && saved.value.status === "applied");
+  }
+  const retired = taskRecord(await rig.snapshot());
+  const { pr, branch, head } = retired.target;
+  assert.ok(pr !== null && branch !== null && head !== null);
+  let closes = 0;
+  const surface = {
+    listPullsByHeadRef: (ref: string) => {
+      assert.equal(ref, branch);
+      return Promise.resolve([{
+        number: pr,
+        state: "open",
+        merged: false,
+        headSha: head,
+        headRef: branch,
+        baseRef: "main",
+        author: "ubiquity-sentinel[bot]",
+      }]);
+    },
+    readIssueOpen: (issue: number) => {
+      assert.equal(issue, retired.related.issueNumber);
+      return Promise.resolve(true);
+    },
+    closePull: () => {
+      closes++;
+      return Promise.resolve(true);
+    },
+  } as unknown as HostedAutonomyGitHubV1;
+  const deps = {
+    state: rig.store,
+    clock: rig.clock,
+    githubFor: () => surface,
+  } as unknown as HostedAutonomyDepsV1;
+  const recover = () => runHostedRetiredPullPass(deps);
+  await recover();
+  return { retired, recover, closes: () => closes };
 }
 
 for (
@@ -190,54 +250,170 @@ for (
   });
 }
 
-for (const mismatch of ["foreign proof", "wrong operation key"] as const) {
-  Deno.test(`review refund recovery: keeps an intent with a ${mismatch}`, async () => {
-    const { rig, record } = await ciFirstRig("review-refund-mismatch", {
+for (const reason of ["run bounds", "cooldown", "checkout busy"] as const) {
+  Deno.test(`review refund recovery: reopened issue keeps its PR after ${reason}`, async () => {
+    const { rig, record, writes } = await ciFirstRig("review-refund-reopened", {
       checks: {},
     });
     try {
-      const { head, snapshot, refund } = await interruptRefund(
+      const { snapshot, refund } = await interruptRefund(
         rig,
+        reason === "cooldown",
+        reason === "checkout busy" ? checkoutProof : undefined,
         false,
-        mismatch === "foreign proof"
-          ? () => checkoutProof("another-reservation")
-          : undefined,
-        mismatch === "foreign proof",
+        false,
       );
-      const { intent } = taskRecord(snapshot);
-      assert.ok(intent);
-      if (mismatch === "wrong operation key") {
-        const { pr, head: reviewedHead } = record.target;
-        assert.ok(pr !== null && reviewedHead !== null);
-        const now = rig.clock.now();
-        const saved = await rig.store.writeRepair({
-          ...snapshot,
-          stateHead: head,
-          sequence: snapshot.sequence + 1,
-          updatedAt: now,
-          work: [{
-            ...taskRecord(snapshot),
-            intent: {
-              ...intent,
-              key: reviewOperationKey(pr, reviewedHead, 2),
-            },
-            updatedAt: now,
-          }],
-        }, head);
-        assert.ok(saved.ok && saved.value.status === "applied");
-      }
-      const before = await rig.snapshot();
-      const cold = await rig.run();
-      assert.notEqual(cold.status, "state_error", JSON.stringify(cold));
-      const after = await rig.snapshot();
-      assert.equal(after.sequence, before.sequence);
-      assert.deepEqual(taskRecord(after).intent, taskRecord(before).intent);
-      assert.deepEqual(taskRecord(after).counters, taskRecord(before).counters);
-      assert.deepEqual(reviewCharges(after), [refund]);
-      assert.deepEqual(rig.github.observedReviewKeys, []);
+      const beforeRetirement = writes.length;
+      const { retired, recover, closes } = await retireAndReopen(rig);
+      const reopened = taskRecord(await rig.snapshot());
+      assert.equal(reopened.nextStep, "work");
+      assert.equal(reopened.retiredPullClosure?.outcome, "reopened");
+      assert.deepEqual(reopened.target, record.target);
+      assert.equal(retired.intent, null);
+      assert.equal(retired.counters.reviewRounds, 1);
+      assert.equal(reopened.counters.reviewRounds, 1);
+      assert.deepEqual(reviewCharges(await rig.snapshot()), [refund]);
       assert.deepEqual(rig.github.reviewRequestIdentities, []);
+      assert.deepEqual(await recover(), []);
+
+      if (reason === "cooldown") {
+        await rig.run();
+        assert.deepEqual(rig.github.reviewRequestIdentities, []);
+        assert.equal(taskRecord(await rig.snapshot()).counters.reviewRounds, 1);
+        rig.clock.advance(60_001);
+      }
+      for (let pass = 0; pass < 3; pass++) {
+        const result = await rig.run();
+        assert.notEqual(result.status, "state_error", JSON.stringify(result));
+      }
+      const after = await rig.snapshot();
+      const { pr, head } = record.target;
+      assert.ok(pr !== null && head !== null);
+      assert.deepEqual(
+        rig.github.reviewRequestIdentities.map(({ operationKey }) =>
+          operationKey
+        ),
+        [reviewOperationKey(pr, head, 2)],
+      );
+      assert.equal(taskRecord(after).counters.reviewRounds, 2);
+      const charges = reviewCharges(after);
+      assert.equal(charges.length, 2);
+      assert.deepEqual(charges.find(({ id }) => id === refund.id), refund);
+      assert.ok(
+        charges.some((charge) =>
+          charge.id !== refund.id && charge.attempt === 2 &&
+          charge.outcome === "submitted" && charge.head === head
+        ),
+      );
+      assert.deepEqual(
+        after.reservations.filter(({ purpose }) =>
+          purpose !== "review_request"
+        ),
+        snapshot.reservations.filter(({ purpose }) =>
+          purpose !== "review_request"
+        ),
+      );
+      for (const draft of writes.slice(beforeRetirement)) {
+        assert.deepEqual(taskRecord(draft).target, record.target);
+      }
+      assert.equal(closes(), 0);
+      assert.ok(!rig.github.calls.includes("createPr"));
     } finally {
       await rig.ctx.cleanup();
     }
   });
+}
+
+for (const retired of [false, true]) {
+  for (
+    const mismatch of [
+      "foreign proof",
+      "wrong operation key",
+      "wrong reservation",
+      "wrong head",
+    ] as const
+  ) {
+    Deno.test(`review refund recovery: ${retired ? "retired" : "active"} keeps an intent with a ${mismatch}`, async () => {
+      const { rig, record } = await ciFirstRig("review-refund-mismatch", {
+        checks: {},
+      });
+      try {
+        const { head, snapshot, refund } = await interruptRefund(
+          rig,
+          false,
+          mismatch === "foreign proof"
+            ? () => checkoutProof("another-reservation")
+            : undefined,
+          mismatch === "foreign proof",
+        );
+        const { intent } = taskRecord(snapshot);
+        assert.ok(intent);
+        if (mismatch !== "foreign proof") {
+          const { pr, head: reviewedHead } = record.target;
+          assert.ok(pr !== null && reviewedHead !== null);
+          const now = rig.clock.now();
+          const foreignId = `${refund.id}-foreign`;
+          const saved = await rig.store.writeRepair({
+            ...snapshot,
+            stateHead: head,
+            sequence: snapshot.sequence + 1,
+            updatedAt: now,
+            reservations: mismatch === "wrong reservation"
+              ? [...snapshot.reservations, {
+                ...refund,
+                id: foreignId,
+                taskId: asWorkItemId("another-task"),
+                proofRef: runBoundsProofRef(foreignId),
+              }]
+              : snapshot.reservations,
+            work: [{
+              ...taskRecord(snapshot),
+              intent: {
+                ...intent,
+                ...(mismatch === "wrong reservation"
+                  ? { requestId: foreignId }
+                  : {}),
+                ...(mismatch === "wrong operation key"
+                  ? { key: reviewOperationKey(pr, reviewedHead, 2) }
+                  : {}),
+                ...(mismatch === "wrong head"
+                  ? { expectedHead: record.target.base }
+                  : {}),
+              },
+              updatedAt: now,
+            }],
+          }, head);
+          assert.ok(saved.ok && saved.value.status === "applied");
+        }
+        if (retired) {
+          const pending = taskRecord(await rig.snapshot()).intent;
+          const recovery = await retireAndReopen(rig);
+          assert.deepEqual(recovery.retired.intent, pending);
+          assert.deepEqual(taskRecord(await rig.snapshot()).intent, pending);
+          assert.ok(
+            recovery.retired.intent,
+            "unproved intent survives retirement",
+          );
+          assert.equal(recovery.retired.counters.reviewRounds, 0);
+          assert.equal(recovery.closes(), 0);
+        }
+        const before = await rig.snapshot();
+        const cold = await rig.run();
+        assert.notEqual(cold.status, "state_error", JSON.stringify(cold));
+        const after = await rig.snapshot();
+        assert.equal(after.sequence, before.sequence);
+        assert.deepEqual(taskRecord(after).intent, taskRecord(before).intent);
+        assert.deepEqual(
+          taskRecord(after).counters,
+          taskRecord(before).counters,
+        );
+        assert.deepEqual(reviewCharges(after), [refund]);
+        assert.deepEqual(after.reservations, before.reservations);
+        assert.deepEqual(rig.github.observedReviewKeys, []);
+        assert.deepEqual(rig.github.reviewRequestIdentities, []);
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
 }
