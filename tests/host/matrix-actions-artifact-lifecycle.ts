@@ -1,20 +1,28 @@
 /** Connected archive recovery, progressive ingestion and fresh aggregate assertions; no test registrations. */
 import assert from "node:assert/strict";
 import type { WorkItemId } from "../../src/contracts/brands.ts";
-import { portError } from "../../src/contracts/ports.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import { matrixDigestV1 } from "../../src/contracts/matrix.ts";
 import { parseRepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
 import {
   type MatrixAggregateOptionsV1,
   runActionsMatrixAggregateCycles,
 } from "../../src/host/matrix-actions.ts";
-import { runActionsRepairHost } from "../../src/host/actions.ts";
+import {
+  runActionsRepairHost,
+  runActionsTargetCycles,
+} from "../../src/host/actions.ts";
 import { MATRIX_ARTIFACT_RECOVERY_MAX_MS } from "../../src/host/matrix-artifact-port.ts";
+import { isIssueCandidateMode } from "../../src/repair/issue-candidate-markers.ts";
 import { markBlocked } from "../../src/repair/transitions.ts";
 import { gitRun, type workRecord } from "../state/helpers.ts";
 import { rig } from "./matrix-actions-fixtures.ts";
 import { runFreshMatrixCells } from "./matrix-actions-cell-fixtures.ts";
 import { createFreshMatrixArchives } from "./matrix-actions-archive-fixtures.ts";
+import {
+  assertPendingMatrixPreservation,
+  assertReviewedMatrixPublication,
+} from "./matrix-actions-review-assertions.ts";
 
 export async function freshMatrixArtifacts(
   noStart17 = false,
@@ -80,21 +88,18 @@ export async function freshMatrixArtifacts(
       name: string,
       available: boolean | (() => boolean),
       carrier?: { planDigest: string },
-      options: MatrixAggregateOptionsV1 = { maxWaitMs: 0 },
+      options: MatrixAggregateOptionsV1 & { reviewRecovered?: boolean } = {
+        maxWaitMs: 0,
+      },
       allow: (row: Record<string, unknown>) => boolean = () => true,
     ) {
       const deps = await r.job(name, "repair");
       if (name === "later-run") {
-        deps.composeGithub = (config) => {
-          const port = r.github.get(
-            config.repository.owner + "/" + config.repository.name,
-          )!;
+        for (const [slug, port] of r.github) {
+          const self = slug === "ubiquity-sentinel/sentinel";
           const source = deps.workDir + "/.sentinel-actions-state/" +
-            (config.repository.name === "sentinel"
-              ? "source"
-              : "sources/ubiquity-ai.ubq.fi");
-          const original =
-            originalPreservers[config.repository.name === "sentinel" ? 0 : 1]!;
+            (self ? "source" : "sources/ubiquity-ai.ubq.fi");
+          const original = originalPreservers[self ? 0 : 1]!;
           port.preserveCandidate = async (request) => {
             assert.equal(
               (await gitRun(source, [
@@ -107,8 +112,25 @@ export async function freshMatrixArtifacts(
             );
             return original(request);
           };
-          return port;
-        };
+        }
+      }
+      if (options.reviewRecovered) {
+        for (const [slug, port] of r.github) {
+          port.readChecks = (head) =>
+            Promise.resolve(portOk({ head, checks: [] }));
+          const push = port.pushHead.bind(port);
+          port.pushHead = (...args) => {
+            const review = deps.candidateReviews.get(slug);
+            const started = review?.starts.find((start) =>
+              start.head === args[1]
+            );
+            assert.ok(
+              started && review?.completions.includes(started.requestId),
+              "the exact archived head must finish native review before publication",
+            );
+            return push(...args);
+          };
+        }
       }
       const oldCwd = Deno.cwd();
       let result: { status: string } | null = null;
@@ -127,8 +149,8 @@ export async function freshMatrixArtifacts(
               throw Error("aggregate must not implement");
             },
           },
-          runTargetCycles: (input) =>
-            runActionsMatrixAggregateCycles(
+          runTargetCycles: async (input) => {
+            const recovery = await runActionsMatrixAggregateCycles(
               {
                 ...input,
                 modelStartsEnabled: false,
@@ -136,7 +158,46 @@ export async function freshMatrixArtifacts(
               undefined,
               carrier,
               options,
-            ),
+            );
+            if (!options.reviewRecovered) return recovery;
+            assert.ok(input.modelStartsEnabled);
+            assert.ok(input.host);
+            // The archive scan has no native carrier for the current run.
+            // Its deterministic pass must stop at preserved custody. The
+            // ordinary trusted cycle can then review those exact objects in
+            // the same fresh source mirrors, with implementation still external.
+            const state = await input.state.readRepair();
+            assert.ok(state.ok && state.value.status === "found");
+            const candidates = state.value.snapshot.work.filter(
+              isIssueCandidateMode,
+            );
+            assert.ok(candidates.length > 0);
+            for (const candidate of candidates) {
+              assert.ok(candidate.target.candidateState?.preserved);
+              assert.equal(candidate.target.candidateState.publishedHead, null);
+              assert.equal(candidate.target.pr, null);
+            }
+            assert.ok(
+              [...deps.candidateReviews.values()].every(({ starts }) =>
+                starts.length === 0
+              ),
+              "the archive-only consumer never starts native review",
+            );
+            // The deterministic invocation has already drained its reviewer.
+            // Give the independently invoked ordinary cycle its own reviewer
+            // in the same hydrated source and preservation repository.
+            deps.candidateReviews.clear();
+            for (const config of input.configs) {
+              await deps.prepareTarget(
+                config,
+                input.host.sourcePathFor(config),
+              );
+            }
+            return runActionsTargetCycles({
+              ...input,
+              externalImplementations: true,
+            });
+          },
         });
       } finally {
         Deno.chdir(oldCwd);
@@ -217,7 +278,7 @@ export async function freshMatrixArtifacts(
           "binding-isolated",
           true,
           undefined,
-          { maxWaitMs: 0 },
+          { maxWaitMs: 0, reviewRecovered: true },
           (row) => Number(row.id) !== 503 && Number(row.id) !== 504,
         );
         const after = await r.store.readRepair();
@@ -247,6 +308,7 @@ export async function freshMatrixArtifacts(
           sibling.target.head !== null && sibling.target.pr !== null,
           "unrelated authenticated work publishes through the real aggregate lifecycle",
         );
+        assertReviewedMatrixPublication(after.value.snapshot, sibling);
         assert.ok(
           sentinelPort.calls.some((call) => call.startsWith("push:")),
         );
@@ -288,7 +350,10 @@ export async function freshMatrixArtifacts(
       // 706a2270: the producer run, plan digest and recorded producer runtime
       // of an isolated wave bind to the plan that scheduled it. The installed
       // runtime moved on, so the older plan-bound result is ingested normally.
-      await aggregate("plan-bound-old-runtime", true);
+      await aggregate("plan-bound-old-runtime", true, undefined, {
+        maxWaitMs: 0,
+        reviewRecovered: true,
+      });
       const after = await r.store.readRepair();
       assert.ok(after.ok && after.value.status === "found");
       if (!after.ok || after.value.status !== "found") {
@@ -298,14 +363,17 @@ export async function freshMatrixArtifacts(
         row.id === oldWork.id
       )!;
       assert.equal(advanced.blocker, null);
-      assert.equal(advanced.nextStep, "work");
+      assert.equal(advanced.nextStep, "delivery");
       assert.equal(
         advanced.target.head,
         historical.oldResult.receipt!.candidate!.head,
         "the older runtime's authenticated candidate head is preserved",
       );
-      assert.notEqual(advanced.target.pr, null);
-      assert.deepEqual(advanced.evidence, oldWork.evidence);
+      assertReviewedMatrixPublication(after.value.snapshot, advanced);
+      assert.deepEqual(
+        advanced.evidence.slice(0, oldWork.evidence.length),
+        oldWork.evidence,
+      );
       assert.deepEqual(
         {
           attempts: advanced.counters.attempts,
@@ -315,9 +383,9 @@ export async function freshMatrixArtifacts(
         {
           attempts: oldWork.counters.attempts,
           retries: oldWork.counters.retries,
-          reviewRounds: oldWork.counters.reviewRounds,
+          reviewRounds: oldWork.counters.reviewRounds + 1,
         },
-        "ingestion preserves attempt/retry/review accounting",
+        "recovered publication keeps implementation accounting and adds one review",
       );
       const settledOld = after.value.snapshot.reservations.find((row) =>
         row.id === oldCharge.id
@@ -336,6 +404,7 @@ export async function freshMatrixArtifacts(
         sibling.target.head !== null && sibling.target.pr !== null,
         "unrelated authenticated wave publishes through the real aggregate lifecycle",
       );
+      assertReviewedMatrixPublication(after.value.snapshot, sibling);
       assert.ok(
         sentinelPort.calls.some((call) => call.startsWith("push:")),
       );
@@ -351,7 +420,7 @@ export async function freshMatrixArtifacts(
       assert.equal(
         cellRun.modelCalls,
         2,
-        "acceptance adds no model start or refund",
+        "acceptance adds no implementation start",
       );
       return;
     }
@@ -411,9 +480,8 @@ export async function freshMatrixArtifacts(
               state.work.find((row) => row.id === taskId)?.intent?.kind ?? null;
             const reservationOf = (taskId: string) =>
               state.reservations.find((row) => row.taskId === taskId);
-            // Ready targets already ran before this protocol wait. Ingestion
-            // stages the preservation intent without executing it; the one
-            // unavailable lifecycle attempt is counted as stalled once.
+            // Ready targets already tried preservation before this protocol
+            // wait. The existing indefinite custody hold needs no new write.
             for (const record of state.work) {
               const prior = beforeWork.find((row) => row.id === record.id);
               assert.ok(prior);
@@ -424,13 +492,16 @@ export async function freshMatrixArtifacts(
                 prior.counters.reviewRounds,
               );
               const ingested = record.intent?.kind === "candidate_preservation";
-              assert.equal(record.counters.stalled ?? 0, ingested ? 1 : 0);
+              assert.equal(
+                record.counters.stalled ?? 0,
+                prior.counters.stalled ?? 0,
+              );
               assert.equal(
                 preservationAttempts.get(record.id) ?? 0,
                 ingested ? 1 : 0,
                 "exactly one ready-target preservation attempt; no retry while waiting",
               );
-              if (ingested) assert.equal(record.wait?.reason, "unavailable");
+              if (ingested) assertPendingMatrixPreservation(record);
             }
             observed.push({
               fast: intentOf(fast.taskId) === "candidate_preservation",
@@ -510,34 +581,24 @@ export async function freshMatrixArtifacts(
         })),
         "ingestion preserves attempt/retry/review accounting",
       );
-      // The ordinary lifecycle that follows is deterministic
-      // unavailable-publication bookkeeping: each ingested candidate whose
-      // preservation read is unavailable re-arms its wait and is counted as
-      // exactly one stalled execution, while a still-unconsumed live producer
-      // is deferred without any persistence at all.
+      // An ingested candidate stays on its original indefinite custody hold.
+      // A still-unconsumed live producer keeps its original accounting too.
       const stalledOf = (taskId: string) =>
         finalWork.find((row) => row.id === taskId)?.counters.stalled ?? 0;
-      if (progressive === "settle") {
+      for (const cell of [fast, slow]) {
+        const prior = beforeWork.find((row) => row.id === cell.taskId)!;
+        assert.equal(stalledOf(cell.taskId), prior.counters.stalled ?? 0);
+        const consumed: boolean = progressive === "settle" ||
+          (single && cell === fast);
         assert.equal(
-          stalledOf(fast.taskId),
-          1,
-          "each ingested candidate re-armed one unavailable wait",
+          preservationAttempts.get(cell.taskId) ?? 0,
+          consumed ? 1 : 0,
         );
-        assert.equal(stalledOf(slow.taskId), 1);
-      } else if (single) {
-        assert.equal(
-          stalledOf(fast.taskId),
-          1,
-          "the ingested candidate was stalled exactly once",
-        );
-        assert.equal(
-          stalledOf(slow.taskId),
-          0,
-          "the unconsumed live producer was never persisted",
-        );
-      } else {
-        assert.equal(stalledOf(fast.taskId), 0);
-        assert.equal(stalledOf(slow.taskId), 0);
+        if (consumed) {
+          assertPendingMatrixPreservation(
+            finalWork.find((row) => row.id === cell.taskId)!,
+          );
+        }
       }
       if (progressive === "settle") {
         // The first scan was empty and never completion; the fast cell was then
@@ -718,9 +779,8 @@ export async function freshMatrixArtifacts(
       // Identity, source and evidence survive admission, execution and ingestion
       // (intent and target legitimately advance to the authenticated candidate
       // head while publication stays unavailable). Accounting is the exact
-      // projection proven by the progressive fixture: attempts/retries/
-      // reviewRounds unchanged and exactly one stalled execution per ingested
-      // candidate from the deterministic unavailable-publication bookkeeping.
+      // projection proven by the progressive fixture: attempts, retries,
+      // review rounds and stalls stay unchanged through the custody hold.
       assert.deepEqual(
         ingested.value.snapshot.work.map((row) => ({
           attempts: row.counters.attempts,
@@ -738,12 +798,18 @@ export async function freshMatrixArtifacts(
         const settledRecord: ReturnType<typeof workRecord> = ingested.value
           .snapshot.work.find((row) => row.id === record.id)!;
         assert.deepEqual(settledRecord.source, record.source);
-        assert.deepEqual(settledRecord.evidence, record.evidence);
+        assert.deepEqual(
+          settledRecord.evidence.slice(0, record.evidence.length),
+          record.evidence,
+        );
+        assert.equal(settledRecord.evidence.length, record.evidence.length + 1);
+        assertPendingMatrixPreservation(settledRecord);
         assert.equal(
           settledRecord.counters.stalled ?? 0,
-          1,
-          "each ingested candidate re-armed exactly one unavailable wait",
+          record.counters.stalled ?? 0,
+          "the original custody hold does not spend another lifecycle write",
         );
+        assert.equal(preservationAttempts.get(record.id), 1);
       }
       assert.ok(
         before.value.snapshot.reservations.every((row) =>
@@ -822,7 +888,10 @@ export async function freshMatrixArtifacts(
     [...r.github.values()].forEach((port, index) => {
       port.preserveCandidate = originalPreservers[index]!;
     });
-    await aggregate("later-run", true, undefined, { maxWaitMs: 0 });
+    await aggregate("later-run", true, undefined, {
+      maxWaitMs: 0,
+      reviewRecovered: true,
+    });
     assert.equal(
       cellRun.modelCalls,
       2,
@@ -838,11 +907,11 @@ export async function freshMatrixArtifacts(
     assert.ok(artifactCalls.some((url) => url.includes("/runs/71/attempts/1")));
     const after = await r.store.readRepair();
     assert.ok(after.ok && after.value.status === "found");
-    assert.ok(
-      after.value.snapshot.work.every((row) =>
-        row.target.head !== null && row.target.pr !== null
-      ),
-    );
+    const published = after.value.snapshot;
+    assert.equal(published.work.length, 2);
+    for (const row of published.work) {
+      assertReviewedMatrixPublication(published, row);
+    }
     assert.equal(
       after.value.snapshot.reservations.filter((row) =>
         row.purpose === "implementation"
