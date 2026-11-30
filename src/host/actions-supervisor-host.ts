@@ -506,10 +506,11 @@ export async function main(): Promise<void> {
   await ensurePrivateDir(gitHome);
   // Release state lives in the self repository after the org migration; the
   // target-token scope intentionally excludes that repository.
+  const stateRunner = new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken));
   const state = createReleaseStateStore({
     scratchDir: scratch,
     remoteUrl: REMOTE_URL,
-    runner: new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken)),
+    runner: stateRunner,
   });
   const clock = new SystemClock();
   await ensureHostedReleaseState(state, clock.now());
@@ -567,6 +568,9 @@ export async function main(): Promise<void> {
       }),
     };
   }
+  const runSummary = job === "finalize"
+    ? { stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV) }
+    : undefined;
   const result = await runHostedSupervisorHost({
     env,
     sourceDir,
@@ -576,9 +580,7 @@ export async function main(): Promise<void> {
     process,
     writeOutput,
     ownerStartupRecoveryOnly: Deno.args[0] === "--owner-startup-recovery-only",
-    runSummary: job === "finalize"
-      ? { stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV) }
-      : undefined,
+    runSummary,
     throughputMetrics,
     upkeepDeferral,
     throughputWatchdog,
@@ -601,13 +603,13 @@ export async function main(): Promise<void> {
           return undefined;
         }
       },
-      stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV),
+      stepSummaryPath: runSummary?.stepSummaryPath,
       targetToken: appToken,
       state,
       gateStore: {
         scratchDir: joinPath(sentinelDir, "private-gate-minutes"),
         remoteUrl: REMOTE_URL,
-        runner: new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken)),
+        runner: stateRunner,
       },
     }).catch(() => undefined);
   }

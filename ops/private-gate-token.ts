@@ -1,9 +1,9 @@
 /** The protected workflow's same-job, private gate token handoff. */
+import { HOSTED_CONTROLLER_PROFILE } from "../src/contracts/hosted-controller-deployment.ts";
 import {
-  HOSTED_CONTROLLER_PROFILE,
-  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+  readPrivateGateEnrollmentEnvV1,
   readPrivateGateEnrollmentV1,
-} from "../src/contracts/hosted-controller-deployment.ts";
+} from "../src/contracts/private-gate-enrollment.ts";
 import {
   mintPrivateGateAppTokenV1,
   PRIVATE_GATE_TOKEN_FILE_PREFIX,
@@ -12,7 +12,6 @@ import {
 
 function trustedMintJob(mode: PrivateGateTokenModeV1): boolean {
   const profile = HOSTED_CONTROLLER_PROFILE;
-  if (!profile.privateGate) return false;
   const read = (name: string) => Deno.env.get(name);
   const ref = read("GITHUB_REF");
   const workflow = read("GITHUB_WORKFLOW_REF");
@@ -32,11 +31,11 @@ function trustedMintJob(mode: PrivateGateTokenModeV1): boolean {
 async function mintPrivateGateWorkflowTokens(
   mode: PrivateGateTokenModeV1,
 ): Promise<void> {
-  if (!trustedMintJob(mode)) return;
-  const registry = readPrivateGateEnrollmentV1(
-    HOSTED_CONTROLLER_PROFILE,
-    Deno.env.get(PRIVATE_GATE_ENROLLMENT_VARIABLE),
-  );
+  const profile = HOSTED_CONTROLLER_PROFILE;
+  if (!profile.privateGate) return;
+  const raw = readPrivateGateEnrollmentEnvV1();
+  if (!raw?.trim() || !trustedMintJob(mode)) return;
+  const registry = readPrivateGateEnrollmentV1(profile, raw);
   const eligible = registry.enrollments.filter((entry) =>
     entry.exclusiveBaseWriterWindow === true &&
     (mode === "read" || entry.dispatchCoversPullRequest)

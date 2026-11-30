@@ -3,7 +3,7 @@ import {
   type HostedControllerProfileV1,
 } from "../src/contracts/hosted-controller-deployment.ts";
 import {
-  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+  readPrivateGateEnrollmentEnvV1,
   readPrivateGateEnrollmentV1,
 } from "../src/contracts/private-gate-enrollment.ts";
 import { privateGateRead } from "../src/github/private-gate-read.ts";
@@ -62,7 +62,7 @@ if (import.meta.main) {
   try {
     const estimate = await readEnrolledPrivateGateMinutes(
       HOSTED_CONTROLLER_PROFILE,
-      Deno.env.get(PRIVATE_GATE_ENROLLMENT_VARIABLE),
+      readPrivateGateEnrollmentEnvV1(),
       () => Deno.env.get("SENTINEL_SUPERVISOR_APP_PRIVATE_KEY") ?? "",
       Deno.args[0] ?? "",
     );

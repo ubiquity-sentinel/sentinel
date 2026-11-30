@@ -2,7 +2,7 @@ import {
   agentJobsUseStagedBaseV1,
   HOSTED_CONTROLLER_PROFILE,
 } from "../src/contracts/hosted-controller-deployment.ts";
-import { PRIVATE_GATE_ENROLLMENT_VARIABLE } from "../src/contracts/private-gate-enrollment.ts";
+import { readPrivateGateEnrollmentEnvV1 } from "../src/contracts/private-gate-enrollment.ts";
 import {
   pinAgentJobsPlan,
   readPrivateAgentJobRepository,
@@ -130,7 +130,7 @@ async function prepare() {
               async (month) => {
                 const estimate = await readEnrolledPrivateGateMinutes(
                   profile,
-                  env(PRIVATE_GATE_ENROLLMENT_VARIABLE),
+                  readPrivateGateEnrollmentEnvV1(),
                   () => env("AGENT_JOBS_APP_PRIVATE_KEY"),
                   month,
                 );
