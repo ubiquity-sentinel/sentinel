@@ -4,7 +4,7 @@ Sentinel runs coding work on GitHub-hosted runners through two entries. Both use
 
 ## Issue mode
 
-Open an eligible GitHub issue in a repository configured for the matching public or private supervisor. The protected supervisor discovers it on its scheduled run and publishes a repair PR from a deterministic `sentinel/repair/issue-*` branch. Follow the issue and PR for progress. Sentinel merges qualifying repairs through its review and CI gates. [Supervisor targets](sentinel.targets.json) · [Branch naming via `candidateBranch`](src/repair/keys.ts#L62)
+Open an eligible GitHub issue in a repository configured for the matching public or private supervisor. The protected supervisor discovers it on its scheduled run and reviews the preserved worker head before publishing a ready repair PR from a deterministic `sentinel/repair/issue-*` branch. Follow the issue and PR for progress. Sentinel merges qualifying repairs through its review and CI gates. [Supervisor targets](sentinel.targets.json) · [Branch naming via `candidateBranch`](src/repair/keys.ts#L62)
 
 ## On-demand mode
 
@@ -14,7 +14,7 @@ Give the dispatch helper a JSON request with the task, target repository and opt
 
 Both entries capture and review the exact candidate against the task that authorized it. Issue repair uses the live issue statement. Operator jobs use the original, pinned request prompt. Changed candidates need completed native Codex review with a positive task assessment and all findings accounted for. P0 is the only severity-based blocker. Lower-severity findings remain visible in the outcome, and issue repair files receipt-bound follow-ups through its existing path. A P0 or negative task assessment can trigger isolated correction and another review within the deadline. Review rounds and ordinary CI-fix attempts are accounting, with a separate three-attempt CI-fix limit for base repair. [Review policy](docs/DECISIONS.md#review-round-ceiling-and-ci-fix-cap-retired-2026-10-3031) · [Base-repair policy](src/repair/base-repair.ts)
 
-Issue repair requires current-head review and applicable CI at the expected-head merge. Operator jobs report the verdict in the run result. Accepted changes also carry an authenticated Sentinel App verdict comment on the exact published SHA and the verdict on the optional draft PR. To merge an operator result, check that the reviewed SHA still matches the result, verify the target's CI and requirements, and merge it yourself. [Operator job results](jobs/README.md#results)
+Issue repair posts the native verdict as an App COMMENT on the exact PR head. Applicable CI and a current-head review are required at the expected-head merge. Operator jobs report the verdict in the run result. Accepted changes also carry an authenticated Sentinel App verdict comment on the exact published SHA and the verdict on the optional draft PR. To merge an operator result, check that the reviewed SHA still matches the result, verify the target's CI and requirements, and merge it yourself. [Operator job results](jobs/README.md#results)
 
 ## Supervisor operation
 
@@ -40,7 +40,7 @@ The report ends with a Thresholds table: the throughput watchdog's own evaluatio
 
 The 2026-10-20 owner grant authorizes the orchestrator's hosted workflow control, direct development pushes, launcher/runtime/state updates and gated autonomous merges for this effort without repeated approval. The default per-attempt boundary remains for future efforts without equivalent authorization; see the [hosted approval boundary](AGENTS.md#hosted-approval-boundary). Worker assignments retain their narrower permissions.
 
-Runtime updates use exact CI-green launcher self-install and dispatcher auto-follow, whose source default is on; an explicit repository override can hold it off and workflow changes require a manual advance. Documented implementation policy, source defaults, hosted configuration and actual routes are distinguished in [owner decisions](docs/DECISIONS.md#runtime-model-policy-and-trusted-route-configuration). Operational acceptance is green scheduled cycles plus an issue → PR → native review → merge per target. `sentinel-release` stays disabled.
+Runtime updates use exact CI-green launcher self-install and dispatcher auto-follow, whose source default is on; an explicit repository override can hold it off and workflow changes require a manual advance. Documented implementation policy, source defaults, hosted configuration and actual routes are distinguished in [owner decisions](docs/DECISIONS.md#runtime-model-policy-and-trusted-route-configuration). Operational acceptance is green scheduled cycles plus an issue → native review → ready PR with the verdict → CI-qualified merge per target. `sentinel-release` stays disabled.
 
 [Shared contracts](docs/contracts.md) define records, ports, producer/consumer wire shapes and evidence custody. [The activation checklist](docs/activation-checklist.md) preserves target ownership, current VPS release boundaries and required live proofs. [Reviewer alignment](docs/codex-review-rubric-alignment-2026-10-08.md) identifies the historical vendored rubric pin and the current native-review path. [Source adaptation pins](docs/third-party-reuse.md) and [license notices](THIRD_PARTY_NOTICES.md) cover reused components.
 

@@ -1,5 +1,11 @@
 # Build status
 
+## Issue review before delivery (2026-11-30)
+
+The integration owner for this change is the current coordinator on `codex/review-first-20261130`. The branch implements native review of the exact preserved worker candidate before ordinary issue PR publication on both deployments. Missing CI waits at delivery. A PR-bound native receipt and current delivery CI remain required for merge. The successor decision records custody, rollback, and the potential cost of reviewing again after a base move. [Decision](DECISIONS.md#native-issue-review-before-delivery-2026-11-30)
+
+Local checks exercised native mode entry and exit, the task and Git tree binding, corrections before and after PR creation, missing and never-started CI, exact COMMENT readback after a lost response, a moved base, and rollback of an in-flight record. The three negative controls restored CI-first admission, opened a PR early, and reused a verdict for a different tree. Each failed its target assertion. The public branch CI and PR carry the hosted result for their head. Installation and live issue delivery require separate acceptance.
+
 ## Observed: self-improvement PRs open, duplicates retiring (2026-11-05 22:20 UTC)
 
 Auto-follow installed `ff80b11` at 21:29 UTC. The first ordinary cycle on it, supervisor run 42115467404 (success), opened Sentinel's own pull requests for the watchdog's issues: [#361](https://github.com/ubiquity-sentinel/sentinel/pull/361) for #359 and [#362](https://github.com/ubiquity-sentinel/sentinel/pull/362) for #360, so the loop is now observed from metric to issue to candidate PR; review, CI and merge follow the ordinary gates. The same cycle retired ten of the fourteen duplicate candidate PRs for the closed #340 children; four remain for the following cycles under the one-write-per-cycle retired-pull rule.

@@ -1,5 +1,17 @@
 # Sentinel decisions
 
+## Native issue review before delivery (2026-11-30)
+
+On 2026-11-28 the owner directed, “Sentinel should automatically run codex review as a pre delivery step”. This succeeds the October 16 CI-first decision for the first review of an issue candidate on both deployments. CI-first avoided paying for reviews of heads that failed CI and needed replacement. Reviewing first gives the owner a completed verdict when the PR opens, including when target CI cannot start.
+
+After the existing create-only preservation proof succeeds, the trusted controller reviews the exact worker SHA against its reservation base and the admitted issue statement. An unresolved P0 or an unfulfilled task sends the verdict back to a worker starting at that preserved head. A changed candidate receives its own producing operation, preservation ref and native review. The controller publishes the accepted head by the existing fast-forward path, opens or adopts the ready PR with the complete body `Resolves #N`, and attaches the verdict in an App COMMENT review. It reads the comment back on the exact head before ordinary delivery. Lower findings keep their existing backlog disposition. Target CI still gates merge.
+
+The review binds the task digest, base, head, tree and active controller revision to its native execution. A later PR binding records the real PR number, review ID and completed result identity. Identical inputs reuse the completed verdict and its charge after an interrupted publication or CI outage. A candidate-caused CI failure can produce a different head that requires new review.
+
+If the default branch advances before review or publication, review and publish against the original reservation base. Once the PR exists, the existing refresh line integrates the moved base, handles conflicts, and obtains review for the refreshed head. The owner accepted the possible cost of a second review to retain the exact worker object, current reservation authority, and fast-forward publication.
+
+Repository-scoped native journals live under the controller’s separate versioned review ref. A V1 work record carries opaque references and a wait the prior reader understands. Before a review starts, an old controller can finish the ordinary pending preservation operation under its original policy. Once a candidate-only review is in flight, an old reader skips its indefinite manual hold. After the authenticated COMMENT is bound, the ordinary V1 receipt can continue through the existing delivery checks. On resumption the new controller observes legacy PRs under a state-head claim, reuses established reviews, and records a proven human landing with its observed provenance. The native journal does not depend on a particular CI evidence source.
+
 ## Follow-through on open repair pull requests (2026-11-26)
 
 A completed shared-base repair no longer starts a fourteen-day cooldown for a different broken revision. The owner approved starting the next repair once the previous one closes. Sentinel still files at most one such issue per target per UTC day, deduplicates the same revision, and waits for an open repair to finish. Existing checks on issue ownership, concurrent work, charged attempts, CI and review continue to apply. This supersedes the older fourteen-day filing quota.
