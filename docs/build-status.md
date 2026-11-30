@@ -1,5 +1,11 @@
 # Build status
 
+## Staged delivery coverage and issue review (2026-11-30)
+
+The coordinator owns both branches. The first change checks expected CI jobs at ordinary merge admission and on delivery-train resume. Tests also cover the launcher's self and foreign targets and carried delivery. This check must be deployed before the review-first runtime so its rollback target can safely deliver an early receipt. [Delivery coverage PR](https://github.com/ubiquity-sentinel/sentinel/pull/438)
+
+The review-first change is based on the coverage branch. It takes checkout ownership before review admission, retains earlier charges on recovery and authenticates discovered PRs before recording their numbers. Changed candidates that need no new delivery park with separate reasons. The original unchanged-candidate closure path retains its own evidence requirements. The scoped regressions cover interrupted refund cleanup, reuse after a native start and both blocked dispositions. The hosted branch checks identify the tested heads. [Issue review PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
+
 ## Issue repair recovery and CI coverage (2026-11-30)
 
 The review-first branch now records each attempt’s own time window and preserves its terminal outcome. A new reservation for the same candidate requires an expired predecessor and verified owner termination. Delivery checks expected CI jobs before merge. Legacy records already in delivery keep their original handler. The actual pinned prior state reader and writer exercise the new phases in the offline test suite. [Development PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
