@@ -1,3 +1,5 @@
+import { isIssueCandidateMode } from "../src/repair/issue-candidate-markers.ts";
+import { classifyReviewFirstMigration } from "../src/repair/review-first-migration-classification.ts";
 import { MATRIX_PRESERVATION_UNCERTAINTY_DETAIL } from "../src/host/matrix-uncertainty-maintenance.ts";
 import {
   parseRepairStateSnapshotV1,
@@ -187,6 +189,14 @@ export function planHostedRetirements(
       continue;
     }
     if (record.target.pr === null) {
+      // A failed observation must not erase a selected publication or a candidate
+      // operation which still has its own exact recovery authority.
+      if (
+        (record.intent?.kind === "push" ||
+          record.intent?.kind === "pull_request") &&
+        (isIssueCandidateMode(record) ||
+          classifyReviewFirstMigration(record).decision === "migrate")
+      ) continue;
       // Existing behavior: only a non-blocked record that produced nothing is
       // parked; an already blocked record keeps its own blocker.
       if (record.nextStep === "blocked") continue;

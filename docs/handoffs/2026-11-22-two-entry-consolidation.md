@@ -55,7 +55,7 @@ own `SENTINEL_AGENT_JOBS_CODEX_VERSION` setting.
    dependencies and assignment against trusted state.
    `prepareImplementationStart` reserves each start durably and binds its
    evidence and candidate. Implementation results settle the attempt, preserve
-   the operation-bound candidate and feed trusted publication. Issue work uses
+   the operation-bound candidate and feed native review before publication. Issue work uses
    the deterministic `sentinel/repair/issue-*` branch assigned by `candidateBranch`.
    The issue PR carries `Resolves #N` and its exact head is reconciled before delivery.
    [Branch naming](../../src/repair/keys.ts#L62) ·
@@ -70,15 +70,7 @@ own `SENTINEL_AGENT_JOBS_CODEX_VERSION` setting.
    [Implementation result](https://github.com/ubiquity-sentinel/sentinel/blob/a896fa14b0e4/src/repair/loop-implementation-result.ts#L260)
    ·
    [Publication state](https://github.com/ubiquity-sentinel/sentinel/blob/a896fa14b0e4/src/repair/loop-publication-state.ts#L43)
-3. The issue adapter admits a native review, binds the PR, base/head, snapshot
-   and current trusted issue text, and persists submission and result identity.
-   `applyObservedReview` feeds effective P0s or a valid task rejection back into
-   isolated correction. A changed head requires a newly bound result. An already
-   satisfied exact base has a separate disposition. Qualifying issue delivery
-   requires a completed current result, positive task acceptance, zero
-   unresolved P0s and zero uncounted findings. Review rounds and CI-fix attempts
-   remain durable accounting. Deadlines, provider cooldowns and genuine blockers
-   still apply.
+3. The issue adapter reviews the preserved worker head on its reservation base against the current trusted issue text. A P0 or unfulfilled task returns to correction. After acceptance the adapter publishes the exact head and binds the real PR number and App COMMENT review ID by readback. The existing PR refresh handles a moved base and requires new review of its refreshed head. Delivery requires complete current review, positive task acceptance and current CI. [Current issue review decision](../DECISIONS.md#native-issue-review-before-delivery-2026-11-30)
    [Review request](https://github.com/ubiquity-sentinel/sentinel/blob/a896fa14b0e4/src/repair/loop-review-request.ts#L112)
    ·
    [Review transport](https://github.com/ubiquity-sentinel/sentinel/blob/a896fa14b0e4/src/github/review-transport-lifecycle.ts#L115)

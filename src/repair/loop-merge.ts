@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { isPublicControllerNameV1 } from "../contracts/hosted-controller-deployment.ts";
 import { guardCiMinuteEffect } from "./loop-types.ts";
 import { queueDeliveryProvenanceRef } from "../github/queue-delivery-provenance.ts";
@@ -238,7 +239,11 @@ export async function executeMerge(
     record.intent?.kind === "review_request" ||
     attemptedReviews.some((charge) => charge.attempt > currentRound)
   ) {
-    return { kind: "state_error", detail: MERGE_WITHOUT_REVIEW_DETAIL };
+    return rowStateError(
+      MERGE_WITHOUT_REVIEW_DETAIL,
+      "review_first_review_authorization",
+      record.id,
+    );
   }
   if (
     currentReview === undefined &&
@@ -252,7 +257,11 @@ export async function executeMerge(
   ) {
     // A modern receipt without the exact current receipt cannot prove absence
     // of newer work. Inspect actual history, never an arbitrary round ceiling.
-    return { kind: "state_error", detail: MERGE_WITHOUT_REVIEW_DETAIL };
+    return rowStateError(
+      MERGE_WITHOUT_REVIEW_DETAIL,
+      "review_first_review_authorization",
+      record.id,
+    );
   }
   // A retained legacy verdict cannot shadow the exact new attempt. A present
   // current-round refusal never falls back to an older completed receipt.
@@ -268,7 +277,11 @@ export async function executeMerge(
     ? currentReview
     : undefined;
   if (config === null || completed === undefined) {
-    return { kind: "state_error", detail: MERGE_WITHOUT_REVIEW_DETAIL };
+    return rowStateError(
+      MERGE_WITHOUT_REVIEW_DETAIL,
+      "review_first_review_authorization",
+      record.id,
+    );
   }
   // The merge authorization additionally binds the receipt's task acceptance
   // to the TRUSTED live source-issue context, independently re-read here (the
@@ -293,7 +306,11 @@ export async function executeMerge(
   // contradiction detail: the owner sees why this candidate must not merge.
   const semanticDetail = taskAcceptanceRefusal(completed, record, mergeTask);
   if (semanticDetail !== null) {
-    return { kind: "state_error", detail: semanticDetail };
+    return rowStateError(
+      semanticDetail,
+      "review_first_review_authorization",
+      record.id,
+    );
   }
   const receipt = authorizingReceipt(
     [completed],
@@ -305,7 +322,11 @@ export async function executeMerge(
     // A durable completed verdict exists but does not authorize this exact
     // merge (base drift, unresolved P0, uncounted findings, untrusted
     // reviewer). Never resubmit or merge: surface the state contradiction.
-    return { kind: "state_error", detail: MERGE_WITHOUT_REVIEW_DETAIL };
+    return rowStateError(
+      MERGE_WITHOUT_REVIEW_DETAIL,
+      "review_first_review_authorization",
+      record.id,
+    );
   }
   // CI gate (async, non-blocking): after review authorization, verify all
   // checks on the exact candidate head are green. Still-running checks park
@@ -690,10 +711,11 @@ export async function reconcileMergeIntent(
       receipt === null || record.target.pr === null ||
       record.target.head === null
     ) {
-      return {
-        kind: "state_error",
-        detail: "self merge recovery binding unavailable",
-      };
+      return rowStateError(
+        "self merge recovery binding unavailable",
+        "review_first_review_authorization",
+        record.id,
+      );
     }
     const self = selfMergeExecution(deps, context, record);
     const ciAdmission = await guardCiMinuteEffect(
@@ -745,7 +767,11 @@ export async function reconcileMergeIntent(
     record = conflict.record;
   }
   if (record.target.pr === null || record.target.head === null) {
-    return { kind: "state_error", detail: "merge intent without identity" };
+    return rowStateError(
+      "merge intent without identity",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
   // Merge reconciliation observes the exact remote PR state: gate before the
   // read. A cooldown deferral keeps the merge intent durable so the next run

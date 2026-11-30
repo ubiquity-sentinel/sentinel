@@ -1,4 +1,6 @@
 /** Repair loop internals: post drain. */
+import type { WorkRecordV1 } from "../contracts/work-record.ts";
+import { reviewFirstTransitionFault } from "./loop-candidate-hold.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
 import { reviewOperationKey } from "./keys.ts";
 import { checkGithubCooldown } from "./loop-bounds.ts";
@@ -17,6 +19,7 @@ import { applyObservedReview } from "./loop-review-result.ts";
 import { loadSnapshot } from "./loop-state.ts";
 import { refreshMovedBaseBeforeMerge } from "./loop-work.ts";
 import type {
+  LoopContextV1,
   PostDrainReviewContinuationV1,
   RepairCycleDepsV1,
   RepairCycleTrackingV1,
@@ -31,6 +34,12 @@ export function createPostDrainContinuation(
   bounds: RunBoundsV1,
   stepLimit: number,
   tracking: RepairCycleTrackingV1,
+  reviewFirstDeferred: ReadonlySet<string>,
+  isolateReviewFirstFault: (
+    context: LoopContextV1,
+    result: StepResultV1,
+    record: WorkRecordV1,
+  ) => boolean,
 ): PostDrainReviewContinuationV1 {
   const { runDeadline } = bounds;
   return async (operationKeys) => {
@@ -51,6 +60,7 @@ export function createPostDrainContinuation(
     let progressed = false;
     for (const key of new Set(operationKeys)) {
       const tracked = original.work.find((record) =>
+        !reviewFirstDeferred.has(record.id) &&
         configFor(deps, record.repository) !== null &&
         record.nextStep === "review" && record.target.pr !== null &&
         record.target.head !== null &&
@@ -155,50 +165,18 @@ export function createPostDrainContinuation(
             record,
             review.value.observation,
             key,
-          );
+          ).catch(reviewFirstTransitionFault);
         } else {
           if (
             record.nextStep !== "delivery" ||
             isWaiting(record, deps.clock.now())
           ) break;
-          if (record.intent?.kind === "merge") {
-            result = await reconcileMergeIntent(deps, context, record);
-          } else if (record.intent?.kind === "already_satisfied_closure") {
-            result = await retryAlreadySatisfiedClosure(deps, context, record);
-          } else if (record.intent?.kind === "issue_closure") {
-            result = await retryClosure(deps, context, record);
-          } else if (record.intent !== null) {
-            break;
-          } else {
-            const release = context.snapshot.releaseRequests.find((request) =>
-              releaseRequestMatchesDelivery(request, record)
-            );
-            // A fresh merge passes the same moved-base guard as the ordinary
-            // delivery step: a base that moved since the review persists the
-            // refresh intent (executed by a later run, never here) instead of
-            // merging a tree no CI ran on.
-            // An owner-landing record is never refreshed or merged by
-            // Sentinel (as in the ordinary delivery step): a base push would
-            // replace the reviewed head its owner is asked to merge.
-            if (release !== undefined) {
-              result = await observeReleaseAcceptance(
-                deps,
-                context,
-                record,
-                release,
-              );
-            } else if (record.ownerLanding !== undefined) {
-              result = await ownerLandingDelivery(deps, context, record);
-            } else {
-              result = await refreshMovedBaseBeforeMerge(
-                deps,
-                context,
-                record,
-              ) ?? await executeMerge(deps, context, record);
-            }
-          }
+          result = await continueDelivery(deps, context, record)
+            .catch(reviewFirstTransitionFault);
+          if (result.kind === "idle") break;
         }
         context.executionBaseline = null;
+        if (isolateReviewFirstFault(context, result, record)) break;
         if (result.kind === "state_error") {
           return { status: "state_error", detail: result.detail };
         }
@@ -217,4 +195,36 @@ export function createPostDrainContinuation(
       }
       : null;
   };
+}
+
+async function continueDelivery(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+): Promise<StepResultV1> {
+  if (record.intent?.kind === "merge") {
+    return reconcileMergeIntent(deps, context, record);
+  }
+  if (record.intent?.kind === "already_satisfied_closure") {
+    return retryAlreadySatisfiedClosure(deps, context, record);
+  }
+  if (record.intent?.kind === "issue_closure") {
+    return retryClosure(deps, context, record);
+  }
+  if (record.intent !== null) return { kind: "idle" };
+
+  const release = context.snapshot.releaseRequests.find((request) =>
+    releaseRequestMatchesDelivery(request, record)
+  );
+  // A fresh merge passes the same moved-base guard as the ordinary delivery
+  // step. A moved base persists the refresh intent for a later run.
+  if (release !== undefined) {
+    return observeReleaseAcceptance(deps, context, record, release);
+  }
+  // An owner-landing record is never refreshed or merged by Sentinel.
+  if (record.ownerLanding !== undefined) {
+    return ownerLandingDelivery(deps, context, record);
+  }
+  return await refreshMovedBaseBeforeMerge(deps, context, record) ??
+    await executeMerge(deps, context, record);
 }

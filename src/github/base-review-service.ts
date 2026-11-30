@@ -27,6 +27,7 @@ import {
   noChangeIssue,
 } from "../repair/base-satisfaction-marker.ts";
 import type { GitHubApiClient } from "./client.ts";
+import { completeNonPullReview } from "./base-review-native.ts";
 import type { BaseReviewOwnerCustodyV1 } from "./base-review-owner.ts";
 import {
   baseReviewCommentBody,
@@ -41,7 +42,7 @@ import {
   type BaseTaskReviewPortV1,
   parseBaseReviewEvidenceRef,
 } from "./base-review-evidence.ts";
-import { parseExecution, parseReadyExecution } from "./journal-metadata.ts";
+import { parseReadyExecution } from "./journal-metadata.ts";
 import { parseReviewResultV1 } from "./review-result-parser.ts";
 import type {
   CodexReviewPrepareCapabilityV1,
@@ -313,7 +314,10 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       requestId,
       ownerRunId: this.options.ownerRunId,
     });
-    const prepared = await this.options.reviewer.prepare({
+    const completed = await completeNonPullReview({
+      label: "base review",
+      clock: this.options.clock,
+      reviewer: this.options.reviewer,
       snapshot: captured.value,
       task: facts.value.task,
       requestId,
@@ -321,79 +325,33 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       ownerRunId: this.options.ownerRunId,
       latestStartAt,
       settleBy,
+      beforeStart: async (execution) => {
+        const running = await this.save(
+          facts.value.task.issueNumber,
+          execution,
+        );
+        if (!running.ok) return running;
+        const fresh = await this.facts(
+          record,
+          latestStartAt,
+          facts.value.task.digest,
+        );
+        if (!fresh.ok) return fresh;
+        if (
+          fresh.value.closed || !await this.admitted(record, admission, true)
+        ) {
+          return portError("conflict", "base review admission changed");
+        }
+        await this.options.custody?.armBaseReview({ requestId, execution });
+        return portOk(undefined);
+      },
+      onSettled: async () => {
+        await this.options.custody?.settledBaseReview({ requestId });
+      },
     });
-    if (!prepared.ok) return prepared;
+    if (!completed.ok) return completed;
     try {
-      const execution = parseExecution(prepared.value.execution, "$.execution");
-      if (
-        execution.invocationId !== requestId ||
-        execution.ownerRunId !== this.options.ownerRunId ||
-        execution.nativeReview?.mode !== "review/start"
-      ) {
-        return portError(
-          "unavailable",
-          "base review prepared identity mismatch",
-        );
-      }
-      const running = await this.save(facts.value.task.issueNumber, execution);
-      if (!running.ok) return running;
-      const fresh = await this.facts(
-        record,
-        latestStartAt,
-        facts.value.task.digest,
-      );
-      if (!fresh.ok) return fresh;
-      if (fresh.value.closed || !await this.admitted(record, admission, true)) {
-        return portError("conflict", "base review admission changed");
-      }
-      await this.options.custody?.armBaseReview({ requestId, execution });
-      if (this.options.clock.now() >= latestStartAt) {
-        return portError("unavailable", "base review start deadline reached");
-      }
-      const completed = await prepared.value.start();
-      const closed = await prepared.value.close();
-      if (!closed.settled || closed.failure !== null || closed.timedOut) {
-        return portError(
-          "unavailable",
-          "base review native session did not settle",
-        );
-      }
-      await this.options.custody?.settledBaseReview({ requestId });
-      if (!completed.ok) return completed;
-      const outcome = completed.value;
-      if (
-        outcome.status === "unavailable" || outcome.result === null ||
-        outcome.execution === null || outcome.actual === null
-      ) {
-        return portError(
-          "unavailable",
-          "base review native result unavailable",
-        );
-      }
-      const result = parseReviewResultV1(outcome.result);
-      const ready = parseReadyExecution(outcome.execution, "$.execution");
-      if (
-        ready.invocationId !== requestId ||
-        ready.threadId !== execution.threadId ||
-        ready.ownerRunId !== this.options.ownerRunId ||
-        ready.nativeReview?.mode !== "review/start" ||
-        ready.actual.terminalOrigin !== "runtime" ||
-        ready.actual.observedTerminalStatus !== "completed" ||
-        canonicalStringify(ready.actual) !==
-          canonicalStringify(outcome.actual) ||
-        ready.resultId !== outcome.resultId
-      ) {
-        return portError(
-          "unavailable",
-          "base review native binding unavailable",
-        );
-      }
-      if (this.options.clock.now() >= settleBy) {
-        return portError(
-          "unavailable",
-          "base review settlement deadline reached",
-        );
-      }
+      const { result, execution } = completed.value;
       const resultComment = await this.save(
         facts.value.task.issueNumber,
         result,
@@ -401,7 +359,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       if (!resultComment.ok) return resultComment;
       const executionComment = await this.save(
         facts.value.task.issueNumber,
-        ready,
+        execution,
       );
       if (!executionComment.ok) return executionComment;
       const ref = baseReviewEvidenceRef({
@@ -412,7 +370,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
         resultComment: resultComment.value,
         resultDigest: await canonicalStringifySha256(result),
         executionComment: executionComment.value,
-        executionDigest: await canonicalStringifySha256(ready),
+        executionDigest: await canonicalStringifySha256(execution),
       });
       return portOk({ ref, result });
     } catch {
@@ -420,8 +378,6 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
         "unavailable",
         "base review native evidence unavailable",
       );
-    } finally {
-      await prepared.value.close();
     }
   }
 

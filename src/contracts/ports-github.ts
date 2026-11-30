@@ -1,3 +1,4 @@
+import type { IssueCandidateReviewPortV1 } from "./issue-candidate-review.ts";
 import type {
   ExistingPrTakeoverPort,
   TakeoverEffectAuthorization,
@@ -84,6 +85,12 @@ export interface GitHubIssueListOptionsV1 {
 }
 
 export interface GitHubPort {
+  readonly publicationIdentity?: string;
+  /** Historical publisher for observation of an already numbered issue PR only. */
+  readonly priorIssuePublicationIdentity?: string;
+  issueCandidateReview?: IssueCandidateReviewPortV1;
+  /** Holds this target's review checkout across ordinary or base-only admission. */
+  tryAcquireOrdinaryReviewCheckout?(): Disposable | null;
   /** Trusted issue-bound existing-PR capability; never available to model workers. */
   readonly existingPrTakeover?: ExistingPrTakeoverPort;
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */
@@ -94,6 +101,10 @@ export interface GitHubPort {
    * there is no hardcoded connector default.
    */
   readonly reviewerIdentity: string;
+  /** Authoritative existence read used to distinguish a deleted source from a scoped-out issue. */
+  readUnfilteredIssue?(
+    issueNumber: number,
+  ): Promise<PortResultV1<GitHubIssueV1 | null>>;
   readIssue(issueNumber: number): Promise<PortResultV1<GitHubIssueV1 | null>>;
   listOpenIssues(
     options?: GitHubIssueListOptionsV1,
@@ -185,6 +196,11 @@ export interface GitHubPort {
    * (#331) is proven on exactly [reviewed base] by its tree equal to the
    * reviewed head's tree; absent, a single-parent merge is never booked.
    */
+  readCommitAncestry?(
+    ancestor: GitSha,
+    descendant: GitSha,
+    deadline: number,
+  ): Promise<PortResultV1<boolean>>;
   readCommitTree?(sha: GitSha): Promise<PortResultV1<GitSha | null>>;
   /**
    * Optional trusted deterministic candidate-base integration capability.

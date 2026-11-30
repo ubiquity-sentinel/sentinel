@@ -45,6 +45,34 @@ export async function recoverLateCell(
   const scratch = r.root + "/maintenance";
   const target = `${result.repository.owner}/${result.repository.name}`;
   const mirror = scratch + "/sources/" + target.replace("/", "-");
+  const custody = r.root + "/foreign";
+  const recoveryGithub = new Proxy(github, {
+    get(port, property) {
+      if (property === "preserveCandidate") {
+        return async (
+          request: Parameters<TargetGithub["preserveCandidate"]>[0],
+        ) => {
+          const { ref, head } = request.candidate;
+          if (!port.candidateRefs.has(ref)) {
+            await checked(mirror, [
+              "push",
+              "-q",
+              `--force-with-lease=${ref}:`,
+              custody,
+              `${head}:${ref}`,
+            ], r.env);
+          }
+          assert.equal(
+            await checked(custody, ["rev-parse", "--verify", ref], r.env),
+            head,
+          );
+          return port.preserveCandidate(request);
+        };
+      }
+      const value = Reflect.get(port, property);
+      return typeof value === "function" ? value.bind(port) : value;
+    },
+  });
   const metadata: string[] = [];
   await advanceWithLog(r, 72, QUIET_LOG, 101, async () => {
     const released = await r.release.readRelease();
@@ -112,7 +140,10 @@ export async function recoverLateCell(
                   mirror,
                 ], r.env);
               },
-              cycleFor: (config) => ({ ...recovery.cycleFor(config), github }),
+              cycleFor: (config) => ({
+                ...recovery.cycleFor(config),
+                github: recoveryGithub,
+              }),
             };
           },
         },

@@ -1,4 +1,5 @@
 /** Repair loop internals: replay validation. */
+import type { ReviewFirstDeferralV1, StepStateErrorV1 } from "./loop-types.ts";
 import type { GitSha } from "../contracts/brands.ts";
 import type { IsolatedReplayResultV1 } from "../contracts/ports.ts";
 import {
@@ -28,7 +29,8 @@ export async function candidateValidated(
   carry: CarryV1,
 ): Promise<
   | { kind: "blocked"; record: WorkRecordV1 }
-  | { kind: "state_error"; detail: string }
+  | StepStateErrorV1
+  | ReviewFirstDeferralV1
   | { kind: "retry" }
   | {
     kind: "ready";
@@ -171,8 +173,9 @@ export async function candidateValidated(
     // ORIGINAL unchanged record: that would make executeWorkStep persist a
     // no-op transition as progress and spin until step_limit. Propagate the
     // real checkpoint failure so the run stops explicitly.
-    return persisted.kind === "state_error"
-      ? { kind: "state_error", detail: persisted.detail }
+    return persisted.kind === "state_error" ||
+        (persisted.kind === "deferred" && persisted.reason !== undefined)
+      ? persisted
       : { kind: "state_error", detail: "candidate replay checkpoint failed" };
   }
   // An after run carrying limitations is not a clean verification: the passed

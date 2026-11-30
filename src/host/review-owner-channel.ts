@@ -15,6 +15,14 @@ import {
   parseBaseReviewOwnerRegistration,
   parseBaseReviewOwnerSettled,
 } from "../github/base-review-owner.ts";
+import {
+  type CandidateReviewOwnerArmV1,
+  type CandidateReviewOwnerCustodyV1,
+  type CandidateReviewOwnerRegistrationV1,
+  parseCandidateReviewOwnerArm,
+  parseCandidateReviewOwnerRegistration,
+  parseCandidateReviewOwnerSettled,
+} from "../github/candidate-review-owner.ts";
 import { parseReviewChannelNotification } from "./review-owner-channel-event.ts";
 import {
   type OwnerSuccessorCustody,
@@ -80,6 +88,7 @@ export class ReviewOwnerChannelClient
   implements
     ReviewOwnerCustodyV1,
     BaseReviewOwnerCustodyV1,
+    CandidateReviewOwnerCustodyV1,
     OwnerSuccessorCustody {
   private readonly watcher: Deno.FsWatcher;
   private readonly pending = new Map<
@@ -176,6 +185,27 @@ export class ReviewOwnerChannelClient
   async settledBaseReview(input: { requestId: string }): Promise<void> {
     await this.call("settledBaseReview", parseBaseReviewOwnerSettled(input));
   }
+
+  async registerCandidateReview(
+    input: CandidateReviewOwnerRegistrationV1,
+  ): Promise<void> {
+    await this.call(
+      "registerCandidateReview",
+      await parseCandidateReviewOwnerRegistration(input),
+    );
+  }
+
+  async armCandidateReview(input: CandidateReviewOwnerArmV1): Promise<void> {
+    await this.call("armCandidateReview", parseCandidateReviewOwnerArm(input));
+  }
+
+  async settledCandidateReview(input: { requestId: string }): Promise<void> {
+    await this.call(
+      "settledCandidateReview",
+      parseCandidateReviewOwnerSettled(input),
+    );
+  }
+
   async registerOwnerSuccessor(
     input: OwnerSuccessorCustodyRegistration,
   ): Promise<void> {

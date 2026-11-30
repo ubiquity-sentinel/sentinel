@@ -22,6 +22,7 @@ import {
   expectSha256Hex,
   expectString,
   fail,
+  MaxItems,
   MaxText,
 } from "./validation.ts";
 
@@ -505,7 +506,7 @@ export function parseEvidenceRefs(
   input: unknown,
   path: string,
 ): EvidenceRefV1[] {
-  return expectArray(input, path, 64, parseEvidenceRef);
+  return expectArray(input, path, MaxItems.evidenceRefs, parseEvidenceRef);
 }
 
 /**

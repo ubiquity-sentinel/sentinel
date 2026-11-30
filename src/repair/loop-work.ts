@@ -1,3 +1,17 @@
+import { rowStateError } from "./loop-types.ts";
+import {
+  issueCandidateHoldRefusal,
+  reconcileIssueCandidateHold,
+} from "./loop-candidate-hold.ts";
+import { observeCandidatePull } from "./loop-candidate-review-publication.ts";
+import { advanceCandidateReview } from "./loop-candidate-review.ts";
+import {
+  candidateCorrectionAnchor,
+  holdIssueCandidate,
+  isIssueCandidateHeld,
+  isIssueCandidateMode,
+  issueReviewFirstEnabled,
+} from "./issue-candidate-markers.ts";
 import { routeExistingPr } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 import { reconcileRefundedReviewIntent } from "./loop-accounting.ts";
@@ -148,6 +162,39 @@ export async function executeWorkStep(
       return MATRIX_ARTIFACT_DEFERRED;
     }
     return handleImplementationUncertainty(deps, context, record);
+  }
+
+  // A reviewed issue owns the original worker SHA until its COMMENT is bound.
+  // Old records which already have a preserved, unpublished head enter the
+  // same hold before a push, including a candidate produced across an upgrade.
+  if (isIssueCandidateMode(record)) {
+    if (!isIssueCandidateHeld(record)) {
+      return reconcileIssueCandidateHold(deps, context, record);
+    }
+    const refusal = await issueCandidateHoldRefusal(record);
+    if (refusal !== null) return { kind: "deferred", detail: refusal };
+    if (record.intent === null && candidateCorrectionAnchor(record) !== null) {
+      if (record.target.pr !== null) {
+        const pull = await observeCandidatePull(deps, context, record, config);
+        if ("kind" in pull) return pull;
+      }
+      return executeImplementationStep(deps, context, record, config);
+    }
+    return advanceCandidateReview(deps, context, record, config);
+  }
+  if (
+    issueReviewFirstEnabled(deps) &&
+    record.source.kind === "issue" && record.intent === null &&
+    record.target.candidateState?.preserved && record.target.head !== null &&
+    (record.target.pr === null ||
+      record.target.candidateState.publishedHead !== record.target.head)
+  ) {
+    return persistWork(
+      deps,
+      context,
+      holdIssueCandidate(record, deps.clock.now()),
+      context.head ?? undefined,
+    );
   }
 
   // A closed own PR cannot continue or produce a verdict. Reuse its exact
@@ -310,8 +357,8 @@ export async function executeWorkStep(
   if (validated.kind === "blocked") {
     return persistWork(deps, context, validated.record);
   }
-  if (validated.kind === "state_error") {
-    return { kind: "state_error", detail: validated.detail };
+  if (validated.kind === "state_error" || validated.kind === "deferred") {
+    return validated;
   }
   if (validated.kind === "retry") {
     return executeImplementationStep(deps, context, record, config);
@@ -354,7 +401,12 @@ export async function executeImplementationStep(
     "resume",
   );
   if (submitGuard !== null) return submitGuard;
-  const receipt = await deps.model.runModel(prepared.request);
+  const receipt = await deps.model.runModel(
+    prepared.request,
+    candidateCorrectionAnchor(record) === null
+      ? undefined
+      : { exactCheckoutBase: true },
+  );
   if (!receipt.ok) {
     return settleFailedImplementation(
       deps,
@@ -389,10 +441,11 @@ export async function executeDeliveryStep(
   const queueGuard = await guardQueueOperation(deps, context, record, "resume");
   if (queueGuard !== null) return queueGuard;
   if (record.target.pr === null || record.target.head === null) {
-    return {
-      kind: "state_error",
-      detail: "delivery without PR/head identity",
-    };
+    return rowStateError(
+      "delivery without PR/head identity",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
 
   if (record.intent !== null) {

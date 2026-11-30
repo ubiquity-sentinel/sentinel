@@ -1,10 +1,8 @@
 /**
- * CI fixes under the owner's pipeline order (2026-10-16): a red head gets a
- * charged CI fix that never counts as a review round, and every corrected
- * head passes CI before its next review. Owner directive 2026-10-30 removed
- * the three-fix cap: `counters.retries` is lifetime accounting and a spent
- * count never parks a record. Each case runs the real repair loop in process
- * over real Git state with fake GitHub/model ports.
+ * The CI-first fixtures exercise existing PR records as rollback readers
+ * encounter them. The review-first fixtures cover untouched worker commits,
+ * publication of accepted verdicts, and new reviews after candidate CI fixes.
+ * Both use the real repair loop and durable Git state.
  */
 import assert from "node:assert/strict";
 import type { GitSha } from "../../src/contracts/brands.ts";
@@ -20,6 +18,7 @@ import {
   taskRecord,
 } from "./ci-first-rig.ts";
 import { ciRig } from "./ci-correction-rig.ts";
+import { chargedReviews, reviewFirstRig } from "./review-first-rig.ts";
 
 const SHA5 = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b" as GitSha;
 const CI_FINDING =
@@ -317,6 +316,159 @@ Deno.test("CI first: a marked head whose base turned red backs off uncharged", a
     assert.equal(work.wait!.until! - work.wait!.since, 30 * 60_000);
     assert.equal(work.counters.retries, 0);
     assert.deepEqual(after.reservations, charges);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+for (const ci of ["missing", "never started"] as const) {
+  Deno.test(`review first: ${ci} target CI permits exact review and publication but prevents merge`, async () => {
+    const rig = await reviewFirstRig("review-first-unavailable-ci");
+    try {
+      if (ci === "never started") rig.checkNeverStarted(rig.head);
+      await rig.runPass();
+
+      const openedAt = rig.events.indexOf(`create:${rig.head}`);
+      const acceptedAt = rig.events.indexOf(`ready:${rig.head}`);
+      assert.ok(
+        openedAt === -1 || (acceptedAt !== -1 && acceptedAt < openedAt),
+        "the ready native verdict must precede PR creation",
+      );
+      const record = taskRecord(await rig.snapshot(), rig.taskId);
+      assert.deepEqual(rig.starts.map(({ binding }) => binding), [{
+        repository: record.repository,
+        taskId: record.id,
+        issueNumber: rig.issueNumber,
+        taskDigest: rig.taskDigest,
+        base: rig.base,
+        head: rig.head,
+        tree: rig.tree,
+        controllerRevision: SHA1,
+      }]);
+      assert.equal(rig.starts[0].task.digest, rig.taskDigest);
+      assert.match(rig.starts[0].diff, /\+First candidate title/);
+      assert.deepEqual(rig.starts[0].session.sent, [
+        "initialize",
+        "thread/start",
+        "review/start",
+      ]);
+      const ready = await rig.readyRow(rig.starts[0].binding);
+      assert.ok(ready.ok && ready.value?.phase === "ready");
+      assert.equal(
+        ready.value.execution.actual.nativeReview?.enteredItemId,
+        "entered-1",
+      );
+      assert.equal(
+        ready.value.execution.actual.nativeReview?.exitedItemId,
+        "native-result-1",
+      );
+      const ordered = [
+        `ready:${rig.head}`,
+        `push:${rig.head}`,
+        `create:${rig.head}`,
+        `comment:${rig.head}`,
+        `comment-read:${rig.head}`,
+        `ci:${rig.head}`,
+      ];
+      const observed = rig.events.filter((event) => ordered.includes(event));
+      assert.deepEqual([...new Set(observed)], ordered);
+      assert.deepEqual(rig.github.pushes.map(({ sha }) => sha), [rig.head]);
+      const pr = [...rig.github.candidatePullRequests.values()].at(0);
+      assert.equal(rig.github.candidatePullRequests.size, 1);
+      assert.equal(pr?.head, rig.head);
+      assert.equal(pr?.body, `Resolves #${rig.issueNumber}`);
+      assert.equal(pr?.state, "open");
+      assert.equal(rig.github.calls.includes("merge"), false);
+      const after = await rig.snapshot();
+      assert.equal(taskRecord(after, rig.taskId).wait?.reason, "ci_pending");
+      assert.equal(chargedReviews(after).length, 1);
+    } finally {
+      await rig.ctx.cleanup();
+    }
+  });
+}
+
+for (const verdict of ["p0", "unfulfilled"] as const) {
+  Deno.test(`review first: ${verdict} starts correction from preserved unpublished head`, async () => {
+    const rig = await reviewFirstRig("review-first-rejection", { verdict });
+    try {
+      await rig.runPass();
+      for (
+        let pass = 0;
+        pass < 3 && rig.github.candidatePullRequests.size === 0;
+        pass++
+      ) {
+        await rig.elapsed();
+      }
+
+      assert.equal(rig.model.requests.length, 1);
+      assert.equal(rig.model.requests[0].checkoutBase, rig.head);
+      assert.equal(rig.model.requests[0].base, rig.base);
+      assert.ok(rig.model.requests[0].reviewFindings?.length);
+      assert.ok(rig.events.includes(`restore:${rig.head}`));
+      assert.deepEqual(
+        rig.starts.map(({ binding }) => [binding.head, binding.tree]),
+        [
+          [rig.head, rig.tree],
+          [rig.corrected, rig.correctedTree],
+        ],
+      );
+      assert.deepEqual(rig.github.pushes.map((entry) => entry.sha), [
+        rig.corrected,
+      ]);
+      assert.deepEqual(
+        [...rig.github.candidatePullRequests.values()].map((pr) => pr.head),
+        [rig.corrected],
+      );
+      assert.equal(chargedReviews(await rig.snapshot()).length, 2);
+    } finally {
+      await rig.ctx.cleanup();
+    }
+  });
+}
+
+Deno.test("review first: candidate CI failure requires fresh review of the corrected tree", async () => {
+  const rig = await reviewFirstRig("review-first-ci-correction");
+  try {
+    rig.checks.set(rig.base, [check("validate", rig.base, "success")]);
+    rig.checks.set(rig.head, [check("validate", rig.head, "failure")]);
+    await rig.runPass();
+    for (let pass = 0; pass < 3 && rig.starts.length < 2; pass++) {
+      await rig.elapsed();
+    }
+
+    assert.equal(rig.model.requests.length, 1);
+    assert.equal(rig.model.requests[0].checkoutBase, rig.head);
+    assert.match(
+      rig.model.requests[0].reviewFindings?.[0]?.message ?? "",
+      CI_FINDING,
+    );
+    assert.deepEqual(
+      rig.starts.map(({ binding }) => [binding.head, binding.tree]),
+      [
+        [rig.head, rig.tree],
+        [rig.corrected, rig.correctedTree],
+      ],
+    );
+    assert.notEqual(rig.correctedTree, rig.tree);
+    const readyAt = rig.events.indexOf(`ready:${rig.corrected}`);
+    assert.ok(
+      readyAt >= 0 && readyAt < rig.events.indexOf(`push:${rig.corrected}`),
+    );
+    assert.equal(rig.github.candidatePullRequests.size, 1);
+    assert.equal(
+      [...rig.github.candidatePullRequests.values()][0]?.head,
+      rig.corrected,
+    );
+    assert.deepEqual(
+      rig.github.pushes.map(({ sha, expected }) => [sha, expected]),
+      [
+        [rig.head, null],
+        [rig.corrected, rig.head],
+      ],
+    );
+    assert.equal(chargedReviews(await rig.snapshot()).length, 2);
+    assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();
   }

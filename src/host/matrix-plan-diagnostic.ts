@@ -1,3 +1,7 @@
+import {
+  REVIEW_FIRST_DEFERRAL_REASONS,
+  type ReviewFirstDeferralReasonV1,
+} from "../repair/loop-types.ts";
 /**
  * Sanitized plan diagnostic line (2026-10-25 redesign, C5.1).
  *
@@ -80,6 +84,7 @@ export const MATRIX_PLAN_DEFERRED_REASONS: readonly string[] = [
   "artifact",
   "cooldown",
   "admission_capacity",
+  ...REVIEW_FIRST_DEFERRAL_REASONS,
   "admission",
   "deferred",
   "other",
@@ -91,7 +96,11 @@ const DEFERRED = new Set(MATRIX_PLAN_DEFERRED_REASONS);
 
 /** The closed key of one preparation outcome (never its raw detail). */
 export function planDeferredKey(
-  outcome: { kind: string; detail?: string },
+  outcome: {
+    kind: string;
+    detail?: string;
+    reason?: ReviewFirstDeferralReasonV1;
+  },
   waitReason?: string | null,
 ): string {
   if (outcome.kind === "progress") {
@@ -102,6 +111,7 @@ export function planDeferredKey(
   if (outcome.kind === "blocked") return "blocked";
   if (outcome.kind === "state_error") return "state_error";
   if (outcome.kind !== "deferred") return "other";
+  if (outcome.reason !== undefined) return outcome.reason;
   const detail = (outcome.detail ?? "").toLowerCase();
   if (detail.includes("artifact")) return "artifact";
   if (

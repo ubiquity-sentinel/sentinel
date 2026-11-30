@@ -11,7 +11,10 @@ import {
   parseRepairStateSnapshotV1,
 } from "../../src/contracts/state-snapshots.ts";
 import { runActionsMatrixHost } from "../../src/host/matrix-actions.ts";
-import { runActionsRepairHost } from "../../src/host/actions.ts";
+import {
+  runActionsRepairHost,
+  runActionsTargetCycles,
+} from "../../src/host/actions.ts";
 import type { ActionsTargetCyclesInputV1 } from "../../src/host/actions.ts";
 import {
   closedCWaveHandledReservations,
@@ -35,6 +38,7 @@ import {
 } from "../../src/repair/loop.ts";
 import { gitRun } from "../state/helpers.ts";
 import { checked, issue, PROVIDER, rig } from "./matrix-actions-fixtures.ts";
+import { assertReviewedMatrixPublication } from "./matrix-actions-review-assertions.ts";
 
 Deno.test("closed C recovery: real mixed ingestion preserves charges and rehydrates fresh mirrors", async () => {
   const r = await rig();
@@ -494,33 +498,63 @@ Deno.test("closed C recovery: real mixed ingestion preserves charges and rehydra
       stepLimit: 1,
       modelStartsEnabled: false,
     });
-    let published = await r.store.readRepair();
+    const held = await r.store.readRepair();
+    assert.ok(held.ok && held.value.status === "found");
+    const heldSibling = held.value.snapshot.work.find((row) =>
+      row.repository.name === "sentinel"
+    )!;
+    assert.ok(heldSibling.target.candidateState?.preserved);
+    assert.equal(heldSibling.target.pr, null);
+    assert.equal(heldSibling.target.candidateState.publishedHead, null);
+    assert.deepEqual(
+      held.value.snapshot.reservations,
+      beforeRecovered.value.snapshot.reservations,
+    );
+
+    const selfSlug = "ubiquity-sentinel/sentinel";
+    const source = input.host!.sourcePathFor(self);
+    assert.equal(capture.candidateReviews.get(selfSlug)?.starts.length ?? 0, 0);
+    capture.candidateReviews.delete(selfSlug);
+    await capture.prepareTarget(self, source);
+    const selfGithub = r.github.get(selfSlug)!;
+    selfGithub.readChecks = (head) =>
+      Promise.resolve(portOk({ head, checks: [] }));
+    const push = selfGithub.pushHead.bind(selfGithub);
+    selfGithub.pushHead = (...args) => {
+      if (args[1] === heldSibling.target.head) {
+        const review = capture.candidateReviews.get(selfSlug);
+        const started = review?.starts.find((start) => start.head === args[1]);
+        assert.ok(
+          started && review?.completions.includes(started.requestId),
+          "fresh mirror custody must precede review and publication",
+        );
+      }
+      return push(...args);
+    };
+    assert.ok(input.modelStartsEnabled);
+    const delivery = await runActionsTargetCycles({
+      ...deps.cycleFor(self),
+      configs: [self],
+    });
+    assert.deepEqual(delivery.failed, []);
+    const published = await r.store.readRepair();
     assert.ok(published.ok && published.value.status === "found");
-    for (
-      let step = 0;
-      step < 3 &&
-      published.value.snapshot.work.find((row) =>
-          row.repository.name === "sentinel"
-        )!.target.pr === null;
-      step++
-    ) {
-      await runRepairCycle({ ...deps.cycleFor(self), configs: [self] }, {
-        deadline: r.clock.now() + 240_000,
-        stepLimit: 1,
-        modelStartsEnabled: false,
-      });
-      published = await r.store.readRepair();
-      assert.ok(published.ok && published.value.status === "found");
-    }
     const sibling = published.value.snapshot.work.find((row) =>
       row.repository.name === "sentinel"
     )!;
     assert.ok(
       sibling.target.pr !== null && sibling.target.head !== null &&
         sibling.target.candidateState?.preserved !== null,
-      "actual consumer publishes the consumed sibling before refreshing its base",
+      "actual consumer reviews and publishes the recovered sibling before refreshing its base",
     );
-    const source = input.host!.sourcePathFor(self);
+    assertReviewedMatrixPublication(published.value.snapshot, sibling);
+    assert.deepEqual(
+      published.value.snapshot.reservations.filter((row) =>
+        row.purpose !== "review_request"
+      ),
+      beforeRecovered.value.snapshot.reservations,
+      "reviewing the recovered head leaves its original wave charges intact",
+    );
     await checked(
       source,
       ["checkout", "-q", "-b", "fixture-new-base", r.sha],
@@ -547,7 +581,11 @@ Deno.test("closed C recovery: real mixed ingestion preserves charges and rehydra
       ["rev-parse", "HEAD"],
       r.env,
     ) as GitSha;
-    const selfGithub = r.github.get("ubiquity-sentinel/sentinel")!;
+    const readRef = selfGithub.readRef.bind(selfGithub);
+    selfGithub.readRef = (ref) =>
+      ref === `refs/heads/${self.baseBranch}`
+        ? Promise.resolve(portOk({ ref, sha: newBase }))
+        : readRef(ref);
     selfGithub.prepareBaseRefresh = () =>
       Promise.resolve(portOk(refreshedHead));
     const refresh = await r.store.writeRepair(
@@ -564,17 +602,21 @@ Deno.test("closed C recovery: real mixed ingestion preserves charges and rehydra
       published.value.head,
     );
     assert.ok(refresh.ok && refresh.value.status === "applied");
-    await runRepairCycle({ ...deps.cycleFor(self), configs: [self] }, {
-      deadline: r.clock.now() + 240_000,
-      stepLimit: 1,
-      modelStartsEnabled: false,
-    });
+    const refreshOutcome = await runRepairCycle(
+      { ...deps.cycleFor(self), configs: [self] },
+      {
+        deadline: r.clock.now() + 240_000,
+        stepLimit: 4,
+        modelStartsEnabled: false,
+      },
+    );
     const progressed = await r.store.readRepair();
     assert.ok(progressed.ok && progressed.value.status === "found");
     assert.equal(
       progressed.value.snapshot.work.find((row) => row.id === sibling.id)!
         .target.head,
       refreshedHead,
+      JSON.stringify(refreshOutcome),
     );
     assert.equal(
       progressed.value.snapshot.work.find((row) => row.id === sibling.id)!

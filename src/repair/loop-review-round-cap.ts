@@ -1,3 +1,4 @@
+import { hasBoundIssueCandidateReview } from "./issue-candidate-markers.ts";
 /**
  * Repair loop internals: the retired review-round ceiling gate.
  *
@@ -38,7 +39,8 @@ export function reviewRoundsSpentOut(
   context: LoopContextV1,
   record: WorkRecordV1,
 ): boolean {
-  return spentReviewedHead(context.snapshot, record);
+  return !hasBoundIssueCandidateReview(record) &&
+    spentReviewedHead(context.snapshot, record);
 }
 
 /** Persist one park (one compare-and-swap write); the record is then idle. */

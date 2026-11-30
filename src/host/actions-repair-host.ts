@@ -560,6 +560,10 @@ export async function runActionsRepairHost(
     const common: HostedAppGitHubInput = {
       queueMode,
       backupCi,
+      controllerRevision: controllerSha,
+      priorIssuePublicationIdentity: ACTIONS_LOGIN,
+      readCandidateOwnerStatus: (running, until) =>
+        nativeSelf.readCandidateReviewOwnerStatus(running, until),
       invocationId: nativeReviewOwner ? execution.id : crypto.randomUUID(),
       ...(nativeReviewOwner
         ? { ownerExecution: execution, ownerCustody: custodyFor() }
@@ -827,6 +831,7 @@ export async function runActionsRepairHost(
           // and rollback runs are deterministic with every budget and limit kept.
           modelStartsEnabled: startupReady && healthyOrdinaryExecution,
           externalImplementations: deps.job !== undefined,
+          issueReviewFirst: true,
           // The legacy review class's cutoff, handed over by the launcher that
           // pinned it for exactly this runtime (`review-round-cap.ts`); a missing
           // or malformed value grants no legacy round (fails closed).

@@ -1,3 +1,4 @@
+import { reviewFirstTransitionFault } from "../repair/loop-candidate-hold.ts";
 /** Serialized idempotent matrix artifact ingestion. */
 import type { GitSha } from "../contracts/brands.ts";
 import { findReservationV1 } from "../contracts/state-snapshots.ts";
@@ -8,6 +9,7 @@ import {
 } from "../contracts/matrix.ts";
 import { candidateBranch, candidatePreservationRef } from "../repair/keys.ts";
 import { resolvedConflictResolution } from "../repair/conflict-resolution.ts";
+import { candidateCorrectionAnchor } from "../repair/issue-candidate-markers.ts";
 import {
   createRunBounds,
   handleModelReceipt,
@@ -23,6 +25,10 @@ import {
 } from "../repair/attempt-policy.ts";
 import { sessionBoundExhausted } from "../repair/loop-implementation-result.ts";
 import type { StepResultV1 } from "../repair/loop-types.ts";
+import {
+  heldCorrectionBase,
+  matchesUnpublishedCorrectionRequest,
+} from "../repair/unpublished-correction.ts";
 import type { MatrixBundleImporterV1 } from "./matrix-git.ts";
 import {
   configForRepository,
@@ -214,6 +220,7 @@ export async function ingestMatrixResults(
     // conflict intent for the timeout reset below.
     let receiptHead: GitSha | null = null;
     const intent = record.intent;
+    const correctionBase = heldCorrectionBase(record, cell.request);
     const resolved = resolvedConflictResolution(intent);
     const consumedConflict = await replayConsumedConflict(
       cell,
@@ -281,6 +288,9 @@ export async function ingestMatrixResults(
           digest: result.bundle.digest,
           head: candidate.head!,
           checkpointSha: candidate.checkpointSha,
+          ...(correctionBase === undefined
+            ? {}
+            : { ancestors: [correctionBase] }),
         })
       ) {
         entries.push({
@@ -308,6 +318,18 @@ export async function ingestMatrixResults(
         cellId: cell.cellId,
         disposition: "duplicate",
         detail: "implementation intent already consumed",
+      });
+      continue;
+    }
+    if (
+      (candidateCorrectionAnchor(record) !== null ||
+        correctionBase !== undefined) &&
+      !await matchesUnpublishedCorrectionRequest(record, cell.request)
+    ) {
+      entries.push({
+        cellId: cell.cellId,
+        disposition: "binding_mismatch",
+        detail: "unpublished correction does not bind rejected candidate",
       });
       continue;
     }
@@ -374,7 +396,7 @@ export async function ingestMatrixResults(
         cell.reservationId,
         ATTEMPT_DETAIL_INTERRUPTED_BOUND,
         { stage: "model", failureClass: "transient_infrastructure" },
-      );
+      ).catch(reviewFirstTransitionFault);
     } else if (result.status === "completed" && result.receipt !== null) {
       exhausted = sessionBoundExhausted(result.receipt, config);
       if (
@@ -417,8 +439,10 @@ export async function ingestMatrixResults(
           checkpointSha: result.bundle.checkpointSha,
           // A conflict resolution must be a merge of exactly its published
           // candidate and the base it was planned to merge.
-          ...(cell.request.mergeBase === undefined ||
-              cell.request.checkoutBase === undefined
+          ...(correctionBase !== undefined
+            ? { ancestors: [correctionBase] }
+            : cell.request.mergeBase === undefined ||
+                cell.request.checkoutBase === undefined
             ? {}
             : {
               ancestors: [cell.request.checkoutBase, cell.request.mergeBase],
@@ -441,7 +465,7 @@ export async function ingestMatrixResults(
         result.receipt,
         config,
         result.detail,
-      );
+      ).catch(reviewFirstTransitionFault);
     } else {
       const failureDetail = result.detail ??
         "matrix cell produced no trusted receipt";
@@ -455,7 +479,7 @@ export async function ingestMatrixResults(
           result.status === "completed" ? "failed" : result.status,
           failureDetail,
         ),
-      );
+      ).catch(reviewFirstTransitionFault);
     }
     if (step.kind === "state_error" || step.kind === "deferred") {
       entries.push({

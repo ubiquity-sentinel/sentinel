@@ -1,3 +1,4 @@
+import { hasBoundIssueCandidateReview } from "../src/repair/issue-candidate-markers.ts";
 /**
  * Spent-round delivery (owner decision 2026-10-16: review rounds are capped at
  * three; once they are spent, a PR whose LATEST completed current-head review
@@ -112,7 +113,8 @@ export function reviewSpent(
   record: HostedAutonomyRecordV1,
   snapshot: Pick<RepairStateSnapshotV1, "reservations">,
 ): boolean {
-  return ordinaryReviewRoundsSpent(snapshot, record);
+  return !hasBoundIssueCandidateReview(record) &&
+    ordinaryReviewRoundsSpent(snapshot, record);
 }
 
 /** True for the parked steps only the spent rule may deliver from. */
@@ -896,6 +898,9 @@ export async function carriedMergeGate(input: {
   }
   const self = isHostedSelf(record.repository);
   if (!self && !isGatewayVpsRepository(record.repository)) {
+    return { refusal: "carried_unsupported", proof: null };
+  }
+  if (hasBoundIssueCandidateReview(record)) {
     return { refusal: "carried_unsupported", proof: null };
   }
   if (baseTip !== base) return { refusal: "carried_base_moved", proof: null };

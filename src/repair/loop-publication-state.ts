@@ -9,8 +9,13 @@ import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: publication state. */
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
+import { isIssueCandidateMode } from "./issue-candidate-markers.ts";
 import { candidateBranch, pullRequestIntentKey } from "./keys.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
+import {
+  continueCandidatePublication,
+  guardCandidatePublication,
+} from "./loop-candidate-review-publication.ts";
 import { requestReviewFor } from "./loop-review-request.ts";
 import { persistWork } from "./loop-state.ts";
 import type {
@@ -18,7 +23,12 @@ import type {
   RepairCycleDepsV1,
   StepResultV1,
 } from "./loop-types.ts";
-import { markTerminalBlocked, setIntent, setWait } from "./transitions.ts";
+import {
+  clearIntent,
+  markTerminalBlocked,
+  setIntent,
+  setWait,
+} from "./transitions.ts";
 
 /** Continue an exactly proved publication: request review or create the PR. */
 export async function continuePublication(
@@ -35,6 +45,9 @@ export async function continuePublication(
   );
   if (queueGuard !== null) return queueGuard;
   if (record.target.pr !== null) {
+    if (isIssueCandidateMode(record)) {
+      return continueCandidatePublication(deps, context, record, config);
+    }
     return requestReviewFor(deps, context, record, record.target.pr);
   }
   return createPullRequestFor(deps, context, record, config);
@@ -53,6 +66,13 @@ export async function createPullRequestFor(
     "publication",
   );
   if (queueGuard !== null) return queueGuard;
+  const accepted = await guardCandidatePublication(
+    deps,
+    context,
+    record,
+    config,
+  );
+  if ("kind" in accepted) return accepted;
   const existingPr = await routeExistingPr(deps, context, record);
   if (existingPr.status === "step") return existingPr.step;
   if (existingPr.status === "custody_ready") {
@@ -141,6 +161,13 @@ export async function createPullRequestFor(
   const body = record.related.issueNumber === null
     ? `Sentinel repair for ${record.source.kind} ${record.source.id}`
     : `Resolves #${record.related.issueNumber}`;
+  const acceptedAtCreate = await guardCandidatePublication(
+    deps,
+    context,
+    withIntent,
+    config,
+  );
+  if ("kind" in acceptedAtCreate) return acceptedAtCreate;
   const created = await deps.github.createPullRequest({
     title: title.slice(0, 200),
     headRef: branch,
@@ -148,6 +175,7 @@ export async function createPullRequestFor(
     body,
     expectedBase: record.target.base,
     expectedHeadRef: head,
+    ...acceptedAtCreate,
   });
   if (!created.ok) {
     if (queueEffectRefused(created.error)) {
@@ -174,7 +202,11 @@ export async function createPullRequestFor(
   if (created.value.outcome === "ambiguous") {
     return { kind: "progress" }; // reconciled next run by deterministic head ref
   }
-  if (created.value.number === null || created.value.head !== head) {
+  if (
+    created.value.number === null ||
+    created.value.number === record.target.retiredOwnPr ||
+    created.value.head !== head
+  ) {
     return persistWork(
       deps,
       context,
@@ -193,12 +225,18 @@ export async function createPullRequestFor(
     "publication",
   );
   if (publishedGuard !== null) return publishedGuard;
-  const withPr: WorkRecordV1 = {
+  const publication: WorkRecordV1 = {
     ...record,
     target: { ...record.target, pr: created.value.number },
     updatedAt: now,
   };
+  const withPr = isIssueCandidateMode(record)
+    ? clearIntent(publication, now)
+    : publication;
   const acknowledged = await persistWork(deps, context, withPr);
   if (acknowledged.kind !== "progress") return acknowledged;
+  if (isIssueCandidateMode(withPr)) {
+    return continueCandidatePublication(deps, context, withPr, config);
+  }
   return requestReviewFor(deps, context, withPr, created.value.number);
 }

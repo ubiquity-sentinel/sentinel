@@ -1,3 +1,7 @@
+import {
+  candidateReviewAttempt,
+  isIssueCandidateMode,
+} from "../repair/issue-candidate-markers.ts";
 /** One authoritative coordinator; only native session settlement overlaps. */
 import { createRepairInvocation, type RepairInvocationV1 } from "../main.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
@@ -45,6 +49,7 @@ export function createActionsTargetFlow(
     before: null as readonly WorkRecordV1[] | null,
     wake: new Set<string>(),
     completions: new Set<string>(),
+    nextCandidateCompletion: null as (() => Promise<void> | null) | null,
     unsubscribe: null as (() => void) | null,
     // Advisory monotonic wall times (`sentinel_target_timing`); never read
     // back and never the injected run clock.
@@ -199,6 +204,7 @@ export function createActionsTargetFlow(
             budget: input.budget,
             ciMinutes: input.ciMinutes,
             externalImplementations: input.externalImplementations,
+            issueReviewFirst: input.issueReviewFirst,
             recordWaitCauses: input.recordWaitCauses,
             legacyReviewCutoff: input.legacyReviewCutoff ?? null,
           };
@@ -229,6 +235,10 @@ export function createActionsTargetFlow(
             return true;
           }
           slot.invocation = createRepairInvocation(deps, options);
+          slot.nextCandidateCompletion =
+            github.issueCandidateReview?.nextCompletion?.bind(
+              github.issueCandidateReview,
+            ) ?? null;
           slot.unsubscribe = github.onReviewCompletion?.((key) => {
             slot.completions.add(key);
             if (slot.status === "waiting") slot.status = "ready";
@@ -246,7 +256,18 @@ export function createActionsTargetFlow(
               record.repository.owner !== config.repository.owner ||
               record.repository.name !== config.repository.name ||
               record.repository.installationId !==
-                config.repository.installationId ||
+                config.repository.installationId
+            ) continue;
+            if (isIssueCandidateMode(record)) {
+              const cursor = candidateReviewAttempt(record);
+              if (
+                slot.completions.has("issue-review:checkout-available") ||
+                (cursor &&
+                  slot.completions.has("issue-review:" + cursor.attemptKey))
+              ) slot.wake.add(record.id);
+              continue;
+            }
+            if (
               record.nextStep !== "review" || record.target.pr === null ||
               record.target.head === null
             ) continue;
@@ -385,5 +406,32 @@ export function createActionsTargetFlow(
       });
     }
   };
-  return { advance, wake, waitForReady, finish: () => finalized ??= finish() };
+  const waitForCandidateCompletion = async () => {
+    const remaining = input.deadline - OPERATION_MARGIN_MS - input.clock.now();
+    if (remaining <= 0) return false;
+    if (
+      slots.some((slot) => slot.status === "ready" && slot.completions.size > 0)
+    ) return true;
+    const active = slots.flatMap((slot) => {
+      const completion = slot.nextCandidateCompletion?.();
+      return completion ? [completion.then(() => true)] : [];
+    });
+    if (active.length === 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), remaining);
+    });
+    try {
+      return await Promise.race([...active, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return {
+    advance,
+    wake,
+    waitForReady,
+    waitForCandidateCompletion,
+    finish: () => finalized ??= finish(),
+  };
 }

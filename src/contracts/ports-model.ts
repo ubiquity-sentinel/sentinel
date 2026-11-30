@@ -184,6 +184,8 @@ export interface ModelRunReceiptV1 {
  * and an older runtime that ignores them still runs the same request.
  */
 export interface ModelRunOptionsV1 {
+  /** A rejected preserved candidate must be the exact checkout for its correction. */
+  exactCheckoutBase?: boolean;
   /**
    * Rendered CI failure evidence for a CI correction (generation 81): a
    * trusted header and a nonce-fenced block of UNTRUSTED CI output, collected

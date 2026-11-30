@@ -6,7 +6,12 @@ import {
   type LocalRepairHostOptionsV1,
   prepareSourceRepository,
 } from "../../src/host/local.ts";
-import { asWorkItemId, type GitSha } from "../../src/contracts/brands.ts";
+import {
+  asGitSha,
+  asWorkItemId,
+  type GitSha,
+} from "../../src/contracts/brands.ts";
+import { ensureTaskCheckout } from "../../src/host/local-checkout.ts";
 import { gitRun, makeRemoteCtx, SHA1, testGitEnv } from "../state/helpers.ts";
 import {
   checkoutFixture,
@@ -96,6 +101,39 @@ Deno.test(
     }
   },
 );
+
+Deno.test("unpublished correction requires the exact clean preserved checkout", async () => {
+  const fixture = await checkoutFixture();
+  try {
+    const input = {
+      ...fixture,
+      taskId: "issue-1",
+      sourcePath: fixture.source,
+      base: asGitSha(fixture.candidate),
+      requireExactBase: true,
+    };
+    const prepared = await ensureTaskCheckout(input);
+    assert.ok(prepared.ok);
+    assert.equal(prepared.commitBase, fixture.candidate);
+
+    const file = `${prepared.checkout}/local.txt`;
+    await Deno.writeTextFile(file, "unfinished\n");
+    assert.deepEqual(await ensureTaskCheckout(input), { ok: false });
+    assert.equal(await Deno.readTextFile(file), "unfinished\n");
+    await fixture.must(prepared.checkout, ["add", "local.txt"]);
+    await fixture.must(prepared.checkout, ["commit", "-qm", "local result"]);
+    const descendant = await checkoutRev(fixture, "HEAD");
+    assert.notEqual(descendant, fixture.candidate);
+    assert.deepEqual(await ensureTaskCheckout(input), { ok: false });
+    assert.equal(await checkoutRev(fixture, "HEAD"), descendant);
+
+    const ordinary = await requestCheckout(fixture, fixture.candidate);
+    assert.ok(ordinary.ok);
+    assert.equal(ordinary.commitBase, descendant);
+  } finally {
+    await Deno.remove(fixture.root, { recursive: true }).catch(() => {});
+  }
+});
 
 Deno.test(
   "local checkout base: crash after movement before mapping publication recovers",

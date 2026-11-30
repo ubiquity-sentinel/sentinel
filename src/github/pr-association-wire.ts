@@ -30,6 +30,7 @@ export interface NativeAssociationPullIdentity extends NativeIssueIdentity {
   state: "open" | "closed" | "merged";
 }
 export interface NativeAssociationPull extends NativeAssociationPullIdentity {
+  draft?: boolean;
   /** REST login is canonical, including a Bot's [bot] suffix. */
   author: { login: string; nodeId: string; type: "Bot" | "User" };
 }
@@ -248,6 +249,7 @@ export function parseAssociationPullRest(
     return invalidQueueWire("unsupported_actor");
   }
   return {
+    ...(typeof row.draft === "boolean" ? { draft: row.draft } : {}),
     number,
     nodeId: queueString(row.node_id),
     repository: baseRepository,

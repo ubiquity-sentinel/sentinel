@@ -1,3 +1,5 @@
+import { rowStateError } from "./loop-types.ts";
+import { reconcileCandidateAlreadyOnBase } from "./issue-candidate-base-inclusion.ts";
 import { recordPushGuard } from "./push-guard.ts";
 import { PUSH_GUARD_REFUSALS } from "../github/push-content-guard.ts";
 import { guardCiMinuteEffect } from "./loop-types.ts";
@@ -18,7 +20,15 @@ import {
 } from "./loop-existing-pr.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
 import { settleReviewCharge } from "./loop-accounting.ts";
+import {
+  isIssueCandidateMode,
+  issueReviewFirstEnabled,
+} from "./issue-candidate-markers.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
+import {
+  guardCandidatePublication,
+  isOwnCandidatePull,
+} from "./loop-candidate-review-publication.ts";
 import {
   continuePublication,
   createPullRequestFor,
@@ -29,6 +39,7 @@ import {
   withPublishedHead,
 } from "./loop-records.ts";
 import { observeReview } from "./loop-review-observation.ts";
+import { needsReviewFirstMigration } from "./loop-review-first-migration.ts";
 import { requestReviewFor } from "./loop-review-request.ts";
 import { loadSnapshot, persistWork } from "./loop-state.ts";
 import type {
@@ -66,7 +77,11 @@ export async function executePublishStep(
   const now = deps.clock.now();
   const head = record.target.head;
   if (head === null) {
-    return { kind: "state_error", detail: "publish without candidate head" };
+    return rowStateError(
+      "publish without candidate head",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
   // Publication is a GitHub read/write: gate before any remote effect (the
   // concrete adapter rechecks each remote call; a cooling installation never
@@ -95,6 +110,13 @@ export async function executePublishStep(
   if (record.intent !== null) {
     return reconcilePublishIntent(deps, context, record, config);
   }
+  const accepted = await guardCandidatePublication(
+    deps,
+    context,
+    record,
+    config,
+  );
+  if ("kind" in accepted) return accepted;
 
   // A new-format record publishes only a durably preserved candidate: with no
   // descriptor and no pending preservation intent it stops safely instead of
@@ -273,12 +295,19 @@ export async function executePublishStep(
       detail: "existing PR publication custody unavailable",
     };
   }
+  const acceptedAtPush = await guardCandidatePublication(
+    deps,
+    context,
+    withIntent,
+    config,
+  );
+  if ("kind" in acceptedAtPush) return acceptedAtPush;
   const push = await deps.github.pushHead(
     `refs/heads/${branch}`,
     head,
     expectedRemoteHead,
     authority.value,
-    recordPushGuard(deps, record, record.target.base),
+    { ...recordPushGuard(deps, record, record.target.base), ...acceptedAtPush },
   );
   if (!push.ok) {
     if (queueEffectRefused(push.error)) {
@@ -498,6 +527,9 @@ export async function reconcilePublishIntent(
     // exact ref observation above is the publication proof; continue the same
     // publication sequence now so a bounded run does not leave a pushed branch
     // without its PR (or its next review request).
+    if (isIssueCandidateMode(proved)) {
+      return continuePublication(deps, context, proved, config);
+    }
     if (proved.target.pr !== null) {
       return requestReviewFor(deps, context, proved, proved.target.pr);
     }
@@ -505,10 +537,11 @@ export async function reconcilePublishIntent(
   }
   if (intent.kind === "pull_request") {
     if (intent.branch === null) {
-      return {
-        kind: "state_error",
-        detail: "PR intent without branch identity",
-      };
+      return rowStateError(
+        "PR intent without branch identity",
+        "review_first_invalid_operation",
+        record.id,
+      );
     }
     const pr = await deps.github.findPullRequestByHeadRef(intent.branch);
     const observedGuard = await guardQueueOperation(
@@ -529,8 +562,45 @@ export async function reconcilePublishIntent(
         ),
       );
     }
-    if (pr.value !== null && pr.value.head === intent.expectedHead) {
-      if (pr.value.baseRef !== config.baseBranch) {
+    let pull = pr.value;
+    if (pull !== null && pull.number === record.target.retiredOwnPr) {
+      // A head-ref listing can return the sole old closed PR when a replacement
+      // create did not apply. Authenticate that exact retirement before
+      // treating the lookup as confirmation that the replacement is absent.
+      const retired = await deps.github.readPullRequest(pull.number);
+      if (
+        !retired.ok || retired.value === null ||
+        retired.value.number !== pull.number ||
+        retired.value.state !== "closed" || retired.value.mergeSha !== null ||
+        retired.value.head !== pull.head ||
+        retired.value.headRef !== intent.branch ||
+        retired.value.baseRef !== config.baseBranch
+      ) {
+        return {
+          kind: "deferred",
+          detail: "known retired pull request is not proved closed",
+        };
+      }
+      if (isIssueCandidateMode(record)) {
+        const { retiredOwnPr: _, ...target } = record.target;
+        if (
+          !isOwnCandidatePull(
+            deps,
+            { ...record, target: { ...target, pr: pull.number } },
+            config,
+            retired.value,
+          )
+        ) {
+          return {
+            kind: "deferred",
+            detail: "known retired pull request ownership unproved",
+          };
+        }
+      }
+      pull = null;
+    }
+    if (pull !== null && pull.head === intent.expectedHead) {
+      if (pull.baseRef !== config.baseBranch) {
         return persistWork(
           deps,
           context,
@@ -542,13 +612,32 @@ export async function reconcilePublishIntent(
           ),
         );
       }
+      if (
+        isIssueCandidateMode(record) ||
+        (issueReviewFirstEnabled(deps) && needsReviewFirstMigration(record))
+      ) {
+        // The head-ref listing may omit terminal metadata. Adopt only after
+        // reading the exact numbered PR, including a close or human merge.
+        const exact = await deps.github.readPullRequest(pull.number);
+        if (
+          !exact.ok || exact.value === null ||
+          exact.value.number !== pull.number ||
+          exact.value.head !== intent.expectedHead ||
+          !isOwnCandidatePull(deps, record, config, exact.value)
+        ) {
+          return {
+            kind: "deferred",
+            detail: "candidate pull request ownership unproved",
+          };
+        }
+      }
       const updated = clearIntent(
-        { ...record, target: { ...record.target, pr: pr.value.number } },
+        { ...record, target: { ...record.target, pr: pull.number } },
         now,
       );
       return persistWork(deps, context, updated);
     }
-    if (pr.value !== null) {
+    if (pull !== null) {
       return persistWork(
         deps,
         context,
@@ -569,6 +658,18 @@ export async function reconcilePublishIntent(
         detail: "PR reconciliation crossed the total run deadline",
       };
     }
+    if (isIssueCandidateMode(record)) {
+      const included = await reconcileCandidateAlreadyOnBase(
+        deps,
+        context,
+        record,
+        config,
+      );
+      if (included !== null) return included;
+      // The previous create did not apply. Clear that proved-absent effect so
+      // the current task and review tuple can be evaluated before any retry.
+      return persistWork(deps, context, clearIntent(record, now));
+    }
     return createPullRequestFor(
       deps,
       context,
@@ -580,7 +681,11 @@ export async function reconcilePublishIntent(
     const prNumber = intent.pr;
     const head = intent.expectedHead;
     if (prNumber === null || head === null) {
-      return { kind: "state_error", detail: "review intent identity missing" };
+      return rowStateError(
+        "review intent identity missing",
+        "review_first_missing_pull_identity",
+        record.id,
+      );
     }
     // Recovery observes the exact remote review state. The admission charge
     // is preserved as ambiguous (submission may have happened); it is never
@@ -602,10 +707,11 @@ export async function reconcilePublishIntent(
       (work) => work.id === record.id,
     );
     if (current === undefined) {
-      return {
-        kind: "state_error",
-        detail: "work record missing after review reconciliation",
-      };
+      return rowStateError(
+        "work record missing after review reconciliation",
+        "review_first_accounting",
+        record.id,
+      );
     }
     // The exact PR this review intent names is observed BEFORE the identity is
     // resurrected. A closed-unmerged own PR can never produce a verdict, so the
@@ -646,16 +752,19 @@ export async function reconcilePublishIntent(
     if (persisted.kind !== "progress") return persisted;
     return observeReview(deps, afterSettlement, withPr);
   }
-  return { kind: "state_error", detail: "unsupported publish intent" };
+  return rowStateError(
+    "unsupported publish intent",
+    "review_first_invalid_operation",
+    record.id,
+  );
 }
 
 /**
  * Attach an existing live PR to a record that has a durable publication intent
- * naming its deterministic branch but no persisted `target.pr` yet. The PR is
- * adopted only when it is OPEN, its head is the record's exact candidate
- * head, and its base is the configured base branch; a foreign or divergent PR
- * is never adopted. This runs before ranking, so discovery precedes selection
- * (issue-141 / PR 433).
+ * naming its branch but no persisted `target.pr` yet. Discovery of an open PR
+ * on the exact candidate head and configured base precedes ranking
+ * (issue-141 / PR 433). The migration pass owns observation of its selected
+ * rows, including their publication retry deadlines.
  */
 export async function reconcileOrphanPublication(
   deps: RepairCycleDepsV1,
@@ -663,8 +772,15 @@ export async function reconcileOrphanPublication(
   attempted: Set<string>,
 ): Promise<StepResultV1 | null> {
   for (const record of context.snapshot.work) {
-    if (record.nextStep !== "work") continue;
+    if (
+      record.nextStep !== "work" ||
+      context.reviewFirstDeferredRecords?.has(record.id)
+    ) continue;
     if (record.target.pr !== null) continue;
+    if (
+      isIssueCandidateMode(record) ||
+      (issueReviewFirstEnabled(deps) && needsReviewFirstMigration(record))
+    ) continue;
     if (!hasPublishedIdentity(record)) continue;
     const branch = record.target.branch;
     const head = record.target.head;
@@ -695,6 +811,7 @@ export async function reconcileOrphanPublication(
     if (
       found.value === null || found.value.head !== head ||
       found.value.state !== "open" ||
+      found.value.number === record.target.retiredOwnPr ||
       found.value.baseRef !== config.baseBranch
     ) {
       continue;

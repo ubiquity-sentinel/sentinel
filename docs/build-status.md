@@ -1,5 +1,27 @@
 # Build status
 
+## Staged delivery coverage and issue review (2026-11-30)
+
+The coordinator owns both branches. The first change checks expected CI jobs at ordinary merge admission and recovers an interrupted review refund. Trains use their existing proof on the exact synthetic SHA before entering the merging phase. Tests also cover the launcher's self and foreign targets and carried delivery. This check must be deployed before the review-first runtime so its rollback target can safely deliver an early receipt. [Delivery coverage PR](https://github.com/ubiquity-sentinel/sentinel/pull/438)
+
+The review-first change is based on the coverage branch. It takes checkout ownership before review admission, retains earlier charges on recovery and authenticates discovered PRs before recording their numbers. Changed candidates that need no new delivery park with separate reasons. The original unchanged-candidate closure path retains its own evidence requirements. The scoped regressions cover interrupted refund cleanup, reuse after a native start and both blocked dispositions. The hosted branch checks identify the tested heads. [Issue review PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
+
+The final review-first changes recheck the live task at verdict disposition, defer a marked row with insufficient evidence space or invalid row state, recover a publication intent saved before a wait, and verify the open PR and published branch before charging a correction. Both branches preserve their earlier history. The delivery and refund prerequisite is a merge parent of the review-first branch.
+
+## Issue repair recovery and CI coverage (2026-11-30)
+
+The review-first branch now records each attempt’s own time window and preserves its terminal outcome. A new reservation for the same candidate requires an expired predecessor and verified owner termination. Delivery checks expected CI jobs before merge. Legacy records already in delivery keep their original handler. The actual pinned prior state reader and writer exercise the new phases in the offline test suite. [Development PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
+
+The integration owner is the current coordinator on `codex/review-first-20261130`. Corrected branch CI and the PR event provide the hosted receipts for their exact tested head. Installation and live issue delivery remain separate.
+
+## Issue review before delivery (2026-11-30)
+
+The integration owner for this change is the current coordinator on `codex/review-first-20261130`. The branch implements native review of the exact preserved worker candidate before ordinary issue PR publication on both deployments. Missing CI waits at delivery. A PR-bound native receipt and current delivery CI remain required for merge. The successor decision records custody, rollback, and the potential cost of reviewing again after a base move. [Decision](DECISIONS.md#native-issue-review-before-delivery-2026-11-30)
+
+Local checks exercised native mode entry and exit, the task and Git tree binding, corrections before and after PR creation, missing and never-started CI, exact COMMENT readback after a lost response, a moved base, and rollback of an in-flight record. The three negative controls restored CI-first admission, opened a PR early, and reused a verdict for a different tree. Each failed its target assertion. The public branch CI and PR carry the hosted result for their head. Installation and live issue delivery require separate acceptance.
+
+The initial branch run passed quality and integration. Its test shards identified stale publication fixtures, a source-anchor mismatch, and a fixture that read outside the checkout. The corrected local cases exercise both deployment profiles and the matrix recovery path. A saved deterministic base refresh can now run with model starts disabled, and a legacy unpublished SHA without qualifying custody cannot open a PR. [Initial branch CI](https://github.com/ubiquity-sentinel/sentinel/actions/runs/46358501060)
+
 ## Observed: self-improvement PRs open, duplicates retiring (2026-11-05 22:20 UTC)
 
 Auto-follow installed `ff80b11` at 21:29 UTC. The first ordinary cycle on it, supervisor run 42115467404 (success), opened Sentinel's own pull requests for the watchdog's issues: [#361](https://github.com/ubiquity-sentinel/sentinel/pull/361) for #359 and [#362](https://github.com/ubiquity-sentinel/sentinel/pull/362) for #360, so the loop is now observed from metric to issue to candidate PR; review, CI and merge follow the ordinary gates. The same cycle retired ten of the fourteen duplicate candidate PRs for the closed #340 children; four remain for the following cycles under the one-write-per-cycle retired-pull rule.

@@ -1,3 +1,7 @@
+import {
+  candidateCorrectionAnchor,
+  isIssueCandidateMode,
+} from "./issue-candidate-markers.ts";
 /** Repair loop internals: eligibility. */
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
@@ -203,6 +207,12 @@ export function isMatrixImplementationReadyV1(
   }
   if (record.target.branch === null) return false;
   if (config.sessionBound === null) return false;
+  if (isIssueCandidateMode(record)) {
+    return (record.intent === null ||
+      isRetirableStaleImplementationIntent(record.intent, now)) &&
+      candidateCorrectionAnchor(record) !== null &&
+      candidateState?.preserved?.head === record.target.head;
+  }
   return record.target.head === null ||
     // A dead worker-local candidate has no publishable artifact, so its fresh
     // base start overwrites nothing (see `unpublishedLocalCandidateShape`).
@@ -244,26 +254,33 @@ export function isModelStartAction(
   /** The legacy review cutoff of the run (`review-round-cap.ts`). */
   cutoff?: LegacyCutoff,
 ): boolean {
-  return record.nextStep === "work" &&
-    roundLeftForStart(snapshot, record, ciRouteOpen, cutoff) &&
-    (record.target.head === null ||
-      // A dead worker-local candidate's fresh start is a model start; a record
-      // with a pending intent is not (see `unpublishedLocalCandidateShape`).
-      unpublishedLocalCandidateShape(record) ||
-      headNeedsCorrection(
-        snapshot,
-        record,
-        ciRouteOpen,
-        preReviewRouteOpen,
-        cutoff,
-      ) ||
-      conflictResolutionAdmissible(
-          conflictRouteOpen,
-          snapshot,
-          record,
-          cutoff,
-        ) !==
-        null);
+  if (
+    record.nextStep !== "work" ||
+    !roundLeftForStart(snapshot, record, ciRouteOpen, cutoff)
+  ) return false;
+  // Match executeWorkStep precedence: a saved refresh does Git work unless its
+  // actual conflict is admitted to the separate correction worker.
+  if (record.intent?.kind === "base_refresh") {
+    return conflictResolutionAdmissible(
+      conflictRouteOpen,
+      snapshot,
+      record,
+      cutoff,
+    ) !== null;
+  }
+  if (record.intent?.kind === "candidate_preservation") return false;
+  if (isIssueCandidateMode(record)) {
+    return record.intent === null && candidateCorrectionAnchor(record) !== null;
+  }
+  return record.target.head === null ||
+    unpublishedLocalCandidateShape(record) ||
+    headNeedsCorrection(
+      snapshot,
+      record,
+      ciRouteOpen,
+      preReviewRouteOpen,
+      cutoff,
+    );
 }
 
 /**

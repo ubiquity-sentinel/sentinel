@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { AUTHOR_NOT_ADMITTED_PARK } from "./issue-admission.ts";
 import { causedWait } from "./loop-wait-cause.ts";
 import {
@@ -27,6 +28,7 @@ import {
   identicalAttemptRefusalV1,
 } from "./identical-attempt.ts";
 import { candidateBranch, implementationIntentKey } from "./keys.ts";
+import { candidateCorrectionAnchor } from "./issue-candidate-markers.ts";
 import {
   CHECK_POLL_MS,
   checkGithubCooldown,
@@ -105,6 +107,11 @@ import {
   setWait,
   startAttempt,
 } from "./transitions.ts";
+import {
+  guardUnpublishedCorrectionAdmission,
+  readUnpublishedCorrection,
+  reconcileUnpublishedCorrection,
+} from "./unpublished-correction.ts";
 
 // ---------------------------------------------------------------------------
 // Implementation: durable admission, durable intent, then one run.
@@ -131,6 +138,7 @@ export async function prepareImplementationStart(
   beforeAdmission?: (request: ModelRunRequestV1) => Promise<boolean>,
   options?: ImplementationStartOptionsV1,
 ): Promise<StepResultV1 | PreparedImplementationV1> {
+  const correctingUnpublished = candidateCorrectionAnchor(record) !== null;
   // The continuation is only ever the shape the caller authorized: a record
   // whose exact published PR head is its target head with no preserved
   // candidate. Anything else keeps the ordinary admission rules unchanged.
@@ -188,6 +196,9 @@ export async function prepareImplementationStart(
   // reservation (uncharged), instead of starting a session that would only be
   // blocked at the post-candidate review gate.
   if (isNoTestEvidenceTargetV1(config)) {
+    if (correctingUnpublished) {
+      return { kind: "deferred", detail: NO_CI_AND_NO_LOCAL_VERIFY_DETAIL };
+    }
     return persistWork(
       deps,
       context,
@@ -295,13 +306,14 @@ export async function prepareImplementationStart(
   // A head its own review rejected is never "green awaiting review": it takes
   // the ordinary correction path below (checkoutBase on that exact head), so
   // the green-continuation gate must not intercept it.
-  const rejectedHead = headNeedsCorrection(
-    context.snapshot,
-    record,
-    ciRouteOpen,
-    preReviewOpen,
-    legacyCutoff(context),
-  );
+  const rejectedHead = correctingUnpublished ||
+    headNeedsCorrection(
+      context.snapshot,
+      record,
+      ciRouteOpen,
+      preReviewOpen,
+      legacyCutoff(context),
+    );
   // A continuation head whose fix marker is already durable: re-derive the
   // live failure over that exact published head BEFORE anything is charged.
   // A candidate-caused failure becomes the correction finding admission
@@ -339,12 +351,14 @@ export async function prepareImplementationStart(
     return await gateExistingHeadContinuation(deps, context, record);
   }
 
-  // The issue value is read BEFORE the reservation (and after the initial
-  // gate): an unavailable issue returns a wait with ZERO reservation/model and
-  // never an ambiguous unsent model intent. The value is kept for the model
-  // invocation below.
+  // Check the live issue before reserving a model start.
   const observation = await observeIssueForModel(deps, record);
+  const correctionSourceUnavailable = {
+    kind: "deferred",
+    detail: "correction source issue unavailable",
+  } as const;
   if (observation.kind === "not_admitted") {
+    if (correctingUnpublished) return correctionSourceUnavailable;
     // Owner directive 2026-11-17: an issue whose author Sentinel does not
     // work for starts nothing: parked before any reservation, uncharged.
     return persistWork(
@@ -357,6 +371,7 @@ export async function prepareImplementationStart(
     );
   }
   if (observation.kind === "unavailable") {
+    if (correctingUnpublished) return correctionSourceUnavailable;
     // A source observed closed or absent is terminal: retire it with the
     // existing source-closed blocker BEFORE the conflict-resolution start
     // (this read happens before the charged admission below), instead of
@@ -393,6 +408,18 @@ export async function prepareImplementationStart(
     );
   }
   const issue = observation.kind === "issue" ? observation.issue : null;
+  const unpublishedCorrection = await readUnpublishedCorrection(
+    deps,
+    record,
+    issue,
+  );
+  const correctionStep = reconcileUnpublishedCorrection(
+    deps,
+    context,
+    record,
+    unpublishedCorrection,
+  );
+  if (correctionStep !== null) return correctionStep;
 
   // A base-repair task's charged CI fixes are capped (owner number pending,
   // `BASE_REPAIR_CI_FIX_CAP`), counted over its issue's every record (each
@@ -502,6 +529,8 @@ export async function prepareImplementationStart(
   }
   const findings = conflict !== null
     ? null
+    : unpublishedCorrection.kind === "ready"
+    ? unpublishedCorrection.findings
     : correctionFindings(context.snapshot, record, ciFinding);
   const part = decompositionPartOf(record.id);
   // #334: an attempt whose base tip, candidate patch, review findings and
@@ -513,6 +542,12 @@ export async function prepareImplementationStart(
     deps.controllerSha,
   );
   if (identical !== null) {
+    if (correctingUnpublished) {
+      return {
+        kind: "deferred",
+        detail: identicalAttemptRefusalMessage(identical),
+      };
+    }
     const refused = markBlocked(
       record,
       "other",
@@ -651,6 +686,12 @@ export async function prepareImplementationStart(
     },
   });
   if (!precheck.ok) {
+    if (correctingUnpublished) {
+      return {
+        kind: "deferred",
+        detail: preReservationRefusalMessage(precheck),
+      };
+    }
     return persistWork(
       deps,
       context,
@@ -662,6 +703,14 @@ export async function prepareImplementationStart(
       ),
     );
   }
+  const correctionGuard = await guardUnpublishedCorrectionAdmission(
+    deps,
+    context,
+    record,
+    unpublishedCorrection,
+    bound.maxDurationMs,
+  );
+  if (correctionGuard !== null) return correctionGuard;
   const reservation = await deps.budget.reserveModelStart({
     ...admission,
     implementationTransition: {
@@ -670,6 +719,13 @@ export async function prepareImplementationStart(
       nextWork,
     },
   });
+  // A finite wait would expose the rejected head to a prior controller.
+  if (correctingUnpublished && reservation.status !== "admitted") {
+    return {
+      kind: "deferred",
+      detail: `unpublished correction admission: ${reservation.status}`,
+    };
+  }
   if (reservation.status === "deferred") {
     return persistWork(
       deps,
@@ -748,10 +804,11 @@ export async function prepareImplementationStart(
   }
   const current = fresh.snapshot.work.find((work) => work.id === record.id);
   if (current === undefined) {
-    return {
-      kind: "state_error",
-      detail: "work record vanished after admission",
-    };
+    return rowStateError(
+      "work record vanished after admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const admittedAt = durable.reservation.createdAt;
   const admittedWork = {
@@ -766,10 +823,11 @@ export async function prepareImplementationStart(
     },
   };
   if (canonicalStringify(current) !== canonicalStringify(admittedWork)) {
-    return {
-      kind: "state_error",
-      detail: "implementation admission intent is unavailable",
-    };
+    return rowStateError(
+      "implementation admission intent is unavailable",
+      "review_first_accounting",
+      record.id,
+    );
   }
 
   const admittedGuard = await guardQueueOperation(

@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Repair loop internals: review observation. */
 import type { GitSha } from "../contracts/brands.ts";
 import {
@@ -118,7 +119,11 @@ export async function observeReview(
   const pr = record.target.pr;
   const head = record.target.head;
   if (pr === null || head === null) {
-    return { kind: "state_error", detail: "review without PR/head identity" };
+    return rowStateError(
+      "review without PR/head identity",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
   // A saved candidate-base refresh is reconciled WHEREVER it is observed — the
   // work and delivery steps already do — and the review step is where that

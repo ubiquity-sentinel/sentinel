@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Repair loop internals: accounting. */
 import {
   findReservationV1,
@@ -141,7 +142,10 @@ export async function settleReviewCharge(
     ) {
       return { kind: "progress" };
     }
-    return { kind: "state_error", detail: "review charge contradiction" };
+    return rowStateError(
+      "review charge contradiction",
+      "review_first_accounting",
+    );
   }
   return { kind: "state_error", detail: "review budget settlement failed" };
 }

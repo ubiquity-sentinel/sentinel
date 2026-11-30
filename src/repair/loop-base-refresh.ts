@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { recordPushGuard } from "./push-guard.ts";
 import { PUSH_GUARD_REFUSALS } from "../github/push-content-guard.ts";
 import { guardCiMinuteEffect } from "./loop-types.ts";
@@ -255,10 +256,11 @@ export async function executeBaseRefreshIntent(
     record.target.pr === null || record.target.head === null ||
     record.target.branch === null
   ) {
-    return {
-      kind: "state_error",
-      detail: "base refresh intent identity mismatch",
-    };
+    return rowStateError(
+      "base refresh intent identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const observedBase = intent.observedBase;
   const persistedPrepared = intent.resultId;
@@ -271,10 +273,11 @@ export async function executeBaseRefreshIntent(
     !isGitSha(observedBase) ||
     (persistedPrepared !== null && !isGitSha(persistedPrepared))
   ) {
-    return {
-      kind: "state_error",
-      detail: "base refresh intent identity mismatch",
-    };
+    return rowStateError(
+      "base refresh intent identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const config = configFor(deps, record.repository);
   if (config === null) {
@@ -355,10 +358,11 @@ export async function executeBaseRefreshIntent(
       preservationRef === null ||
       candidateState.publishedHead !== durable.target.head
     ) {
-      return {
-        kind: "state_error",
-        detail: "base refresh published head mismatch",
-      };
+      return rowStateError(
+        "base refresh published head mismatch",
+        "review_first_invalid_operation",
+        record.id,
+      );
     }
     const candidate = {
       operationKey: intent.key,
@@ -725,10 +729,11 @@ async function prepareRefreshHead(
     record.target.pr === null || record.target.head === null ||
     record.target.branch === null
   ) {
-    return {
-      kind: "state_error",
-      detail: "base refresh intent identity mismatch",
-    };
+    return rowStateError(
+      "base refresh intent identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const prepare = deps.github.prepareBaseRefresh?.bind(deps.github);
   if (prepare === undefined) {
@@ -856,17 +861,19 @@ async function prepareRefreshHead(
   }
   const preparedHead = prepared.value;
   if (!isGitSha(preparedHead)) {
-    return {
-      kind: "state_error",
-      detail: "base refresh prepared identity invalid",
-    };
+    return rowStateError(
+      "base refresh prepared identity invalid",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   if (persistedPrepared !== null && persistedPrepared !== preparedHead) {
     // The persisted deterministic result must regenerate byte-identically.
-    return {
-      kind: "state_error",
-      detail: "base refresh prepared identity mismatch",
-    };
+    return rowStateError(
+      "base refresh prepared identity mismatch",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   return { kind: "regenerated", head: preparedHead };
 }

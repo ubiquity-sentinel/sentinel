@@ -15,6 +15,8 @@ import { parseRepairStateSnapshotV1 } from "../contracts/state-snapshots.ts";
 import type { RepairStateSnapshotV1 } from "../contracts/state-snapshots.ts";
 import { MATRIX_DECOMPOSE_MAX_PARTS } from "../contracts/matrix.ts";
 import type { EvidenceRefV1 } from "../contracts/shared.ts";
+import { RecordParseError } from "../contracts/validation.ts";
+import { hasReviewFirstMarker } from "./issue-candidate-markers.ts";
 import { parseWorkRecordV1 } from "../contracts/work-record.ts";
 import type {
   BlockerKindV1,
@@ -786,7 +788,21 @@ function sameImmutableIdentity(a: WorkRecordV1, b: WorkRecordV1): boolean {
     a.controller.sha === b.controller.sha;
 }
 
+/** Only work-record parsing inside a transition can produce this fault. */
+export class ReviewFirstTransitionParseError extends RecordParseError {
+  constructor(readonly record: WorkRecordV1, error: RecordParseError) {
+    super(error.issues);
+  }
+}
+
 /** Parse the record with the frozen parser; throws on invalid lifecycle. */
 function expectWork(record: WorkRecordV1): WorkRecordV1 {
-  return parseWorkRecordV1(record);
+  try {
+    return parseWorkRecordV1(record);
+  } catch (error) {
+    if (error instanceof RecordParseError && hasReviewFirstMarker(record)) {
+      throw new ReviewFirstTransitionParseError(record, error);
+    }
+    throw error;
+  }
 }

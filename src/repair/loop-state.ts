@@ -1,3 +1,4 @@
+import { preserveIssueCandidateHold } from "./issue-candidate-retry.ts";
 /** Repair loop internals: state. */
 import type { GitSha } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
@@ -5,7 +6,19 @@ import {
   parseRepairStateSnapshotV1,
   type RepairStateSnapshotV1,
 } from "../contracts/state-snapshots.ts";
-import type { WorkRecordV1 } from "../contracts/work-record.ts";
+import { RecordParseError, tryParse } from "../contracts/validation.ts";
+import {
+  parseWorkRecordV1,
+  type WorkRecordV1,
+} from "../contracts/work-record.ts";
+import {
+  hasReviewFirstMarker,
+  issueCandidateEvidenceOverCapacity,
+} from "./issue-candidate-markers.ts";
+import {
+  candidateEvidenceCapacityDeferral,
+  rowStateError,
+} from "./loop-types.ts";
 import { configFor } from "./loop-records.ts";
 import type {
   LoopContextV1,
@@ -191,6 +204,7 @@ export async function persistTransition(
   context: LoopContextV1,
   mutate: (draft: RepairStateSnapshotV1) => void,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1> {
   for (let attempt = 1; attempt <= CHECKPOINT_CAS_ATTEMPTS; attempt++) {
     const written = await persistTransitionOnce(
@@ -198,6 +212,7 @@ export async function persistTransition(
       context,
       mutate,
       proofHead,
+      beforeWrite,
     );
     // A proof bound to one exact head can never be satisfied once the head
     // provably moved (the CAS store never rewinds), so a recomputation would
@@ -223,6 +238,7 @@ async function persistTransitionOnce(
   context: LoopContextV1,
   mutate: (draft: RepairStateSnapshotV1) => void,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1 | { kind: "lost_cas" }> {
   // Safe snapshot synchronization: the durable cooldown gate writes
   // githubCooldowns through the SAME repair state store, so the authoritative
@@ -270,6 +286,18 @@ async function persistTransitionOnce(
     lessons: [...base.lessons],
   };
   mutate(draft);
+  // V1 controllers skip a held candidate. A transient helper can change its
+  // wait while preserving the mode marker, so maintain the hold in the same
+  // CAS as that transition until exact COMMENT readback clears the marker.
+  for (let i = 0; i < draft.work.length; i++) {
+    const work = draft.work[i]!;
+    if (work === base.work[i]) continue;
+    const held = preserveIssueCandidateHold(work);
+    if (issueCandidateEvidenceOverCapacity(held)) {
+      return candidateEvidenceCapacityDeferral(held);
+    }
+    draft.work[i] = held;
+  }
   // Settled step stamps of this pass ride along in this write (issue #326):
   // only on records the mutation left untouched and whose content is still
   // exactly the content they settled with.
@@ -293,8 +321,31 @@ async function persistTransitionOnce(
   let parsed: RepairStateSnapshotV1;
   try {
     parsed = parseRepairStateSnapshotV1(draft);
-  } catch {
+  } catch (error) {
+    if (error instanceof RecordParseError) {
+      const originals = new Map(base.work.map((row) => [row.id, row]));
+      for (const row of draft.work) {
+        const original = originals.get(row.id);
+        if (
+          row === original ||
+          (!hasReviewFirstMarker(row) &&
+            (original === undefined || !hasReviewFirstMarker(original)))
+        ) continue;
+        if (!tryParse(parseWorkRecordV1, row).ok) {
+          return rowStateError(
+            "invalid persisted transition",
+            "review_first_invalid_work_transition",
+            row.id,
+          );
+        }
+      }
+    }
     return { kind: "state_error", detail: "invalid persisted transition" };
+  }
+  // A live external proof can change while preparing or retrying the CAS.
+  if (beforeWrite !== undefined) {
+    const refusal = await beforeWrite();
+    if (refusal !== null) return refusal;
   }
   const written = await deps.state.writeRepair(parsed, synchronized.head);
   if (written.ok && written.value.status === "applied") {
@@ -415,7 +466,11 @@ export function persistWork(
   context: LoopContextV1,
   next: WorkRecordV1,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1> {
+  if (issueCandidateEvidenceOverCapacity(next)) {
+    return Promise.resolve(candidateEvidenceCapacityDeferral(next));
+  }
   // Per-record no-progress budget (run fairness): ONE execution of the
   // selected record either advanced its durable shape or only re-armed state.
   // The comparison is always against the execution baseline — never against an
@@ -435,5 +490,6 @@ export function persistWork(
     context,
     replaceWorkMutation(counted),
     proofHead,
+    beforeWrite,
   );
 }

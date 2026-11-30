@@ -1,16 +1,16 @@
 /**
  * Part E of the checker: pull request continuity.
  *
- * Owner rule: once a record has published its pull request, every later
- * publication RESUMES that pull request (a push to its deterministic branch,
- * then a review request on the same PR); review never goes back to opening a
- * new one. The lifecycle (`pipeline.ts`) carries the GitHub-side state of
- * the record's own PR (`none` | `open` | `closed`), and the publication edge
- * is labelled by what the REAL code does from that state:
+ * Once a record has published a pull request, later publication updates its
+ * deterministic branch and resumes the open PR. The lifecycle graph
+ * (`pipeline.ts`) tracks the GitHub-side state of the record's own PR
+ * (`none` | `open` | `closed`). It retains the PR-bound CI-first recovery
+ * edges. The repair consumer tests exercise candidate-bound review before
+ * publication. Both routes use the same modeled PR identity:
  *
- * - `advanceToCorrection` (review P0/P1, a CI-red head corrected before or
- *   after review, a red head before a refresh) keeps `target.pr`, and the
- *   publication then requests review on it (`continuePublication`, anchored);
+ * - `advanceToCorrection` keeps `target.pr` after review rejection or a
+ *   candidate-caused CI failure. `continuePublication` binds the accepted
+ *   candidate verdict or requests a legacy review on that same PR;
  * - `markTerminalBlocked` clears `target.pr` while the PR stays open on
  *   GitHub, so a re-admitted park publishes through `createPullRequestFor`:
  *   the real `GitHubPort.createPullRequest` reuses the exact own open PR on
@@ -65,7 +65,10 @@ export const PR_ANCHORS = {
   resumeAfterPush: anchor(
     "e.resumeAfterPush",
     "src/repair/loop-publication.ts",
-    `    if (proved.target.pr !== null) {
+    `    if (isIssueCandidateMode(proved)) {
+      return continuePublication(deps, context, proved, config);
+    }
+    if (proved.target.pr !== null) {
       return requestReviewFor(deps, context, proved, proved.target.pr);
     }`,
   ),
@@ -73,6 +76,9 @@ export const PR_ANCHORS = {
     "e.continuePublication",
     "src/repair/loop-publication-state.ts",
     `  if (record.target.pr !== null) {
+    if (isIssueCandidateMode(record)) {
+      return continueCandidatePublication(deps, context, record, config);
+    }
     return requestReviewFor(deps, context, record, record.target.pr);
   }
   return createPullRequestFor(deps, context, record, config);`,

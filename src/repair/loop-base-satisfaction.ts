@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Trusted pre-ranking exact-base task review and issue-only closure. */
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
@@ -13,6 +14,10 @@ import {
   type BaseTaskReviewPortV1,
   parseBaseReviewEvidenceRef,
 } from "../github/base-review-evidence.ts";
+import {
+  isReviewCheckoutBusyRefusal,
+  reviewCheckoutBusyProofRef,
+} from "../github/reviewer-policy.ts";
 import { baseRepairNoChangeNext } from "./base-repair-no-change.ts";
 import {
   BASE_REVIEW_HOLD_MS,
@@ -39,7 +44,7 @@ import {
   persistWork,
   replaceWorkMutation,
 } from "./loop-state.ts";
-import { configFor } from "./loop-records.ts";
+import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
 import { readBase } from "./loop-task-context.ts";
 import type {
   LoopContextV1,
@@ -82,7 +87,9 @@ export async function resumeBaseSatisfaction(
   const port = (deps.github as BaseTaskReviewGitHubV1).baseTaskReview;
   if (port === undefined) return null;
   const record = context.snapshot.work.find((row) =>
-    !attempted.has(row.id) && configFor(deps, row.repository) !== null &&
+    !attempted.has(row.id) &&
+    !context.reviewFirstDeferredRecords?.has(row.id) &&
+    configFor(deps, row.repository) !== null &&
     baseReviewDue(row, deps.clock.now()) &&
     baseReviewOrigin(row, context.snapshot) !== null
   );
@@ -98,6 +105,7 @@ export async function resumeBaseSatisfaction(
   if (record.nextStep === "blocked") {
     return persistWork(deps, context, holdNoChange(record, deps.clock.now()));
   }
+  let priorCheckoutRefund = false;
   if (record.intent?.kind === "issue_closure") {
     const admission = record.intent.requestId;
     if (!admission) {
@@ -120,9 +128,22 @@ export async function resumeBaseSatisfaction(
         admission,
         "ambiguous",
       );
+      if (settled.kind === "state_error" && settled.scope === "row") {
+        return rowStateError(settled.detail, settled.reason, record.id);
+      }
       if (settled.kind !== "progress") return settled;
       return { kind: "progress" };
     }
+    priorCheckoutRefund = charge?.outcome === "confirmed_not_submitted" &&
+      charge.proofRef === reviewCheckoutBusyProofRef(admission) &&
+      charge.purpose === "review_request" && charge.taskId === record.id &&
+      sameRepositoryIdentity(charge.repository, record.repository) &&
+      charge.attempt === record.counters.reviewRounds &&
+      charge.head === record.target.base &&
+      charge.head === record.intent.expectedHead &&
+      charge.head === record.intent.observedBase &&
+      record.intent.branch === null && record.intent.pr === null &&
+      record.intent.resultId === null;
   }
   // A hold written before the bound existed gets its full window now; every
   // hold then ends here once its bound passes without a completed review.
@@ -187,7 +208,8 @@ export async function resumeBaseSatisfaction(
   // A re-arm over an older review preserves that intent and moves wait.since.
   const retryWindow = record.intent?.failure;
   const retried = retryWindow !== undefined && retryWindow.attempts > 1;
-  const retryUsed = retried && record.intent?.kind === "issue_closure" &&
+  const retryUsed = retried && !priorCheckoutRefund &&
+    record.intent?.kind === "issue_closure" &&
     record.intent.startedAt === record.wait?.since;
   if (expired || retryUsed) {
     return persistWork(
@@ -246,6 +268,13 @@ export async function resumeBaseSatisfaction(
   if (deps.clock.now() >= latestStartAt) {
     return { kind: "deferred", detail: "base review start deadline reached" };
   }
+  using checkout = deps.github.tryAcquireOrdinaryReviewCheckout?.();
+  if (checkout === null) {
+    return {
+      kind: "deferred",
+      detail: "independent review checkout is in use",
+    };
+  }
   const round = Math.max(
     record.counters.reviewRounds,
     ...allReservationsV1(context.snapshot).filter((row) =>
@@ -283,10 +312,11 @@ export async function resumeBaseSatisfaction(
   if (
     !observed || canonicalStringify(observed) !== canonicalStringify(record)
   ) {
-    return {
-      kind: "state_error",
-      detail: "base review record moved after admission",
-    };
+    return rowStateError(
+      "base review record moved after admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const now = deps.clock.now();
   const held: WorkRecordV1 = {
@@ -330,6 +360,29 @@ export async function resumeBaseSatisfaction(
   }).catch(() =>
     portError("unavailable", "base review native outcome unavailable")
   );
+  if (!outcome.ok && isReviewCheckoutBusyRefusal(outcome.error)) {
+    const refunded = await settleReviewCharge(
+      deps,
+      fresh,
+      admission,
+      "confirmed_not_submitted",
+      reviewCheckoutBusyProofRef(admission),
+    );
+    if (refunded.kind !== "progress") return refunded;
+    // On replay the new refunded intent identifies the unused retry.
+    if (priorCheckoutRefund) return refunded;
+    // Retain the producing admission and the existing window. The refunded
+    // ordinal is still occupied, so the next exam has a distinct reservation.
+    return persistAfterSettlement(
+      deps,
+      context.bounds,
+      replaceWorkMutation({
+        ...record,
+        counters: { ...record.counters, reviewRounds: round },
+        updatedAt: deps.clock.now(),
+      }),
+    );
+  }
   const settled = await settleReviewCharge(
     deps,
     fresh,
@@ -343,10 +396,11 @@ export async function resumeBaseSatisfaction(
     binding.issueNumber !== record.related.issueNumber ||
     binding.taskDigest !== inspected.value.digest
   ) {
-    return {
-      kind: "state_error",
-      detail: "base review result binding unavailable",
-    };
+    return rowStateError(
+      "base review result binding unavailable",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   const withProof: WorkRecordV1 = {
     ...held,

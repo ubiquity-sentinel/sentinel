@@ -150,6 +150,7 @@ export async function runActionsMatrixHost(
         // It is an optimization: any failure plans no repository cell.
         phaseStarted = performance.now();
         await publishRepairFanoutOrNone({
+          issueReviewFirst: input.issueReviewFirst,
           state: input.state,
           configs: pooled.configs,
           run: host.run,

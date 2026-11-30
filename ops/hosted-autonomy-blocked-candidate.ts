@@ -1,3 +1,4 @@
+import { afterIssueCandidatePreservation } from "../src/repair/issue-candidate-markers.ts";
 /** Complete one historical preservation only after native import and remote proof. */
 import { canonicalStringify } from "../src/contracts/canonical.ts";
 import type {
@@ -352,7 +353,7 @@ export async function preserveBlockedCandidate(
         ? row
         : refusal !== null
         ? markBlocked(clearIntent(row, now), "other", refusal, now)
-        : {
+        : afterIssueCandidatePreservation(row, {
           ...row,
           nextStep: "work" as const,
           blocker: null,
@@ -366,7 +367,7 @@ export async function preserveBlockedCandidate(
             },
           },
           updatedAt: now,
-        }
+        }, now)
     ),
   };
   const written = await state.writeRepair(next, fresh.value.head);

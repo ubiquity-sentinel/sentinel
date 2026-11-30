@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /**
  * Repair loop internals: the charged base-refresh conflict resolution.
@@ -87,10 +88,11 @@ export async function executeConflictResolutionStep(
         legacyCutoff(context),
       ) === null
   ) {
-    return {
-      kind: "state_error",
-      detail: "conflict resolution identity mismatch",
-    };
+    return rowStateError(
+      "conflict resolution identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const reconciled = await reconcileRefreshPublication(
     deps,
@@ -140,10 +142,11 @@ export async function confirmConflictResolution(
     mergeBase === null || config === null || head === null ||
     branch === null || intent === null
   ) {
-    return {
-      kind: "state_error",
-      detail: "conflict resolution identity mismatch",
-    };
+    return rowStateError(
+      "conflict resolution identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const tip = await deps.github.readRef(`refs/heads/${config.baseBranch}`);
   if (!tip.ok || tip.value === null) {
@@ -281,10 +284,11 @@ export async function handleConflictResolutionReceipt(
   const mergeBase = conflictMarkerBase(record.intent);
   const { head, pr, branch } = record.target;
   if (mergeBase === null || head === null || pr === null || branch === null) {
-    return {
-      kind: "state_error",
-      detail: "conflict resolution identity mismatch",
-    };
+    return rowStateError(
+      "conflict resolution identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const now = deps.clock.now();
   const settled = await deps.budget.settleModelStart({

@@ -78,6 +78,10 @@ export abstract class GitHubPortBase {
   protected readonly git: GitExecutorV1;
   protected readonly reviewService: ReviewServiceTransportV1;
   protected readonly trustedPrAuthor: string;
+
+  get publicationIdentity(): string {
+    return this.trustedPrAuthor;
+  }
   protected readonly trustedReviewer: string;
   protected readonly trustedResolutionAuthors: ReadonlySet<string>;
   protected readonly resolutionVerifier: HumanResolutionVerifierV1 | null;

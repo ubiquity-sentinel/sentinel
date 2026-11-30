@@ -1,3 +1,5 @@
+import type { IssueCandidateRunningV1 } from "../contracts/issue-candidate-review.ts";
+import { parseHostedExecutionIntentV1 } from "../contracts/hosted-supervisor.ts";
 /** Authenticated native owner proof; job completion never supplies missing close evidence. */
 import { canonicalStringify } from "../contracts/canonical.ts";
 import { portError, portOk } from "../contracts/ports.ts";
@@ -25,6 +27,72 @@ const CARRIER_LOOKING = /"kind"\s*:\s*"hosted_review_owner_settled"/;
 
 export abstract class GitHubClientReviewOwner
   extends GitHubClientHostedExecution {
+  /**
+   * The authenticated repair job runs the native reviewer on its hosted runner.
+   * A terminal job proves owner absence. Only the journal authorizes expiry.
+   */
+  async readCandidateReviewOwnerStatus(
+    running: IssueCandidateRunningV1,
+    until: number,
+  ): Promise<PortResultV1<"live" | "ended">> {
+    if (
+      !this.isHostedSelfScope() || !running.ownerExecution ||
+      !Number.isSafeInteger(until) || until <= this.options.clock.now()
+    ) {
+      return portError("unavailable", REFUSAL);
+    }
+    const deadline = createDeadline(
+      Math.min(
+        until - this.options.clock.now(),
+        HOSTED_EXECUTION_READ_DEADLINE_MS,
+      ),
+    );
+    try {
+      const execution = parseHostedExecutionIntentV1(running.ownerExecution);
+      if (
+        execution.id !== running.execution.ownerRunId ||
+        execution.revision !== running.binding.controllerRevision ||
+        execution.purpose !== "ordinary"
+      ) {
+        return portError("invalid", REFUSAL);
+      }
+      const attempt = await this.actionsReleaseGet(
+        `/repos/${
+          repoPath(this.repository)
+        }/actions/runs/${execution.runId}/attempts/${execution.runAttempt}`,
+        {},
+        deadline,
+      );
+      if (!attempt.ok) return portError(attempt.error.kind, REFUSAL);
+      const observedAt = this.options.clock.now();
+      parseHostedAttempt(attempt.value, execution, observedAt);
+      const jobs = await this.readHostedAttemptJobs(execution, deadline);
+      if (!jobs.ok) return portError(jobs.error.kind, REFUSAL);
+      const job = jobs.value.repair;
+      if (!job || this.options.clock.now() >= until) {
+        return portError("unavailable", REFUSAL);
+      }
+      if (job.status !== "completed") return portOk("live");
+      if (
+        !job.conclusion || job.startedAt === null || job.completedAt === null ||
+        job.completedAt < job.startedAt ||
+        job.completedAt >
+          this.options.clock.now() + HOSTED_ACTIONS_CLOCK_TOLERANCE_MS ||
+        // The intent may have been allocated by an earlier owner. The
+        // authenticated repair job and its own execution identify this start.
+        execution.createdAt >
+          job.completedAt + HOSTED_ACTIONS_CLOCK_TOLERANCE_MS ||
+        running.requestedAt >
+          job.completedAt + HOSTED_ACTIONS_CLOCK_TOLERANCE_MS
+      ) return portError("unavailable", REFUSAL);
+      return portOk("ended");
+    } catch {
+      return portError("unavailable", REFUSAL);
+    } finally {
+      deadline.dispose();
+    }
+  }
+
   async readReviewOwnerSettlement(
     input: ReviewOwnerRegistrationV1,
   ): Promise<PortResultV1<ReviewOwnerSettlementProofV1 | null>> {

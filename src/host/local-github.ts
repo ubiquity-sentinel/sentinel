@@ -72,6 +72,10 @@ import { codexChildEnv, type LocalSessionTracker } from "./local-client.ts";
 import { prepareReviewCheckout } from "./local-review-checkout.ts";
 import { refreshDevelopment } from "./local-git.ts";
 import { trustedGitPath } from "./local-io.ts";
+import { shareCandidateReviewCheckout } from "./issue-review-checkout.ts";
+import { CandidateReviewService } from "../github/candidate-review-service.ts";
+import { createIssueCandidateVerdictPublisher } from "../github/candidate-verdict-publication.ts";
+import { DEFAULT_FINDING_CAP } from "../github/port-contracts.ts";
 import { BaseTaskReviewService } from "../github/base-review-service.ts";
 import type { BaseTaskReviewGitHubV1 } from "../repair/loop-base-satisfaction.ts";
 
@@ -80,6 +84,14 @@ import type { BaseTaskReviewGitHubV1 } from "../repair/loop-base-satisfaction.ts
 // ---------------------------------------------------------------------------
 
 export interface LocalGitHubInputV1 {
+  readCandidateOwnerStatus?: (
+    running:
+      import("../contracts/issue-candidate-review.ts").IssueCandidateRunningV1,
+    deadline: number,
+  ) => Promise<PortResultV1<"live" | "ended">>;
+  /** Active trusted controller revision, independent of the original work record. */
+  controllerRevision?: GitSha;
+  priorIssuePublicationIdentity?: string;
   /** Trusted runtime composition only; produces a durable non-PR owner journal. */
   onOwnerSuccessorReviewPorts?: (
     ports: import("./owner-successor-acceptance.ts").OwnerSuccessorReviewPorts,
@@ -304,7 +316,7 @@ export function composeLocalGitHub(
   // checkout under trusted ownership and captures the immutable manifest from
   // that exact checkout. A failed restore or preparation propagates as this
   // operation's sanitized unavailability, never a host-wide exception.
-  const snapshotSource = {
+  const rawSnapshot = {
     capture: async (value: { base: GitSha; head: GitSha }) => {
       if (ensureCandidateObjects !== undefined) {
         const ensured = await ensureCandidateObjects({
@@ -325,7 +337,7 @@ export function composeLocalGitHub(
       return await snapshot.capture(value);
     },
   };
-  const reviewer = new CodexStructuredReviewer({
+  const rawReviewer = new CodexStructuredReviewer({
     // Trusted isolated client config retains gateway auth/routing; native mode
     // owns reviewer selection and sends no caller selection overrides.
     provider: GATEWAY_PROVIDER,
@@ -348,6 +360,20 @@ export function composeLocalGitHub(
           })
         ),
   });
+  const checkoutOwnership = shareCandidateReviewCheckout(
+    rawSnapshot,
+    rawReviewer,
+  );
+  const hostedCandidateReview =
+    input.state.issueCandidateReviews !== undefined &&
+    input.controllerRevision !== undefined &&
+    ensureCandidateObjects !== undefined;
+  const snapshotSource = hostedCandidateReview
+    ? checkoutOwnership.snapshot
+    : rawSnapshot;
+  const reviewer = hostedCandidateReview
+    ? checkoutOwnership.reviewer
+    : rawReviewer;
   if (
     isPublicControllerScopeV1(repository)
   ) {
@@ -422,6 +448,16 @@ export function composeLocalGitHub(
       : { selfMergeEnabled: input.selfMergeEnabled }),
     ...(input.backupCi === undefined ? {} : { backupCi: input.backupCi }),
   });
+  const targetPort: GitHubPort = host.port;
+  targetPort.readUnfilteredIssue = (issueNumber) =>
+    client.readIssue(issueNumber);
+  targetPort.readCommitAncestry = async (ancestor, descendant, deadline) => {
+    const read = await client.readQueueAncestry(ancestor, descendant, deadline);
+    return read.status === "complete" && read.value.ancestor === ancestor &&
+        read.value.descendant === descendant
+      ? portOk(read.value.isAncestor)
+      : portError("unavailable", "commit ancestry could not be verified");
+  };
   if (ensureCandidateObjects !== undefined) {
     // Wrap the SAME executor instance the port holds (never a parallel one):
     // a resumed merge proves ancestry only after the exact objects exist.
@@ -596,6 +632,105 @@ export function composeLocalGitHub(
       trustedPath: input.trustedPath,
     }),
   });
+  const store = input.state.issueCandidateReviews;
+  if (store && input.controllerRevision && ensureCandidateObjects) {
+    const shared = {
+      client,
+      repository,
+      controllerRevision: input.controllerRevision,
+      clock: input.clock,
+      store,
+    };
+    const candidateReview = new CandidateReviewService({
+      ...shared,
+      baseBranch,
+      state: input.state,
+      ownerRunId: input.ownerExecution?.id ?? input.invocationId,
+      ownerExecution: input.ownerExecution,
+      readOwnerStatus: input.readCandidateOwnerStatus,
+      snapshot: rawSnapshot,
+      reviewer: rawReviewer,
+      acquireReviewCheckout: checkoutOwnership.acquireCandidate,
+      restoreCandidate: ensureCandidateObjects,
+      ...(custody instanceof ReviewOwnerChannelClient ? { custody } : {}),
+    });
+    const port: GitHubPort = host.port;
+    port.tryAcquireOrdinaryReviewCheckout = checkoutOwnership.acquireOrdinary;
+    if (input.priorIssuePublicationIdentity !== undefined) {
+      Object.assign(port, {
+        priorIssuePublicationIdentity: input.priorIssuePublicationIdentity,
+      });
+    }
+    port.issueCandidateReview = {
+      restore: (record) => {
+        if (record.target.candidateState !== undefined) {
+          return candidateReview.restore(record);
+        }
+        const head = record.target.head;
+        if (
+          head === null || record.target.pr === null ||
+          record.repository.name !== repository.name ||
+          record.repository.owner !== repository.owner ||
+          record.repository.installationId !== repository.installationId
+        ) {
+          return Promise.resolve(
+            portError("invalid", "legacy candidate readback unavailable"),
+          );
+        }
+        return ensureCandidateObjects({
+          base: record.target.base,
+          head,
+          repository,
+        });
+      },
+      run: (request) => candidateReview.run(request),
+      acquireCheckout: () => candidateReview.acquireCheckout(),
+      nextCompletion: () => candidateReview.nextCompletion(),
+      owns: (requestId) => candidateReview.owns(requestId),
+      ownerStatus: (running, deadline) =>
+        candidateReview.ownerStatus(running, deadline),
+      recover: (request) => candidateReview.recover(request),
+      publish: createIssueCandidateVerdictPublisher({
+        ...shared,
+        reviewService,
+        baseBranch,
+        trustedPrAuthor: input.login,
+        priorIssuePublicationIdentity: input.priorIssuePublicationIdentity,
+        readCommitAncestry: targetPort.readCommitAncestry,
+        publisher: input.login,
+        findingCap: DEFAULT_FINDING_CAP,
+      }),
+    };
+    const listen = port.onReviewCompletion?.bind(port);
+    port.onReviewCompletion = (listener) => {
+      const legacy = listen?.(listener);
+      const candidate = candidateReview.onCompletion(listener);
+      const checkout = checkoutOwnership.onAvailable(() =>
+        listener("issue-review:checkout-available")
+      );
+      return () => {
+        legacy?.();
+        candidate();
+        checkout();
+      };
+    };
+    const drain = port.drainReviews.bind(port);
+    port.drainReviews = async (request) => {
+      const [legacy, candidates] = await Promise.all([
+        drain(request),
+        candidateReview.drain(request),
+      ]);
+      if (!legacy.ok) return legacy;
+      return portOk({
+        ok: legacy.value.ok && candidates.ok,
+        operations: [...legacy.value.operations, ...candidates.operations],
+        faults: [...legacy.value.faults, ...candidates.faults],
+        deadline: request.deadline,
+        completedAt: Math.max(legacy.value.completedAt, candidates.completedAt),
+        interrupted: legacy.value.interrupted || candidates.interrupted,
+      });
+    };
+  }
   (host.port as BaseTaskReviewGitHubV1).baseTaskReview =
     new BaseTaskReviewService({
       client,

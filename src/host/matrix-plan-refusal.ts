@@ -11,6 +11,7 @@ import {
   PLANNER_REFUSAL_REASONS_V1,
   type PlannerRefusalReasonV1,
 } from "../contracts/throughput-metrics.ts";
+import { REVIEW_FIRST_DEFERRAL_REASONS } from "../repair/loop-types.ts";
 
 export interface MatrixPlanRefusalV1 {
   /** null when the pass refused nothing (or only hit the cell ceiling). */
@@ -67,6 +68,7 @@ function reasonOf(
       "state_error",
       "deferred",
       "other",
+      ...REVIEW_FIRST_DEFERRAL_REASONS,
     ])
   ) return "target_unavailable";
   return null;

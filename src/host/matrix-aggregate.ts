@@ -566,6 +566,14 @@ export async function runActionsMatrixAggregateCycles(
     if (settled) {
       while (await advance()) { /* the handed-back records */ }
     }
+    // Native verdict completion wakes held candidates while unrelated targets
+    // and the existing matrix artifact consumer can keep making progress.
+    while (
+      (carrier !== undefined || advances < advanceLimit) &&
+      await flow.waitForCandidateCompletion()
+    ) {
+      while (await advance()) { /* consume the durable verdict event */ }
+    }
   } catch (error) {
     takeover?.close();
     // Producers remain owned on artifact/provenance failure; settle all of them

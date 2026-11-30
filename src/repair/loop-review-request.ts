@@ -1,6 +1,8 @@
+import { rowStateError } from "./loop-types.ts";
 import { AUTHOR_NOT_ADMITTED_PARK } from "./issue-admission.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: review request. */
+import { canonicalStringify } from "../contracts/canonical.ts";
 import type { ReviewObservationV1 } from "../contracts/ports.ts";
 import { REVIEW_TASK_SHAPE_DETAIL } from "../contracts/review-receipt.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
@@ -8,7 +10,12 @@ import { candidateBranch, reviewOperationKey } from "./keys.ts";
 import { prepareExistingPrEffect } from "./loop-existing-pr.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
 import {
+  isReviewCheckoutBusyRefusal,
+  reviewCheckoutBusyProofRef,
+} from "../github/reviewer-policy.ts";
+import {
   persistAfterSettlement,
+  reconcileRefundedReviewIntent,
   settleReviewCharge,
 } from "./loop-accounting.ts";
 import {
@@ -20,6 +27,7 @@ import {
   runBoundsProofRef,
 } from "./loop-bounds.ts";
 import { gateReviewOnCi } from "./loop-ci-first.ts";
+import { bypassLegacyReviewFirstCi } from "./loop-review-first-migration.ts";
 import { existingHeadContinuationShape } from "./loop-eligibility.ts";
 import { retireClosedPublication } from "./loop-records.ts";
 import { reviewRoundCeilingGate } from "./loop-review-round-cap.ts";
@@ -48,6 +56,47 @@ import {
   setIntent,
   setWait,
 } from "./transitions.ts";
+
+async function deferUnsubmittedReview(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  reservationId: string,
+  freshAdmission: boolean,
+  proofRef: string,
+  detail: string,
+): Promise<StepResultV1> {
+  // Pre-start proof covers this invocation. A reused reservation may have
+  // started earlier, so retain its charge and intent for journal observation.
+  const settled = await settleReviewCharge(
+    deps,
+    context,
+    reservationId,
+    freshAdmission ? "confirmed_not_submitted" : "ambiguous",
+    freshAdmission ? proofRef : null,
+  );
+  if (settled.kind !== "progress" || !freshAdmission) return settled;
+  const fresh = await loadSnapshot(deps, context.bounds);
+  if (fresh === null) {
+    return { kind: "state_error", detail: "repair state unavailable" };
+  }
+  const current = fresh.snapshot.work.find((work) => work.id === record.id);
+  if (
+    current === undefined ||
+    canonicalStringify(current.intent) !== canonicalStringify(record.intent)
+  ) {
+    return { kind: "deferred", detail: "review intent moved after refund" };
+  }
+  const cleanup = await reconcileRefundedReviewIntent(deps, fresh, current);
+  if (cleanup === null) {
+    return rowStateError(
+      "review refund settlement unconfirmed",
+      "review_first_accounting",
+      record.id,
+    );
+  }
+  return cleanup.kind === "progress" ? { kind: "deferred", detail } : cleanup;
+}
 
 export async function requestReviewFor(
   deps: RepairCycleDepsV1,
@@ -138,8 +187,10 @@ export async function requestReviewFor(
   // only once its required CI is green. Pending CI waits (bounded), a red
   // head routes to its CI fix or a precise park, a red base backs off; none
   // of them reserves a review or counts a round.
-  const gated = await gateReviewOnCi(deps, context, record);
-  if (gated !== null) return gated;
+  if (!bypassLegacyReviewFirstCi(record, context.snapshot)) {
+    const gated = await gateReviewOnCi(deps, context, record);
+    if (gated !== null) return gated;
+  }
   // The cooling check was awaited wall-clock work and only guards the total
   // deadline: recheck the 90-minute model cutoff (and the deadline) at the
   // current clock immediately before the admission, so a start that crossed
@@ -242,6 +293,13 @@ export async function requestReviewFor(
     "resume",
   );
   if (queueBeforeAdmission !== null) return queueBeforeAdmission;
+  using checkout = deps.github.tryAcquireOrdinaryReviewCheckout?.();
+  if (checkout === null) {
+    return {
+      kind: "deferred",
+      detail: "independent review checkout is in use",
+    };
+  }
   const reservation = await deps.budget.reserveModelStart({
     repository: record.repository,
     taskId: record.id,
@@ -332,9 +390,10 @@ export async function requestReviewFor(
       ),
     );
   }
-  // admitted, or duplicate whose prior reservation is still reserved: the
-  // identical admission is completed exactly once, never charged twice.
+  // A duplicate resumes the same operation. The transport reconciles its
+  // remote journal before preparation. Only a fresh admission can be refunded.
   const reservationId = reservation.reservation.id;
+  const freshAdmission = reservation.status === "admitted";
 
   // The admission write moved the state head; reload before persisting intent.
   const fresh = await loadSnapshot(deps, context.bounds);
@@ -343,10 +402,11 @@ export async function requestReviewFor(
   }
   const current = fresh.snapshot.work.find((work) => work.id === record.id);
   if (current === undefined) {
-    return {
-      kind: "state_error",
-      detail: "work record vanished after review admission",
-    };
+    return rowStateError(
+      "work record vanished after review admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const admittedGuard = await guardQueueOperation(
     deps,
@@ -386,11 +446,9 @@ export async function requestReviewFor(
 
   // Recheck the shared gate immediately before the requestReview call: the
   // reservation and intent writes were awaited wall-clock work. A cooldown
-  // discovered now is a known-not-submitted denial: the admission is refunded
-  // with the existing confirmed_not_submitted settlement (sanitized cooldown
-  // proof ref), the unsent intent is cleared, and the prepared round gives the
-  // next run a fresh reservation identity so it resumes without a duplicate
-  // start.
+  // discovered now proves this invocation did not start. A fresh admission
+  // can be refunded and its intent cleared. A reused admission retains its
+  // intent so recovery can reconcile any earlier start.
   const beforeSubmit = await checkGithubCooldown(
     deps,
     record.repository,
@@ -404,68 +462,40 @@ export async function requestReviewFor(
     // case the denial is a run-bounds fact, not the cooldown: match the
     // refund proof ref and the returned static detail to the actual reason.
     const deadlineCrossed = deps.clock.now() >= context.bounds.runDeadline;
-    const refunded = await settleReviewCharge(
+    return await deferUnsubmittedReview(
       deps,
       context,
+      withIntent,
       reservationId,
-      "confirmed_not_submitted",
+      freshAdmission,
       deadlineCrossed
         ? runBoundsProofRef(reservationId)
         : cooldownProofRef(reservationId),
-    );
-    if (refunded.kind !== "progress") return refunded;
-    const cleared = countReviewRound(
-      clearIntent(withIntent, deps.clock.now()),
-      deps.clock.now(),
-    );
-    const persistedClear = await persistAfterSettlement(
-      deps,
-      context.bounds,
-      replaceWorkMutation(cleared),
-    );
-    if (persistedClear.kind !== "progress") return persistedClear;
-    return {
-      kind: "deferred",
-      detail: deadlineCrossed
+      deadlineCrossed
         ? "review request crossed the run bounds after admission"
         : "github cooldown discovered before review request",
-    };
+    );
   }
 
   // Late-admission recheck AFTER the final beforeSubmit gate: the gate wait is
   // awaited wall-clock work, so the review's latest admissible start instant
   // (bounded by the ORIGINAL model cutoff and the loop deadline minus the full
   // review bound and finalization margin) OR the total run deadline may have
-  // been crossed with the grant. A review start that is provably never
-  // submitted is refunded with confirmed_not_submitted, its unsent intent is
-  // cleared, and the round counter it already prepared gives the next run a
-  // fresh reservation identity so it resumes without a duplicate start.
+  // been crossed with the grant. This proves non-submission for a fresh
+  // admission and leaves a reused admission available for reconciliation.
   if (
     deps.clock.now() >= latestStartAt ||
     deps.clock.now() >= context.bounds.runDeadline
   ) {
-    const refunded = await settleReviewCharge(
+    return await deferUnsubmittedReview(
       deps,
       context,
+      withIntent,
       reservationId,
-      "confirmed_not_submitted",
+      freshAdmission,
       runBoundsProofRef(reservationId),
+      "review request crossed the run bounds after admission",
     );
-    if (refunded.kind !== "progress") return refunded;
-    const cleared = countReviewRound(
-      clearIntent(withIntent, deps.clock.now()),
-      deps.clock.now(),
-    );
-    const persistedClear = await persistAfterSettlement(
-      deps,
-      context.bounds,
-      replaceWorkMutation(cleared),
-    );
-    if (persistedClear.kind !== "progress") return persistedClear;
-    return {
-      kind: "deferred",
-      detail: "review request crossed the run bounds after admission",
-    };
   }
 
   const submitGuard = await guardQueueOperation(
@@ -494,6 +524,17 @@ export async function requestReviewFor(
     }, custody.value)
     : custody;
   if (!submitted.ok) {
+    if (isReviewCheckoutBusyRefusal(submitted.error)) {
+      return await deferUnsubmittedReview(
+        deps,
+        context,
+        withIntent,
+        reservationId,
+        freshAdmission,
+        reviewCheckoutBusyProofRef(reservationId),
+        submitted.error.detail,
+      );
+    }
     // The response may have been lost after submission: the start stays
     // charged as ambiguous and the saved intent makes the next run observe
     // the exact remote review state instead of resubmitting.

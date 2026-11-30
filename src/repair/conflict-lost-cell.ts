@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /**
  * Repair loop internals: trusted settlement of a LOST conflict-resolution cell.
  *
@@ -217,7 +218,11 @@ export async function settleLostConflictCell(
 ): Promise<StepResultV1> {
   const binding = lostConflictCellBinding(context.snapshot, record);
   if (binding === null) {
-    return { kind: "state_error", detail: "lost cell binding unavailable" };
+    return rowStateError(
+      "lost cell binding unavailable",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const queueGuard = await guardQueueOperation(deps, context, record, "resume");
   if (queueGuard !== null) return queueGuard;
@@ -240,7 +245,13 @@ export async function settleLostConflictCell(
   if (
     current === undefined ||
     canonicalStringify(current) !== canonicalStringify(record)
-  ) return { kind: "state_error", detail: "lost cell record changed" };
+  ) {
+    return rowStateError(
+      "lost cell record changed",
+      "review_first_accounting",
+      record.id,
+    );
+  }
   const now = deps.clock.now();
   // The loss is recorded in the merge base's family in the SAME commit as
   // the record's move; the bound's loss parks instead of re-pending.

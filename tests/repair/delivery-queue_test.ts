@@ -18,6 +18,7 @@ import {
   MAX_REVIEW_ROUNDS,
   REVIEW_ROUND_CEILING_PREFIX,
   reviewRoundsSpent,
+  spentReviewedHead,
 } from "../../src/repair/review-round-cap.ts";
 import {
   releaseRequest,
@@ -31,7 +32,10 @@ import {
 } from "../state/helpers.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import { STEP_LINE_KIND } from "../../src/repair/step-line.ts";
+import { check } from "./ci-first-rig.ts";
 import { queueRig } from "./delivery-queue-rig.ts";
+import { reviewFirstRig } from "./review-first-rig.ts";
+import { isEligible as priorIsEligible } from "../fixtures/review-first-prior-selection.ts";
 
 const RECORDS = 5;
 
@@ -367,4 +371,116 @@ Deno.test("delivery queue: an owner-landing record on the tip holds nobody", () 
     ownerLanding: { paths: ["src/auth/"], since: T0 },
   };
   assert.equal(deliveryQueueAhead(snapshotOf([me, owner]), me, TIP, NOW), null);
+});
+
+Deno.test("review first: a moved base requires fresh exact-head review even after historical spent rounds", async () => {
+  const rig = await reviewFirstRig("review-first-base-window", {
+    moveBaseBeforePublication: true,
+    priorReviewRounds: MAX_REVIEW_ROUNDS,
+  });
+  try {
+    await rig.runPass();
+    for (let pass = 0; pass < 3 && !rig.refreshes.length; pass++) {
+      await rig.elapsed();
+    }
+    assert.equal(rig.starts[0].binding.base, rig.base);
+    assert.equal(rig.starts[0].binding.head, rig.head);
+    assert.equal(rig.github.candidatePullRequests.size, 1);
+    const pr = [...rig.github.candidatePullRequests.values()][0];
+    const moved = await rig.snapshot();
+    assert.equal(spentReviewedHead(moved, moved.work[0]), true);
+    assert.equal(rig.refreshes[0]?.expectedBase, rig.movedBase);
+    assert.equal(rig.refreshes[0]?.expectedHead, rig.head);
+    assert.deepEqual(
+      rig.events.filter((event) =>
+        [`create:${rig.head}`, `refresh:${rig.head}`].includes(event)
+      ),
+      [
+        `create:${rig.head}`,
+        `refresh:${rig.head}`,
+      ],
+    );
+
+    assert.equal(rig.github.calls.includes("merge"), false);
+    // The existing PR-bound refresh path still applies its existing CI gate.
+    rig.checks.set(rig.movedBase, [check("ci", rig.movedBase, "success")]);
+    rig.checks.set(rig.refreshed, [check("ci", rig.refreshed, "success")]);
+    for (
+      let pass = 0;
+      pass < 3 &&
+      !rig.starts.some(({ binding }) => binding.head === rig.refreshed) &&
+      !rig.github.reviewRequestIdentities.some(({ expectedHead }) =>
+        expectedHead === rig.refreshed
+      );
+      pass++
+    ) {
+      await rig.elapsed();
+    }
+    const refreshedNative = rig.starts.find(({ binding }) =>
+      binding.head === rig.refreshed
+    );
+    if (refreshedNative === undefined) {
+      const oldLane = rig.github.reviewRequestIdentities.find((
+        { expectedHead },
+      ) => expectedHead === rig.refreshed);
+      assert.equal(oldLane?.prNumber, pr.number);
+      assert.equal(rig.github.calls.includes("merge"), false);
+    } else {
+      assert.equal(refreshedNative.binding.base, rig.movedBase);
+      assert.equal(refreshedNative.binding.tree, rig.refreshedTree);
+    }
+    assert.equal(rig.github.candidatePullRequests.size, 1);
+    const state = await rig.snapshot();
+    assert.equal(state.work[0].target.pr, pr.number);
+    assert.equal(state.work[0].target.base, rig.movedBase);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("review first: an ambiguous preservation acknowledgement cannot advance to publish or review", async () => {
+  const rig = await reviewFirstRig("review-first-preservation-ack", {
+    startFromTask: true,
+    losePreservationAcknowledgement: true,
+  });
+  try {
+    await rig.runPass();
+    const before = await rig.snapshot();
+    assert.equal(before.work[0].target.candidateState?.preserved, null);
+    assert.equal(before.work[0].intent?.kind, "candidate_preservation");
+    assert.equal(
+      priorIsEligible(
+        before.work[0],
+        before,
+        rig.clock.now() + 6 * 60 * 60_000,
+      ),
+      false,
+    );
+    assert.equal(rig.starts.length, 0);
+    assert.equal(rig.github.pushes.length, 0);
+    assert.equal(rig.github.candidatePullRequests.size, 0);
+
+    await rig.elapsed();
+    const after = await rig.snapshot();
+    assert.equal(
+      after.work[0].target.candidateState?.preserved?.head,
+      rig.head,
+    );
+    assert.equal(rig.starts.length, 1);
+    const preserved = rig.github.preservationRequests;
+    assert.equal(preserved.length, 2);
+    assert.deepEqual(preserved[0], preserved[1]);
+    assert.equal(
+      after.reservations.filter(({ purpose, outcome }) =>
+        purpose === "implementation" && outcome === "submitted"
+      ).length,
+      1,
+    );
+    const readyAt = rig.events.indexOf(`ready:${rig.head}`);
+    assert.ok(
+      readyAt >= 0 && readyAt < rig.events.indexOf(`create:${rig.head}`),
+    );
+  } finally {
+    await rig.ctx.cleanup();
+  }
 });
