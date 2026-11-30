@@ -1,7 +1,10 @@
 /** Protect the one detached review checkout shared by this target's native sessions. */
-import { portError, portOk } from "../contracts/ports.ts";
+import { portOk } from "../contracts/ports.ts";
 import type { PreparedStructuredReviewV1 } from "../github/codex-reviewer.ts";
-import { PREPARE_UNSETTLED_DETAIL } from "../github/reviewer-policy.ts";
+import {
+  PREPARE_UNSETTLED_DETAIL,
+  reviewCheckoutBusyRefusal,
+} from "../github/reviewer-policy.ts";
 import type {
   CodexReviewPrepareCapabilityV1,
   GitReviewSnapshotCaptureV1,
@@ -21,15 +24,13 @@ export function shareCandidateReviewCheckout(
     waiting = false;
     for (const listener of listeners) listener();
   };
-  const busy = () =>
-    portError("unavailable", "independent review checkout is in use");
   const releaseOrdinary = () => {
     ordinaryOwners--;
     available();
   };
   const snapshot: GitReviewSnapshotCaptureV1 = {
     async capture(input) {
-      if (candidateOwner) return busy();
+      if (candidateOwner) return reviewCheckoutBusyRefusal();
       ordinaryOwners++;
       try {
         const result = await source.capture(input);
@@ -39,13 +40,24 @@ export function shareCandidateReviewCheckout(
         releaseOrdinary();
       }
     },
+    acquirePreparation(digest) {
+      if (candidateOwner || !captured.has(digest)) return null;
+      ordinaryOwners++;
+      let released = false;
+      return () => {
+        if (!released) {
+          released = true;
+          releaseOrdinary();
+        }
+      };
+    },
   };
   const reviewer: CodexReviewPrepareCapabilityV1 = {
     async prepare(input) {
       // A candidate may have detached this checkout at another commit during
       // the gap between ordinary snapshot capture and session preparation.
       if (candidateOwner || !captured.has(input.snapshot.digest)) {
-        return busy();
+        return reviewCheckoutBusyRefusal();
       }
       ordinaryOwners++;
       const prepared = await native.prepare(input);

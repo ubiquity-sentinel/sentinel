@@ -1,6 +1,26 @@
 // reviewer policy.
 
 import { CODEX_REVIEW_RUBRIC } from "./codex-review-rubric.ts";
+import type { PortErrorV1 } from "../contracts/ports.ts";
+
+const REVIEW_CHECKOUT_BUSY: PortErrorV1 = Object.freeze({
+  kind: "unavailable",
+  detail: "independent review checkout is in use",
+});
+
+/** In-process proof emitted only when shared checkout ownership prevents preparation. */
+export function reviewCheckoutBusyRefusal() {
+  return { ok: false as const, error: REVIEW_CHECKOUT_BUSY };
+}
+
+/** A remote or generic transport error with matching text proves nothing about submission. */
+export function isReviewCheckoutBusyRefusal(error: PortErrorV1): boolean {
+  return error === REVIEW_CHECKOUT_BUSY;
+}
+
+export function reviewCheckoutBusyProofRef(reservationId: string): string {
+  return `artifact://sentinel/review-checkout/${reservationId}`;
+}
 
 /** Hard whole-review bound including owned settlement: twenty minutes. */
 export const MAX_REVIEW_TOTAL_MS = 1_200_000;

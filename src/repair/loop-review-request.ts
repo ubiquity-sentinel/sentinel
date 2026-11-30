@@ -8,6 +8,10 @@ import { candidateBranch, reviewOperationKey } from "./keys.ts";
 import { prepareExistingPrEffect } from "./loop-existing-pr.ts";
 import { hasTakeoverCustody } from "../github/existing-pr-takeover-provenance.ts";
 import {
+  isReviewCheckoutBusyRefusal,
+  reviewCheckoutBusyProofRef,
+} from "../github/reviewer-policy.ts";
+import {
   persistAfterSettlement,
   settleReviewCharge,
 } from "./loop-accounting.ts";
@@ -49,6 +53,34 @@ import {
   setIntent,
   setWait,
 } from "./transitions.ts";
+
+async function deferUnsubmittedReview(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  reservationId: string,
+  proofRef: string,
+  detail: string,
+): Promise<StepResultV1> {
+  const refunded = await settleReviewCharge(
+    deps,
+    context,
+    reservationId,
+    "confirmed_not_submitted",
+    proofRef,
+  );
+  if (refunded.kind !== "progress") return refunded;
+  const now = deps.clock.now();
+  const cleared = countReviewRound(clearIntent(record, now), now);
+  const persisted = await persistAfterSettlement(
+    deps,
+    context.bounds,
+    replaceWorkMutation(cleared),
+  );
+  return persisted.kind === "progress"
+    ? { kind: "deferred", detail }
+    : persisted;
+}
 
 export async function requestReviewFor(
   deps: RepairCycleDepsV1,
@@ -407,32 +439,18 @@ export async function requestReviewFor(
     // case the denial is a run-bounds fact, not the cooldown: match the
     // refund proof ref and the returned static detail to the actual reason.
     const deadlineCrossed = deps.clock.now() >= context.bounds.runDeadline;
-    const refunded = await settleReviewCharge(
+    return await deferUnsubmittedReview(
       deps,
       context,
+      withIntent,
       reservationId,
-      "confirmed_not_submitted",
       deadlineCrossed
         ? runBoundsProofRef(reservationId)
         : cooldownProofRef(reservationId),
-    );
-    if (refunded.kind !== "progress") return refunded;
-    const cleared = countReviewRound(
-      clearIntent(withIntent, deps.clock.now()),
-      deps.clock.now(),
-    );
-    const persistedClear = await persistAfterSettlement(
-      deps,
-      context.bounds,
-      replaceWorkMutation(cleared),
-    );
-    if (persistedClear.kind !== "progress") return persistedClear;
-    return {
-      kind: "deferred",
-      detail: deadlineCrossed
+      deadlineCrossed
         ? "review request crossed the run bounds after admission"
         : "github cooldown discovered before review request",
-    };
+    );
   }
 
   // Late-admission recheck AFTER the final beforeSubmit gate: the gate wait is
@@ -447,28 +465,14 @@ export async function requestReviewFor(
     deps.clock.now() >= latestStartAt ||
     deps.clock.now() >= context.bounds.runDeadline
   ) {
-    const refunded = await settleReviewCharge(
+    return await deferUnsubmittedReview(
       deps,
       context,
+      withIntent,
       reservationId,
-      "confirmed_not_submitted",
       runBoundsProofRef(reservationId),
+      "review request crossed the run bounds after admission",
     );
-    if (refunded.kind !== "progress") return refunded;
-    const cleared = countReviewRound(
-      clearIntent(withIntent, deps.clock.now()),
-      deps.clock.now(),
-    );
-    const persistedClear = await persistAfterSettlement(
-      deps,
-      context.bounds,
-      replaceWorkMutation(cleared),
-    );
-    if (persistedClear.kind !== "progress") return persistedClear;
-    return {
-      kind: "deferred",
-      detail: "review request crossed the run bounds after admission",
-    };
   }
 
   const submitGuard = await guardQueueOperation(
@@ -497,6 +501,16 @@ export async function requestReviewFor(
     }, custody.value)
     : custody;
   if (!submitted.ok) {
+    if (isReviewCheckoutBusyRefusal(submitted.error)) {
+      return await deferUnsubmittedReview(
+        deps,
+        context,
+        withIntent,
+        reservationId,
+        reviewCheckoutBusyProofRef(reservationId),
+        submitted.error.detail,
+      );
+    }
     // The response may have been lost after submission: the start stays
     // charged as ambiguous and the saved intent makes the next run observe
     // the exact remote review state instead of resubmitting.

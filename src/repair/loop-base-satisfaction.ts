@@ -1,3 +1,7 @@
+import {
+  isReviewCheckoutBusyRefusal,
+  reviewCheckoutBusyProofRef,
+} from "../github/reviewer-policy.ts";
 /** Trusted pre-ranking exact-base task review and issue-only closure. */
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
@@ -330,6 +334,27 @@ export async function resumeBaseSatisfaction(
   }).catch(() =>
     portError("unavailable", "base review native outcome unavailable")
   );
+  if (!outcome.ok && isReviewCheckoutBusyRefusal(outcome.error)) {
+    const refunded = await settleReviewCharge(
+      deps,
+      fresh,
+      admission,
+      "confirmed_not_submitted",
+      reviewCheckoutBusyProofRef(admission),
+    );
+    if (refunded.kind !== "progress") return refunded;
+    // Retain the producing admission and the existing window. The refunded
+    // ordinal is still occupied, so the next exam has a distinct reservation.
+    return persistAfterSettlement(
+      deps,
+      context.bounds,
+      replaceWorkMutation({
+        ...record,
+        counters: { ...record.counters, reviewRounds: round },
+        updatedAt: deps.clock.now(),
+      }),
+    );
+  }
   const settled = await settleReviewCharge(
     deps,
     fresh,

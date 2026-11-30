@@ -9,6 +9,11 @@ import type { ReviewSubmitOutcomeV1 } from "./review-service.ts";
 import type { ReviewJournalRunningV1 } from "./review-journal.ts";
 import { portOk } from "../contracts/ports.ts";
 import { CLOSE_BOUND_MS } from "./codex-reviewer.ts";
+import type { ReviewSnapshotV1 } from "./review-snapshot.ts";
+import {
+  isReviewCheckoutBusyRefusal,
+  reviewCheckoutBusyRefusal,
+} from "./reviewer-policy.ts";
 import { GitHubReviewTransportPublication } from "./review-transport-publication.ts";
 import {
   DETAIL_CREATE,
@@ -41,8 +46,34 @@ export abstract class GitHubReviewTransportLifecycle
       base: op.expectedBase,
       head: op.expectedHead,
     });
-    if (!captured.ok) return this.fail(op, DETAIL_SNAPSHOT);
+    if (!captured.ok) {
+      return isReviewCheckoutBusyRefusal(captured.error)
+        ? this.refuseBusyCheckout(op)
+        : this.fail(op, DETAIL_SNAPSHOT);
+    }
 
+    // Hold the captured checkout until preparation takes its session lease.
+    // Creating a pending review before this check could leave an unstarted
+    // draft stranded when the candidate detaches the checkout.
+    const release = this.snapshot.acquirePreparation?.(captured.value.digest);
+    if (release === null) return this.refuseBusyCheckout(op);
+    try {
+      return await this.submitCapturedReview(op, captured.value);
+    } finally {
+      release?.();
+    }
+  }
+
+  private refuseBusyCheckout(op: OwnedReviewV1) {
+    const refusal = reviewCheckoutBusyRefusal();
+    this.fail(op, refusal.error.detail);
+    return refusal;
+  }
+
+  private async submitCapturedReview(
+    op: OwnedReviewV1,
+    snapshot: ReviewSnapshotV1,
+  ): Promise<PortResultV1<ReviewSubmitOutcomeV1>> {
     // The snapshot is awaited work: a deadline that no longer admits the full
     // review bound must not launch a last-second review. Nothing durable was
     // mutated for this operation yet beyond the local record.
@@ -110,7 +141,7 @@ export abstract class GitHubReviewTransportLifecycle
 
     // Phase D: prepare the producer (bounded; no turn exists yet).
     const prepared = await this.reviewer.prepare({
-      snapshot: captured.value,
+      snapshot,
       task: op.task,
       requestId: op.requestId,
       invocationId: this.invocationId(op),
