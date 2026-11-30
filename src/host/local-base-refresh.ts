@@ -290,6 +290,7 @@ export function createPrepareBaseRefresh(
     const integrated = await integrateBase(
       request.expectedHead,
       request.expectedBase,
+      request.preparedHead,
     );
     if (!integrated.ok) return integrated;
     // The regenerated deterministic commit is byte-identical to the persisted
