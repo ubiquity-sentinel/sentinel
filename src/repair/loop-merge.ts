@@ -808,7 +808,10 @@ export async function reconcileMergeIntent(
       deps.github.privateGate !== undefined &&
       (pull.number !== record.target.pr ||
         pull.headRef !== record.target.branch ||
-        pull.head !== record.target.head)
+        (pull.head !== record.target.head &&
+          (record.intent?.kind !== "merge" ||
+            record.intent.key !==
+              mergeIntentKey(record.target.pr, record.target.head))))
     ) {
       return persistWork(
         deps,

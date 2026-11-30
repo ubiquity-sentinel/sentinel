@@ -79,15 +79,43 @@ export async function verifyLandingWithoutGateReceipt(
   target: PrivateGateRepositoryV1,
   work: WorkRecordV1,
 ): Promise<boolean> {
-  if (work.target.pr === null) return false;
+  const { pr, branch, head: reviewedHead } = work.target;
+  if (pr === null || branch === null || reviewedHead === null) return false;
   const scope = await readTarget(target);
-  const pull = gateMinutesObject(await scope.json(`/pulls/${work.target.pr}`));
+  const pull = gateMinutesObject(await scope.json(`/pulls/${pr}`));
   const head = gateMinutesObject(pull.head);
   const base = gateMinutesObject(pull.base);
-  return pull.number === work.target.pr && pull.merged === true &&
-    isGitSha(pull.merge_commit_sha) && head.sha === work.target.head &&
-    head.ref === work.target.branch && sameGateRepository(head.repo, target) &&
-    sameGateRepository(base.repo, target);
+  const revision = pull.merge_commit_sha;
+  if (
+    pull.number !== pr || pull.merged !== true || !isGitSha(revision) ||
+    !isGitSha(head.sha) || head.ref !== branch ||
+    !sameGateRepository(head.repo, target) ||
+    !sameGateRepository(base.repo, target)
+  ) return false;
+  if (head.sha === reviewedHead) return true;
+
+  // The ordinary human completion keeps the reviewed head and records the
+  // actual landing under its immutable merge identity.
+  const actor = gateMinutesObject(pull.merged_by).login;
+  if (
+    typeof actor !== "string" || actor.length === 0 ||
+    actor.toLowerCase() === `${SENTINEL_APP_SLUG}[bot]`
+  ) return false;
+  const { humanMergeProvenanceRef } = await import(
+    "../src/repair/human-merge.ts"
+  );
+  const provenance = humanMergeProvenanceRef(pr, head.sha, revision, actor);
+  if (
+    !work.evidence.some(({ kind, ref }) =>
+      kind === provenance.kind && ref === provenance.ref
+    )
+  ) {
+    return false;
+  }
+  const commit = gateMinutesObject(
+    await scope.json(`/git/commits/${revision}`),
+  );
+  return commit.sha === revision;
 }
 
 export interface PrivateGateFinalizeMinutesV1 {

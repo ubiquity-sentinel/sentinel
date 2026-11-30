@@ -7,8 +7,10 @@ import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.
 import { T0, workRecord } from "../state/helpers.ts";
 import {
   readFinalizedPrivateGateMinutes,
+  verifyLandingWithoutGateReceipt,
   verifyPrivateGateLanding,
 } from "../../ops/private-gate-minutes-finalize.ts";
+import { humanMergeProvenanceRef } from "../../src/repair/human-merge.ts";
 import {
   type PrivateGateBaseBindingV1,
   type PrivateGateReceiptV1,
@@ -632,6 +634,132 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     unposted,
     untagged,
   ]);
+});
+
+Deno.test("private gate finalizer reports a newer authenticated human landing without gate credit", async () => {
+  const prior = state("repair-human", "3", 95, "passed");
+  const { binding, key } = prior.request;
+  const receipt = prior.receipt!;
+  const sha = "7".repeat(40) as GitSha;
+  const newHead = "8".repeat(40) as GitSha;
+  const actor = "example-maintainer";
+  const pinned = {
+    ...prior,
+    landing: {
+      reference: {
+        requestKey: key,
+        runId: receipt.run.id,
+        attempt: receipt.run.attempt,
+      },
+      workId: binding.workId,
+      base: binding.base,
+      head: binding.head,
+      pullNumber: binding.pullNumber,
+      tree: binding.tree,
+      mergeSha: sha,
+    },
+  };
+  const work = {
+    ...repairedWork(prior, "done"),
+    evidence: [
+      humanMergeProvenanceRef(binding.pullNumber, newHead, sha, actor),
+    ],
+  };
+  const repo = { id: TARGET.id, full_name: TARGET.fullName, private: true };
+  const pull = {
+    number: binding.pullNumber,
+    merged: true,
+    merged_by: { login: actor },
+    head: { sha: newHead, ref: binding.headRef, repo },
+    base: { ref: binding.baseRef, repo },
+    merge_commit_sha: sha,
+  };
+  const readTarget =
+    (live = pull, commitSha = sha) => (target: typeof TARGET) => {
+      assert.deepEqual(target, TARGET);
+      return Promise.resolve({
+        json: (path: string) =>
+          Promise.resolve(
+            path === `/pulls/${binding.pullNumber}`
+              ? live
+              : path === `/git/commits/${sha}`
+              ? { sha: commitSha }
+              : assert.fail(`unexpected path ${path}`),
+          ),
+      });
+    };
+  const current = "9".repeat(40) as GitSha;
+  const landed = await readFinalizedPrivateGateMinutes({
+    startHead: HEAD,
+    state: {
+      readRepair: () =>
+        Promise.resolve(
+          portOk({
+            status: "found",
+            head: current,
+            snapshot: repairSnapshot(2, [work]),
+            ref: null,
+          }),
+        ),
+      readRepairAt: () =>
+        Promise.resolve(
+          portOk({
+            status: "found",
+            head: HEAD,
+            snapshot: repairSnapshot(1, [repairedWork(prior, "delivery")]),
+            ref: null,
+          }),
+        ),
+    },
+    enrollments: [{
+      target: TARGET,
+      gate: GATE,
+      workflowPath: WORKFLOW,
+      workflowBlob: HEAD,
+      event: "workflow_dispatch",
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    }],
+    listForRepair: () => Promise.resolve(portOk([pinned])),
+    verifyLanding: (row, revision) =>
+      verifyPrivateGateLanding(readTarget(), row, revision),
+    verifyUncreditedLanding: (target, row) =>
+      verifyLandingWithoutGateReceipt(readTarget(), target, row),
+  });
+  assert.deepEqual(landed.delivered, []);
+  assert.equal(landed.landedWithoutReceipt, 1);
+  assert.equal(landed.incompleteDeliveries, false);
+  assert.equal(work.target.head, binding.head);
+
+  for (
+    const notTheLanding of [
+      { ...pull, number: pull.number + 1 },
+      { ...pull, head: { ...pull.head, ref: "unrelated-branch" } },
+      { ...pull, head: { ...pull.head, repo: { ...repo, id: 1 } } },
+      { ...pull, merge_commit_sha: HEAD },
+      { ...pull, merged_by: { login: "another-actor" } },
+    ]
+  ) {
+    assert.equal(
+      await verifyLandingWithoutGateReceipt(
+        readTarget(notTheLanding),
+        TARGET,
+        work,
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    await verifyLandingWithoutGateReceipt(readTarget(pull, HEAD), TARGET, work),
+    false,
+  );
+  assert.equal(
+    await verifyLandingWithoutGateReceipt(readTarget(), TARGET, {
+      ...work,
+      evidence: [],
+    }),
+    false,
+  );
 });
 
 Deno.test("private gate landing binds the App, PR refs and exact landed commit", async () => {
