@@ -30,7 +30,11 @@ import type { DeliveryTrainHoldV1 } from "../contracts/delivery-train-ledger.ts"
 export interface RepairCycleDepsV1 {
   clock: Clock;
   /** Repair read view plus the one trusted repair writer; never release write. */
+  /** Both hosted issue lanes require a preserved-candidate review before PR publication. */
+  issueReviewFirst?: boolean;
   state: StateReadView & {
+    readonly issueCandidateReviews?:
+      import("../contracts/issue-candidate-review.ts").IssueCandidateReviewStoreV1;
     writeRepair(
       next: RepairStateSnapshotV1,
       expectedHead: GitSha | null,

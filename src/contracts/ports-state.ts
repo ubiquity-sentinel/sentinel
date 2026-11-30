@@ -1,3 +1,4 @@
+import type { IssueCandidateReviewStoreV1 } from "./issue-candidate-review.ts";
 import type { HostedReleaseRecordV1 } from "./hosted-supervisor.ts";
 import type { GitSha } from "./brands.ts";
 import type { LocalReleaseReceiptV1 } from "./local-release.ts";
@@ -115,6 +116,8 @@ export interface ReleaseHistoryViewV1 {
 }
 
 export interface RepairStateWriter {
+  /** Only the trusted repair writer can append a review to its separate state ref. */
+  readonly issueCandidateReviews?: IssueCandidateReviewStoreV1;
   writeRepair(
     next: RepairStateSnapshotV1,
     expectedHead: GitSha | null,

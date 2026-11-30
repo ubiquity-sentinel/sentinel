@@ -1,3 +1,4 @@
+import type { IssueCandidateReviewPortV1 } from "./issue-candidate-review.ts";
 import type {
   ExistingPrTakeoverPort,
   TakeoverEffectAuthorization,
@@ -84,6 +85,8 @@ export interface GitHubIssueListOptionsV1 {
 }
 
 export interface GitHubPort {
+  readonly publicationIdentity?: string;
+  issueCandidateReview?: IssueCandidateReviewPortV1;
   /** Trusted issue-bound existing-PR capability; never available to model workers. */
   readonly existingPrTakeover?: ExistingPrTakeoverPort;
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */
