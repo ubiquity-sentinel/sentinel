@@ -1345,3 +1345,27 @@ Deno.test("private gate waits on job listing errors and retries the same attempt
     });
   }
 });
+
+Deno.test("private gate observes a default tip that moves during the final dispatch admission read", async () => {
+  const exact = await request();
+  let moved = false;
+  const defaultRef = `${GATE_SCOPE}/git/ref/heads/${DEFAULT_TIP.branch}`;
+  const { remote, calls } = fixture(exact, ({ url }) => {
+    if (moved && url.pathname === defaultRef) {
+      return json({
+        ref: `refs/heads/${DEFAULT_TIP.branch}`,
+        object: { type: "commit", sha: sha("4") },
+      });
+    }
+  });
+  const result = await remote.dispatch(exact, () => {
+    moved = true;
+    return allowWrite();
+  }, DEFAULT_TIP);
+  assert.deepEqual(result, {
+    ok: false,
+    error: { kind: "conflict", detail: "default_tip_changed" },
+  });
+  assert.equal(calls.at(-1)?.url.pathname, defaultRef);
+  assert(!calls.some(({ method }) => method === "POST"));
+});

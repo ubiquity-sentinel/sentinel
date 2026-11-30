@@ -508,8 +508,6 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const dispatched = await remote.dispatch(value.request, async () => {
       const owner = await ownsIntent();
       if (!owner.ok) return owner;
-      const fresh = await validate(subject);
-      if (!fresh.ok) return fresh;
       if (last !== undefined) {
         const latest = await readPrivateGateRuns(
           this.deps.remote,
@@ -529,6 +527,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           );
         }
       }
+      const fresh = await validate(subject);
+      if (!fresh.ok) return fresh;
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");

@@ -1152,6 +1152,24 @@ Deno.test("private gate reconciles a late earlier generation before opening or a
   }
 });
 
+Deno.test("private gate retries the final admission read after the complete retry listing", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  await rig.pass("lost").evaluate(SUBJECT, "advance");
+  rig.now += REVIEW_BOUND_MS;
+  let lists = 0;
+  rig.beforeListingResult = () => {
+    if (++lists === 2) rig.liveBase = asGitSha("f".repeat(40));
+    return Promise.resolve();
+  };
+  assert.deepEqual(await rig.pass("retry").evaluate(SUBJECT, "advance"), {
+    kind: "waiting",
+    reason: "moved base",
+  });
+  assert.equal(lists, 2);
+  assert.deepEqual(rig.sends, [rig.request().ref]);
+});
+
 Deno.test("private gate base reuse cannot bypass a closed earlier generation that now has jobs", async (t) => {
   for (const changedIdentity of [false, true]) {
     await t.step(

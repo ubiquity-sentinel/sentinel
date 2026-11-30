@@ -616,3 +616,29 @@ Deno.test("private gate base attribution stages the exact base tree independentl
     await fixture.close();
   }
 });
+
+Deno.test("private gate observes a default tip that moves during the final staging admission read", async () => {
+  const fixture = await rig();
+  try {
+    const planned = await fixture.prepare();
+    assert(planned.ok);
+    const result = await fixture.staging.stage(
+      fixture.enrollment,
+      planned.value,
+      async () => {
+        const moved = await fixture.gate.commit({ "README.md": "new default" });
+        await fixtureGit(fixture.gate.remote, [
+          "update-ref",
+          "refs/heads/bootstrap",
+          moved,
+        ]);
+        return portOk(undefined);
+      },
+    );
+    assert(!result.ok);
+    assert.equal(result.error.detail, "gate_default_tip_changed");
+    assert.equal(fixture.pushes(), 0);
+  } finally {
+    await fixture.close();
+  }
+});

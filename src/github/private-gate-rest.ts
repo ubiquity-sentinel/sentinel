@@ -98,12 +98,12 @@ export function createPrivateGateRestV1(
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
-        await requireGateDefaultTip(gate, defaultTip);
         if (request.binding.kind !== "base") {
           await requireGateOpenPull(target, request.binding);
         }
         const ready = await beforeWrite();
         if (!ready.ok) return ready;
+        await requireGateDefaultTip(gate, defaultTip);
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
         const response = await gate.request(

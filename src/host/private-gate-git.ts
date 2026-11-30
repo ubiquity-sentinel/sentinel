@@ -430,11 +430,11 @@ export function createPrivateGateGitV1(
             if (!await plan.source.exportTo(plan.outbound, commit, tree)) {
               return portError("unavailable", "gate_export_unavailable");
             }
+            const currentSubject = await beforeWrite();
+            if (!currentSubject.ok) return currentSubject;
             if (!await defaultStillCurrent()) {
               return portError("conflict", "gate_default_tip_changed");
             }
-            const currentSubject = await beforeWrite();
-            if (!currentSubject.ok) return currentSubject;
             try {
               await plan.outbound.createRef(remote, plan.gateToken, ref);
             } catch {
