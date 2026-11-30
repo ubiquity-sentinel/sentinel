@@ -2,6 +2,7 @@ import {
   agentJobsUseStagedBaseV1,
   HOSTED_CONTROLLER_PROFILE,
 } from "../src/contracts/hosted-controller-deployment.ts";
+import { readPrivateGateEnrollmentEnvV1 } from "../src/contracts/private-gate-enrollment.ts";
 import {
   pinAgentJobsPlan,
   readPrivateAgentJobRepository,
@@ -28,6 +29,10 @@ import {
   requirePrivateAgentJobsMinutes,
 } from "./agent-jobs-minutes.ts";
 import { mergeAgentJobRequests, planAgentJobs } from "./agent-jobs-plan.ts";
+import {
+  PRIVATE_GATE_MONTH_MINUTES_PARTIAL,
+  readEnrolledPrivateGateMinutes,
+} from "./private-gate-minutes-main.ts";
 
 async function prepare() {
   const started = Date.now();
@@ -122,6 +127,18 @@ async function prepare() {
               nativeToken,
               started,
               env("RUNNER_TEMP") + "/agent-jobs-gh",
+              async (month) => {
+                const estimate = await readEnrolledPrivateGateMinutes(
+                  profile,
+                  readPrivateGateEnrollmentEnvV1(),
+                  () => env("AGENT_JOBS_APP_PRIVATE_KEY"),
+                  month,
+                );
+                if (estimate.partial) {
+                  console.warn(PRIVATE_GATE_MONTH_MINUTES_PARTIAL);
+                }
+                return estimate.minutes;
+              },
             ),
         ),
       stagePrivateBase: async (base) => {

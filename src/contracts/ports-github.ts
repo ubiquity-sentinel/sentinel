@@ -6,6 +6,10 @@ import type {
 import type { NativeQueueGuardV1 } from "../github/native-queue-guard.ts";
 import type { GitSha, WorkItemId } from "./brands.ts";
 import type { SelfMergeExecutionV1 } from "./self-merge.ts";
+import type {
+  PrivateGateDeliveryPortV1,
+  PrivateGateMergeProofV1,
+} from "./private-gate.ts";
 import type { GitHubRateLimitV1 } from "./github-cooldown.ts";
 import type { PortResultV1, WriteOutcomeV1 } from "./ports.ts";
 import type { LiveInputsRequestV1, LiveInputsV1 } from "./live-inputs.ts";
@@ -38,6 +42,8 @@ import type {
 
 /** Optional enrichment or advisory-only mode of one strict check read. */
 export interface GitHubChecksReadOptionsV1 {
+  /** Include older runs on the exact head for an enrolled gate's native backstop. */
+  includeAllRuns?: true;
   /**
    * Prove each Actions check run's workflow event. One bounded extra read is
    * made per distinct workflow run and cached for this observation.
@@ -95,6 +101,7 @@ export interface GitHubPort {
   readonly existingPrTakeover?: ExistingPrTakeoverPort;
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */
   readonly nativeQueue?: NativeQueueGuardV1;
+  readonly privateGate?: PrivateGateDeliveryPortV1;
   /**
    * Exact trusted review publisher identity configured for this port. The
    * repair loop uses this value for every review request and receipt binding;
@@ -248,6 +255,7 @@ export interface GitHubPort {
     request: MergeRequestV1,
     execution?: SelfMergeExecutionV1,
     takeover?: TakeoverEffectAuthorization,
+    privateGateProof?: PrivateGateMergeProofV1,
   ): Promise<PortResultV1<MergeOutcomeV1>>;
   /**
    * Optional trusted carried-review patch proof (owner decision 2026-10-16

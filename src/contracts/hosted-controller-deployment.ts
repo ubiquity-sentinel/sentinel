@@ -1,4 +1,9 @@
 /** Trusted controller placement. Change only in reviewed deployment source. */
+export {
+  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+  readPrivateGateEnrollmentV1,
+} from "./private-gate-enrollment.ts";
+export type { PrivateGateRegistryV1 } from "./private-gate-enrollment.ts";
 import type { TargetVisibilityV1 } from "../repair/target-visibility.ts";
 import type { RepositoryIdentityV1 } from "./shared.ts";
 import {
@@ -624,6 +629,19 @@ const SUPERVISOR_RUN =
   " && needs.prepare.outputs.run == 'true'";
 const SUPERVISOR_CELLS = SUPERVISOR_RUN +
   " && needs.matrix_plan.result == 'success'";
+const PRIVATE_GATE_CONFIGURED = PRIVATE +
+  " && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != ''";
+const PRIVATE_GATE_ENROLLMENT_INPUT = "${{ " + PRIVATE +
+  " && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || '' }}";
+const PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT = "${{ " + PRIVATE +
+  " && vars.SENTINEL_PRIVATE_GATE_ENROLLMENT || (vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && 'present' || '') }}";
+const PRIVATE_GATE_MINT_INPUTS = {
+  "steps[private-gate-token].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+    PRIVATE_GATE_ENROLLMENT_INPUT,
+  "steps[private-gate-token].env.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY": "${{ " +
+    PRIVATE + " && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}",
+} as const;
+
 const SUPERVISOR_REPOSITORIES = {
   // This is the public target list's self exclusion on both deployments.
   "steps[targets].run": [
@@ -689,6 +707,8 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       if: HUMAN_AGENT_JOBS_DEVELOPMENT_EVENT,
       repositoryFields: {
         ...AGENT_JOBS_PLAN_REPOSITORIES,
+        "steps[plan].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_INPUT,
         "steps[plan].run": [
           'if [[ "$GITHUB_REPOSITORY" == \'@public.repository@\' && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then',
         ],
@@ -864,7 +884,14 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
     maintenance: {
       admission: "both",
       if: SUPERVISOR,
-      repositoryFields: SUPERVISOR_REPOSITORIES,
+      repositoryFields: {
+        ...SUPERVISOR_REPOSITORIES,
+        ...PRIVATE_GATE_MINT_INPUTS,
+        "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
+          " }}",
+        "steps[autonomy].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
+      },
     },
     prepare: {
       admission: "both",
@@ -875,7 +902,14 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       admission: "both",
       if: "${{ " + SUPERVISOR_RUN +
         " && needs.prepare.outputs.modelStartsEnabled == 'true' }}",
-      repositoryFields: SUPERVISOR_REPOSITORIES,
+      repositoryFields: {
+        ...SUPERVISOR_REPOSITORIES,
+        ...PRIVATE_GATE_MINT_INPUTS,
+        "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
+          " && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
+        "steps[matrix_plan].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
+      },
     },
     matrix_cell: {
       admission: "both",
@@ -897,13 +931,25 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       admission: "both",
       if: "${{ " + SUPERVISOR_RUN +
         " && (needs.prepare.outputs.modelStartsEnabled != 'true' || needs.matrix_plan.result == 'success') }}",
-      repositoryFields: SUPERVISOR_REPOSITORIES,
+      repositoryFields: {
+        ...SUPERVISOR_REPOSITORIES,
+        ...PRIVATE_GATE_MINT_INPUTS,
+        "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
+          " && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
+        "steps[Run selected Sentinel runtime].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
+      },
     },
     finalize: {
       admission: "both",
       if: "always() && " + SUPERVISOR,
       repositoryFields: {
         ...SUPERVISOR_REPOSITORIES,
+        ...PRIVATE_GATE_MINT_INPUTS,
+        "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
+          " && needs.maintenance.outputs.privateGateStartHead != '' }}",
+        "steps[Finalize hosted supervisor run].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
+          PRIVATE_GATE_ENROLLMENT_INPUT,
         "steps[Chain the next dispatcher run].if": "always() && " + SUPERVISOR +
           " && " + PUBLIC,
         "steps[Chain the next dispatcher run].env.GH_REPO": REPOSITORY,

@@ -51,10 +51,11 @@ export function mergedExactlyOnBase(
   return parents.length === 2 && parents[0] === base && parents[1] === head;
 }
 
-/** The commit reads a landing proof needs; trees only for a squash. */
+/** The commit reads a landing proof needs. */
 export interface MergeLandingReadsV1 {
   readonly parents: (sha: GitSha) => Promise<PortResultV1<GitSha[] | null>>;
   readonly tree?: (sha: GitSha) => Promise<PortResultV1<GitSha | null>>;
+  readonly requireTree?: true;
 }
 
 /**
@@ -82,11 +83,15 @@ export async function mergeLanding(
   }
   if (!parents.ok || parents.value === null) return "unavailable";
   const listed = parents.value;
-  if (mergedExactlyOnBase(listed, base, head)) return { kind: "exact" };
+  const pairMatches = mergedExactlyOnBase(listed, base, head);
+  if (pairMatches && reads.requireTree !== true) return { kind: "exact" };
   const offTip = { kind: "off_tip" as const, parents: listed };
-  if (
-    reads.tree === undefined || listed.length !== 1 || listed[0] !== base
-  ) return offTip;
+  if (!pairMatches && (listed.length !== 1 || listed[0] !== base)) {
+    return offTip;
+  }
+  if (reads.tree === undefined) {
+    return reads.requireTree === true ? "unavailable" : offTip;
+  }
   let merged;
   let reviewed;
   try {
@@ -107,6 +112,9 @@ export function mergedOffTipMessage(
   outcome: OffTipOutcome,
   base: GitSha,
 ): string {
+  if (mergedExactlyOnBase(outcome.parents, base, outcome.head)) {
+    return `${MERGED_OFF_TIP_PREFIX}merge ${outcome.mergeSha} has the reviewed parents and a different tree`;
+  }
   return `${MERGED_OFF_TIP_PREFIX}merge ${outcome.mergeSha} has parents ${
     outcome.parents.join(",") || "none"
   }, not ${base},${outcome.head}`;
@@ -116,9 +124,8 @@ export function mergedOffTipMessage(
  * How a pull request the loop observed merged (merge-intent reconciliation)
  * landed: the bookable `merged` outcome on exactly [reviewed base, head], the
  * `merged_off_tip` outcome otherwise, or `unavailable` when the merge commit
- * cannot be read (a bounded wait; never booked unproven). A merge the native
- * queue may have made (`queueMayHaveMerged`) and a host without the read
- * capability keep the observed merge as before.
+ * cannot be read (a bounded wait). Unenrolled native queue landings and
+ * unenrolled hosts without commit reads keep their original handling.
  */
 export async function observedMergeLanding(
   deps: RepairCycleDepsV1,
@@ -128,9 +135,13 @@ export async function observedMergeLanding(
 ): Promise<MergeOutcomeV1 | "unavailable"> {
   const merged: MergeOutcomeV1 = { outcome: "merged", head, mergeSha };
   const read = deps.github.readCommitParents;
-  if (read === undefined || queueMayHaveMerged(record.repository)) {
+  const enrolled = deps.github.privateGate !== undefined;
+  if (
+    !enrolled && (read === undefined || queueMayHaveMerged(record.repository))
+  ) {
     return merged;
   }
+  if (read === undefined) return "unavailable";
   const tree = deps.github.readCommitTree;
   const landing = await mergeLanding(
     {
@@ -138,6 +149,9 @@ export async function observedMergeLanding(
       ...(tree === undefined
         ? {}
         : { tree: (sha: GitSha) => tree.call(deps.github, sha) }),
+      // The native merge proved the immutable reviewed head has the tested
+      // gate tree before issuing its expected-head merge.
+      ...(enrolled ? { requireTree: true } : {}),
     },
     mergeSha,
     record.target.base,

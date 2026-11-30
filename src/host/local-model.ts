@@ -1,4 +1,5 @@
 import { type GitSha, isGitSha } from "../contracts/brands.ts";
+import { isPublicControllerNameV1 } from "../contracts/hosted-controller-deployment.ts";
 import {
   type Clock,
   type ImplementationPort,
@@ -134,10 +135,9 @@ export interface LocalModelInputV1 {
   /** Trusted exact-base frozen Passport preparation, before any client starts. */
   preparePassportDependencies?: PreparePassportDependenciesV1;
   /**
-   * The run's trusted target configs. The prompt names the configured
-   * protected path prefixes of the REQUESTED repository's config; a request
-   * for an unconfigured repository names none (the candidate's own
-   * protected-path check is unchanged either way).
+   * The run's trusted model path hints, scoped to each requested repository.
+   * An unconfigured repository names none. Candidate enforcement uses the
+   * repair configuration independently of these hints.
    */
   targetConfigs?: readonly Pick<
     RepositoryConfigV1,
@@ -154,6 +154,20 @@ export function protectedPathsFor(
     config.repository.owner === repository.owner &&
     config.repository.name === repository.name
   )?.protectedPaths ?? [];
+}
+
+/** The self model sees the template's configured paths. Owner landing has its own policy. */
+export function modelTargetConfigV1(
+  config: Pick<RepositoryConfigV1, "repository" | "protectedPaths">,
+  template: Pick<RepositoryConfigV1, "protectedPaths">,
+): Pick<RepositoryConfigV1, "repository" | "protectedPaths"> {
+  const { repository } = config;
+  return isPublicControllerNameV1(
+      repository.owner.toLowerCase(),
+      repository.name.toLowerCase(),
+    )
+    ? { repository, protectedPaths: template.protectedPaths }
+    : config;
 }
 
 /**

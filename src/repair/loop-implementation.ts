@@ -13,6 +13,7 @@ import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: implementation. */
 import type { GitSha } from "../contracts/brands.ts";
 import type { ModelRunRequestV1 } from "../contracts/ports.ts";
+import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
@@ -270,9 +271,7 @@ export async function prepareImplementationStart(
   // (generation 76 could not parse it): the attribution is re-derived from the
   // live check runs here, before anything is charged. Anything but a live
   // candidate-caused failure returns the head to its delivery gate.
-  let ciFinding:
-    | { severity: string; path: string | null; message: string }
-    | null = null;
+  let ciFinding: ModelCorrectionFindingV1 | null = null;
   const ciRouteOpen = ciCorrectionRouteOpen(deps);
   if (
     conflict === null &&

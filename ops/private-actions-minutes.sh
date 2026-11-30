@@ -13,6 +13,9 @@ number() {
 month=${1:-}
 [[ "$month" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-01$ ]] || unavailable "the UTC month is unreadable"
 used=0
+if [[ "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" =~ [^[:space:]] ]]; then
+  export -n SENTINEL_SUPERVISOR_APP_PRIVATE_KEY
+fi
 for workflow in supervisor.yml ci.yml agent-jobs.yml agent-jobs-cleanup.yml; do
   ids=$(gh api --paginate "repos/$GH_REPO/actions/workflows/$workflow/runs?created=%3E%3D$month&per_page=100" --jq '.workflow_runs[].id' 2>/dev/null) || unavailable "this month's $workflow runs are unreadable"
   for run in $ids; do
@@ -37,4 +40,19 @@ for workflow in private-daily.yml private-sync.yml; do
   number "$runs" "$workflow run count"
   used=$((used + runs))
 done
+if [[ "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" =~ [^[:space:]] ]]; then
+  gate_usage=$(SENTINEL_SUPERVISOR_APP_PRIVATE_KEY="${SENTINEL_SUPERVISOR_APP_PRIVATE_KEY:-}" \
+    deno run --frozen --no-prompt --allow-net=api.github.com \
+    --allow-env=GITHUB_REPOSITORY,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY \
+    ops/private-gate-minutes-main.ts "$month" 2>/dev/null) || gate_usage=
+  if [[ "$gate_usage" =~ ^(0|[1-9][0-9]*)\ (complete|partial)$ ]]; then
+    used=$((used + BASH_REMATCH[1]))
+    gate_status=${BASH_REMATCH[2]}
+  else
+    gate_status=partial
+  fi
+  if [[ "$gate_status" == partial ]]; then
+    printf '%s\n' 'gate monthly Actions minutes estimate is partial' >&2
+  fi
+fi
 printf '%s\n' "$used"

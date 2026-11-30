@@ -1367,7 +1367,7 @@ Deno.test("hosted workflow: forwards the configured model route and secret to ru
     ],
   );
 
-  // The Deno grant must permit exactly the names the step now binds.
+  // Strip the Bash line continuation before matching the Deno env grant.
   const grantPrefix = "          --allow-env=";
   const grantLine = step.split("\n").find((line) =>
     line.startsWith(grantPrefix)
@@ -1377,7 +1377,7 @@ Deno.test("hosted workflow: forwards the configured model route and secret to ru
     "the runtime --allow-env grant is missing",
   );
   const grantedEnv = new Set(
-    grantLine.slice(grantPrefix.length).trim().split(","),
+    grantLine.slice(grantPrefix.length).trim().replace(/\s*\\$/, "").split(","),
   );
   // Assignment lines only: the block header `env:` and any comment must not
   // be read as a granted variable name.

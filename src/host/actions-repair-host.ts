@@ -1,5 +1,8 @@
 /** Hosted actions-repair-host responsibility. */
-import { isPublicControllerScopeV1 } from "../contracts/hosted-controller-deployment.ts";
+import {
+  HOSTED_CONTROLLER_PROFILE,
+  isPublicControllerScopeV1,
+} from "../contracts/hosted-controller-deployment.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
 import { hostedOrdinaryAdmitted } from "../contracts/hosted-supervisor-verification.ts";
 import { DenoReplayRuntime, type ReplayRuntimeV1 } from "../replay/runtime.ts";
@@ -64,6 +67,7 @@ import {
   createHostedRepairStateStore,
   hostedCellState,
 } from "./hosted-repair-state.ts";
+import { modelTargetConfigV1 } from "./local-model.ts";
 import { GATEWAY_BASE_URL, resolveModelRoute } from "./model-route.ts";
 import {
   composeLocalGitHub,
@@ -115,6 +119,10 @@ import {
 } from "./hosted-app-principal.ts";
 import { createActionsTargetBindings } from "./actions-target-bindings.ts";
 import { createActionsTargetPreparation } from "./actions-target-preparation.ts";
+import {
+  createPrivateGateHostV1,
+  readPrivateGateHostSettingsV1,
+} from "./private-gate-host.ts";
 import { readHostedSelfDependencyPreparer } from "./hosted-self-dependencies.ts";
 import { createPassportDependencyPreparer } from "./passport-dependencies.ts";
 import {
@@ -551,6 +559,32 @@ export async function runActionsRepairHost(
   };
   const nativeReviewOwner = identity.job === "repair" &&
     execution.purpose === "ordinary";
+  const gateMode = nativeReviewOwner
+    ? "advance"
+    : identity.job === "matrix_plan" && execution.purpose === "ordinary"
+    ? "verify"
+    : null;
+  const privateGateHost = gateMode !== null
+    ? createPrivateGateHostV1({
+      ...readPrivateGateHostSettingsV1(HOSTED_CONTROLLER_PROFILE, readEnv),
+      mode: gateMode,
+      cooldownGate: gate,
+      clock,
+      pass: {
+        id: `${identity.runId}:${identity.runAttempt}`,
+        startedAt: runOrigin,
+      },
+      deadline,
+      http,
+      scratch,
+      trustedPath,
+      targetInstallationId,
+      stateRunner: new DenoGitRunner(
+        joinPath(scratch, "state-git-home"),
+        githubGitAuthEnv(githubToken),
+      ),
+    })
+    : undefined;
   // The SAME absolute run deadline captured before every setup step above is
   // handed to every target cycle unchanged; it is never recomputed.
   // The port is composed per target: the REST client, review service, trusted
@@ -626,6 +660,10 @@ export async function runActionsRepairHost(
     const port = scopeLocalRepairIssues(
       deps.composeGithub?.(config, production) ?? production,
     );
+    const privateGate = privateGateHost?.forTarget(config.repository, appToken);
+    if (privateGate !== undefined) {
+      Object.assign(port, { privateGate: privateGate.delivery });
+    }
     targetPorts.set(key, port);
     return port;
   };
@@ -643,7 +681,9 @@ export async function runActionsRepairHost(
     modelId: modelRoute.model,
     failoverModelId: modelRoute.failoverModel,
     localIteration: false,
-    targetConfigs,
+    targetConfigs: targetConfigs.map((config) =>
+      modelTargetConfigV1(config, templateConfig)
+    ),
     preparePassportDependencies: createPassportDependencyPreparer({
       scratch,
       trustedPath,
@@ -832,6 +872,7 @@ export async function runActionsRepairHost(
           modelStartsEnabled: startupReady && healthyOrdinaryExecution,
           externalImplementations: deps.job !== undefined,
           issueReviewFirst: true,
+          keepWithTrustedRepair: privateGateHost?.claimsTarget,
           // The legacy review class's cutoff, handed over by the launcher that
           // pinned it for exactly this runtime (`review-round-cap.ts`); a missing
           // or malformed value grants no legacy round (fails closed).

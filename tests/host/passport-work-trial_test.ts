@@ -2,6 +2,7 @@ import { INACTIVE_CI_MINUTES } from "../../src/budget/ci-minutes.ts";
 import assert from "node:assert/strict";
 import { selectTrustedTargetPolicyV1 } from "../../src/host/target-policy.ts";
 import { createLocalRepositoryConfig } from "../../src/host/local-config.ts";
+import { SENTINEL_AUTHORITY_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
 import { touchesProtected } from "../../src/repair/loop-records.ts";
 import {
   CI_FIX_EXHAUSTED_PREFIX,
@@ -95,8 +96,10 @@ Deno.test("Passport trial: trusted policy permits product repairs and keeps cred
     assert.equal(touchesProtected(policy.protectedPaths, path), true, path);
   }
   assert.deepEqual(
-    selectTrustedTargetPolicyV1(template, template.repository).protectedPaths,
-    template.protectedPaths,
+    new Set(
+      selectTrustedTargetPolicyV1(template, template.repository).protectedPaths,
+    ),
+    new Set(SENTINEL_AUTHORITY_PATHS),
   );
   assert.equal(
     touchesProtected(

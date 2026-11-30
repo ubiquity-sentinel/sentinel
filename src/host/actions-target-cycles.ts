@@ -177,6 +177,8 @@ export interface ActionsRepairHostResultV1 {
 /** The exact capability set one multi-target host pass runs on. */
 export interface ActionsTargetCyclesInputV1 {
   issueReviewFirst?: boolean;
+  /** Repository rows that need gate authority stay with the trusted lifecycle. */
+  keepWithTrustedRepair?: (repository: RepositoryIdentityV1) => boolean;
   clock: Clock;
   state: StateReadView & RepairStateWriter;
   /** Every committed, usable target configuration, in setting order. */

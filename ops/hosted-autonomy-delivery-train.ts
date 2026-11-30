@@ -481,6 +481,17 @@ class RepositoryTrain extends TrainRun {
     // first fresh merge without republishing or resetting the CI clock.
     return await mergeTrain(this, () => this.checkCi());
   }
+
+  async retireForPrivateGate(): Promise<Outcome> {
+    const train = this.ledger.train;
+    if (train === null) return "done";
+    // A pending merge may already have landed. Reuse its verification and
+    // booking before the member gate refuses any new merge for this target.
+    if (train.phase === "merging" && train.pendingMerge !== null) {
+      return await mergeTrain(this);
+    }
+    return await this.end("dissolved:private_gate_enrolled");
+  }
 }
 
 /**
@@ -510,6 +521,7 @@ export async function runDeliveryTrains(
       return { stop: input.defer(), held };
     }
     const scope = await context.scopeFor(group[0].repository);
+    const gateEnrolled = scope.surface?.privateGate !== undefined;
     let composer: DeliveryTrainComposerV1 | null = null;
     try {
       composer = deps.composerFor(group[0].repository);
@@ -543,9 +555,11 @@ export async function runDeliveryTrains(
         )
       ) held.add(record.id);
     }
-    const outcome = await run.advance(group);
+    const outcome = gateEnrolled
+      ? await run.retireForPrivateGate()
+      : await run.advance(group);
     const open = run.ledger.train;
-    if (open !== null) {
+    if (!gateEnrolled && open !== null) {
       for (const record of group) {
         if (held.has(record.id)) continue;
         held.add(record.id);

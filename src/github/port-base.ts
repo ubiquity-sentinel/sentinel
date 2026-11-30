@@ -13,6 +13,7 @@ import type {
 // port base.
 
 import type { GitSha } from "../contracts/brands.ts";
+import type { PrivateGateDeliveryPortV1 } from "../contracts/private-gate.ts";
 import type { ReviewNormalizationV1 } from "./review-normalize.ts";
 import type {
   AlreadySatisfiedClosureRequestV1,
@@ -63,6 +64,7 @@ import {
 } from "./port-contracts.ts";
 
 export abstract class GitHubPortBase {
+  readonly privateGate?: PrivateGateDeliveryPortV1;
   readonly existingPrTakeover?: ExistingPrTakeoverPort;
   readonly nativeQueue?: NativeQueueGuardV1;
   protected readonly selfMergeEnabled: boolean;
@@ -90,6 +92,7 @@ export abstract class GitHubPortBase {
   protected readonly deliveryPolicies: Readonly<Record<string, unknown>>;
 
   constructor(options: GitHubPortOptionsV1) {
+    this.privateGate = options.privateGate;
     this.deliveryPolicies = options.deliveryPolicies ??
       TARGET_DELIVERY_POLICIES;
     this.nativeQueue = options.nativeQueue;

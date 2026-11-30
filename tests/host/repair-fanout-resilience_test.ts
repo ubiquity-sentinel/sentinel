@@ -12,7 +12,10 @@
  */
 import assert from "node:assert/strict";
 import { parseRepairCellRefusalV1 } from "../../src/contracts/repair-delta.ts";
-import type { ActionsTargetCyclesInputV1 } from "../../src/host/actions.ts";
+import {
+  type ActionsTargetCyclesInputV1,
+  runActionsTargetCycles,
+} from "../../src/host/actions.ts";
 import { isRepairCellMarker } from "../../src/host/hosted-runtime-repair-cell.ts";
 import { scanChildStatusRecords } from "../../src/host/hosted-runtime-status.ts";
 import {
@@ -21,6 +24,7 @@ import {
   REPAIR_FANOUT_DELEGATION_KIND,
   runRepairCellTargetCycles,
 } from "../../src/host/repair-fanout-host.ts";
+import { repairFanoutPlanDigestV1 } from "../../src/repair/repair-fanout-plan.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import { STEP_LINE_KIND } from "../../src/repair/step-line.ts";
 import { SHA1, SHA2, T0 } from "../state/helpers.ts";
@@ -108,6 +112,62 @@ Deno.test("fan-out resilience: the serial job reads its delegation without a mat
       "issue-alpha-0",
       "issue-beta-100",
     ]);
+  });
+});
+
+Deno.test("fan-out retains private gate delivery waits with the trusted aggregate and still delegates peers", async () => {
+  const waiting = { reason: "ci_pending", since: T0 - 20_000, until: T0 - 1 };
+  const owned = [
+    reviewing(REPOS[0], 0, { nextStep: "delivery", wait: waiting }),
+    reviewing(REPOS[1], 100, { nextStep: "delivery", wait: waiting }),
+  ];
+  const peer = reviewing(REPOS[2], 200);
+  const rig = makeRig([...owned, peer]);
+  const keepWithTrustedRepair = ({ name }: typeof REPOS[number]) =>
+    name === REPOS[0].name || name === REPOS[1].name;
+  await inTemp(async (work) => {
+    const artifactRoot = work + "/.sentinel-matrix";
+    const base = {
+      state: rig.state,
+      configs: rig.configs,
+      run: RUN,
+      artifactRoot,
+      output: work + "/output",
+    };
+    const plan = await publishRepairFanoutOrNone({
+      ...base,
+      keepWithTrustedRepair,
+    });
+    assert.deepEqual(plan?.cells.flatMap(({ records }) => records), [peer.id]);
+    // Keep the consumer safe if a valid plan was made before enrollment was visible.
+    const oldPlan = await publishRepairFanoutOrNone(base);
+    assert(oldPlan);
+    assert.equal(oldPlan.cells.length, 3);
+    const digest = await repairFanoutPlanDigestV1(oldPlan);
+    const carrier = { planDigest: D, repairPlanDigest: digest };
+    const input = hostInput(rig, artifactRoot);
+    assert.deepEqual(
+      [...(await delegatedRecordsOfRun(input, carrier))!].sort(),
+      [...owned.map(({ id }) => id), peer.id].sort(),
+    );
+    const excludeRecords = await delegatedRecordsOfRun({
+      ...input,
+      keepWithTrustedRepair,
+    }, carrier);
+    assert.deepEqual([...excludeRecords!], [peer.id]);
+    const serial = await captured(() =>
+      runActionsTargetCycles({ ...input, excludeRecords })
+    );
+    const stepped = new Set(
+      serial.lines.filter(({ kind }) => kind === STEP_LINE_KIND).map((
+        { recordId },
+      ) => recordId),
+    );
+    assert.deepEqual(
+      stepped,
+      new Set(owned.map(({ id }) => id)),
+      JSON.stringify(serial.value),
+    );
   });
 });
 

@@ -221,6 +221,10 @@ export async function spentOnMovedBase(
   record: WorkRecordV1,
   observedBase: GitSha,
 ): Promise<StepResultV1 | null> {
+  // An enrolled successor needs its own review and a new gate on the new base.
+  if (deps.github.privateGate !== undefined) {
+    return deliveryQueueDeferral(deps, context, record, observedBase);
+  }
   const head = record.target.head;
   if (head === null) return null;
   const cooling = await checkGithubCooldown(
@@ -481,6 +485,7 @@ export async function executeCarriedDelivery(
   context: LoopContextV1,
   record: WorkRecordV1,
 ): Promise<StepResultV1 | null> {
+  if (deps.github.privateGate !== undefined) return null;
   const queueGuard = await guardQueueOperation(deps, context, record, "resume");
   if (queueGuard !== null) return queueGuard;
   const { pr, head } = record.target;

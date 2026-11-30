@@ -130,11 +130,19 @@ export const A = {
     "src/repair/loop-merge.ts",
     `const semanticDetail = taskAcceptanceRefusal(completed, record, mergeTask);
   if (semanticDetail !== null) {
-    return rowStateError(
-      semanticDetail,
-      "review_first_review_authorization",
-      record.id,
-    );
+    return refuseReview(semanticDetail);
+  }`,
+  ),
+  poisonDisposition: anchor(
+    "p.poisonDisposition",
+    "src/repair/loop-merge.ts",
+    `const refuseReview = (detail: string): StepResultV1 =>
+    privateGate === undefined
+      ? rowStateError(detail, "review_first_review_authorization", record.id)
+      : { kind: "deferred", detail };
+  const completed = await currentMergeReviewReceipt(context.snapshot, record);
+  if (config === null || completed === null) {
+    return refuseReview(MERGE_WITHOUT_REVIEW_DETAIL);
   }`,
   ),
   vpsWait: anchor(

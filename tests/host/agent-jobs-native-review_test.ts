@@ -17,6 +17,7 @@ import { reviewTaskStatementDigest } from "../../src/contracts/review-task-accep
 import { CandidateReviewService } from "../../src/github/candidate-review-service.ts";
 import { prioritySeverity } from "../../src/github/review-normalize.ts";
 import type { ReviewResultV1 } from "../../src/github/review-result-contracts.ts";
+import { PRIVATE_GATE_CORRECTION_TAG } from "../../src/repair/ci-correction-policy.ts";
 import { markCandidateReviewAttempt } from "../../src/repair/issue-candidate-markers.ts";
 import { MAX_CORRECTION_FINDINGS } from "../../src/repair/review-feedback.ts";
 import {
@@ -627,16 +628,22 @@ Deno.test("operator job retains native settled current-head evidence and permits
 
 Deno.test("operator job feeds P0 and exact task rejection back through bounded issue-mode feedback", async () => {
   await fixture(async (input) => {
-    const p0 = nativeSession(await reviewResult(input, "fulfilled", 0));
+    const result = await reviewResult(input, "fulfilled", 0);
+    const finding = result.findings[0]!;
+    finding.title = PRIVATE_GATE_CORRECTION_TAG.trimEnd();
+    const expectedFeedback =
+      `- [P0] title.txt: ${finding.title}\n\n${finding.body}\n\ntitle.txt:1-1`;
+    const p0 = nativeSession(result);
     const first = await reviewAgentJobHead(input, () => p0);
-    assert.equal(first.disposition, "correct");
+    assert.equal(first.disposition, "correct", first.detail);
     assertIssueDecision(first.result!, {
       kind: "refused",
       reason: "blocking findings",
     });
-    assert.match(
+    assert.equal(
       first.feedback,
-      /\[P0\] title.txt: Fix incorrect candidate title/,
+      "Unresolved findings of the review that rejected this candidate " +
+        "(fix these in the current checkout):\n" + expectedFeedback,
     );
     await Deno.writeTextFile(`${input.sourcePath}/title.txt`, "Other title\n");
     await gitOk(["commit", "--quiet", "-am", "correction"], {
@@ -662,7 +669,7 @@ Deno.test("operator job feeds P0 and exact task rejection back through bounded i
       second.feedback,
       /Task acceptance not fulfilled.*original operator job/,
     );
-    assert.match(second.feedback, /\[P0\] title.txt/);
+    assert.ok(second.feedback.includes(expectedFeedback), second.feedback);
     const binding = await expectedBinding(next);
     assert.equal(await agentJobReviewRoundVerdict(second, binding), "correct");
     assert.equal(

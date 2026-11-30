@@ -1,0 +1,605 @@
+import assert from "node:assert/strict";
+import type { GitSha } from "../../src/contracts/brands.ts";
+import { HOSTED_CONTROLLER_PROFILES } from "../../src/contracts/hosted-controller-deployment.ts";
+import { readEnrolledPrivateGateMinutes } from "../../ops/private-gate-minutes-main.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
+import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
+import { T0, workRecord } from "../state/helpers.ts";
+import {
+  readFinalizedPrivateGateMinutes,
+  verifyPrivateGateLanding,
+} from "../../ops/private-gate-minutes-finalize.ts";
+import {
+  type PrivateGateReceiptV1,
+  privateGateRef,
+  type PrivateGateStateV1,
+} from "../../src/contracts/private-gate.ts";
+import {
+  type PrivateGateMinutesScopeV1,
+  readPrivateGateMonthMinutes,
+} from "../../ops/private-gate-minutes.ts";
+import {
+  emitPrivateGateMinutesSummary,
+  readPrivateGateCycleMinutes,
+  renderPrivateGateMinutesSummary,
+} from "../../ops/private-gate-minutes-summary.ts";
+
+const GATE = { id: 981, fullName: "example/gate" };
+const TARGET = { id: 982, fullName: "example/target" };
+const HEAD = "a".repeat(40) as GitSha;
+const WORKFLOW = ".github/workflows/validate.yml";
+const STARTED = "2026-11-02T00:00:00Z";
+
+function run(id: number, attempts = 1, extra: Record<string, unknown> = {}) {
+  return {
+    id,
+    run_number: id,
+    run_attempt: attempts,
+    head_sha: HEAD,
+    status: "completed",
+    repository: {
+      id: GATE.id,
+      private: true,
+      full_name: GATE.fullName,
+    },
+    ...extra,
+  };
+}
+
+function job(
+  runId: number,
+  attempt: number,
+  id: number,
+  seconds: number,
+  extras: Record<string, unknown> = {},
+) {
+  return {
+    id,
+    run_id: runId,
+    run_attempt: attempt,
+    head_sha: HEAD,
+    status: "completed",
+    conclusion: "success",
+    started_at: STARTED,
+    completed_at: new Date(Date.parse(STARTED) + seconds * 1000).toISOString(),
+    labels: ["ubuntu-latest"],
+    runner_id: 14,
+    steps: [],
+    ...extras,
+  };
+}
+
+function fixture(data: Record<string, unknown[]>) {
+  const reads: string[] = [];
+  const scope: PrivateGateMinutesScopeV1 = {
+    pages(path, key, query) {
+      const resource = query?.branch === undefined ? path : query.branch;
+      const read = resource + (query?.created ?? "");
+      reads.push(read);
+      assert.equal(key, path.includes("/jobs") ? "jobs" : "workflow_runs");
+      if (query?.branch !== undefined) {
+        assert.equal(path, "/actions/workflows/83/runs");
+        assert.equal(query.event, "workflow_dispatch");
+      }
+      assert.ok(Object.hasOwn(data, read), `unexpected read ${read}`);
+      return Promise.resolve(data[read]);
+    },
+  };
+  const open = (address: { fullName: string; id: number }) => {
+    assert.deepEqual(address, GATE);
+    reads.push("repo");
+    return Promise.resolve(scope);
+  };
+  return { open, reads };
+}
+
+Deno.test("private gate month counts completed jobs from all attempts and all runs in each enrolled repo once", async () => {
+  const { open, reads } = fixture({
+    "/actions/runs>=2026-11-01": [
+      run(91, 2),
+      run(92),
+      run(93, 1, { event: "push" }),
+      run(94, 1, { status: "in_progress" }),
+    ],
+    "/actions/runs/91/attempts/1/jobs": [
+      job(91, 1, 1, 61),
+      job(91, 1, 2, 60, { labels: ["windows-latest"] }),
+      job(91, 1, 3, 1, { runner_id: 0, conclusion: "failure" }),
+    ],
+    "/actions/runs/91/attempts/2/jobs": [
+      job(91, 2, 4, 1, { labels: ["macos-latest"] }),
+      job(91, 2, 5, 0, { conclusion: "skipped", runner_id: null }),
+    ],
+    "/actions/runs/92/attempts/1/jobs": [
+      job(92, 1, 6, 121, { conclusion: "cancelled" }),
+    ],
+    "/actions/runs/93/attempts/1/jobs": [job(93, 1, 7, 60)],
+    "/actions/runs/94/attempts/1/jobs": [
+      job(94, 1, 8, 121, { status: "in_progress", completed_at: null }),
+      job(94, 1, 9, 60),
+    ],
+  });
+  const unboundGate = { id: 983, fullName: "example/unbound" };
+  assert.deepEqual(
+    await readPrivateGateMonthMinutes(
+      "2026-11-01",
+      [unboundGate, GATE, GATE],
+      (repository) =>
+        repository === unboundGate
+          ? Promise.reject(new Error("unbound installation"))
+          : open(repository),
+    ),
+    { minutes: 2 + 2 + 10 + 3 + 1 + 1, unavailableRepositories: 1 },
+  );
+  assert.deepEqual(reads, [
+    "repo",
+    "/actions/runs>=2026-11-01",
+    "/actions/runs/91/attempts/1/jobs",
+    "/actions/runs/91/attempts/2/jobs",
+    "/actions/runs/92/attempts/1/jobs",
+    "/actions/runs/93/attempts/1/jobs",
+    "/actions/runs/94/attempts/1/jobs",
+  ]);
+});
+
+Deno.test("private gate month leaves unenrolled usage empty and identifies an unreadable repository", async () => {
+  const { open, reads } = fixture({});
+  assert.deepEqual(await readPrivateGateMonthMinutes("2026-11-01", [], open), {
+    minutes: 0,
+    unavailableRepositories: 0,
+  });
+  assert.deepEqual(reads, []);
+  for (
+    const badJobs of [
+      [job(92, 1, 1, 10)],
+      [job(91, 1, 1, 10, { run_attempt: 2 })],
+      [job(91, 1, 1, 10), job(91, 1, 1, 10)],
+      [job(91, 1, 1, 10, { labels: ["other-runner"] })],
+      [job(91, 1, 1, 10, { completed_at: "2020-01-01" })],
+    ]
+  ) {
+    const { open } = fixture({
+      "/actions/runs>=2026-11-01": [run(91)],
+      "/actions/runs/91/attempts/1/jobs": badJobs,
+    });
+    assert.deepEqual(
+      await readPrivateGateMonthMinutes("2026-11-01", [GATE], open),
+      { minutes: 0, unavailableRepositories: 1 },
+    );
+  }
+});
+
+Deno.test("private gate usage skips the credentials and network on both profiles with no enrollment", async () => {
+  const unavailable = () => assert.fail("read a private credential");
+  for (const profile of HOSTED_CONTROLLER_PROFILES) {
+    for (const raw of [undefined, "", "  "]) {
+      assert.deepEqual(
+        await readEnrolledPrivateGateMinutes(
+          profile,
+          raw,
+          unavailable,
+          "2026-11-01",
+        ),
+        { minutes: 0, partial: false },
+      );
+    }
+    if (profile.role === "public") {
+      await assert.rejects(
+        readEnrolledPrivateGateMinutes(
+          profile,
+          "read prohibited",
+          unavailable,
+          "2026-11-01",
+        ),
+        /public controller refused private gate enrollment/,
+      );
+    }
+  }
+});
+
+function state(
+  workId: string,
+  keyCharacter: string,
+  canonicalId: number | null,
+  outcome: PrivateGateReceiptV1["outcome"],
+  duplicates: readonly number[] = [],
+): PrivateGateStateV1 {
+  const key = keyCharacter.repeat(64);
+  const request: PrivateGateStateV1["request"] = {
+    version: 1,
+    key,
+    ref: privateGateRef(key),
+    commit: HEAD,
+    binding: {
+      workId,
+      pullNumber: 2,
+      issueNumber: 1,
+      taskDigest: "b".repeat(64),
+      base: "c".repeat(40) as GitSha,
+      head: "d".repeat(40) as GitSha,
+      baseRef: "main",
+      headRef: "repair/fixture",
+      target: TARGET,
+      gate: GATE,
+      workflowId: 83,
+      workflowPath: WORKFLOW,
+      workflowBlob: "e".repeat(40) as GitSha,
+      event: "workflow_dispatch",
+      expectedJobs: ["test"],
+      tree: "f".repeat(40) as GitSha,
+    },
+  };
+  const canonical = canonicalId === null ? null : {
+    id: canonicalId,
+    attempt: 1,
+    runNumber: canonicalId,
+  };
+  return {
+    version: 1,
+    request,
+    requestedAt: 1,
+    sends: [{ passId: "fixture", at: 1, runId: canonicalId }],
+    canonical,
+    duplicates,
+    receipt: canonical === null ? null : {
+      version: 1,
+      request,
+      run: canonical,
+      outcome,
+      jobs: [{
+        id: canonical.id,
+        name: "test",
+        runnerId: 14,
+        conclusion: outcome === "passed" ? "success" : "failure",
+      }],
+      url: `https://github.com/${GATE.fullName}/actions/runs/${canonical.id}`,
+    },
+    commentId: canonical !== null && outcome === "passed" ? 18 : null,
+  };
+}
+
+function gateRun(state: PrivateGateStateV1, id: number, attempts = 1) {
+  return run(id, attempts, {
+    path: WORKFLOW,
+    head_branch: state.request.ref,
+    workflow_id: 83,
+    event: "workflow_dispatch",
+  });
+}
+
+Deno.test("private gate cycle counts a delivered repair once with the cost of correction, refresh and duplicate dispatches", async () => {
+  const red = state("repair-a", "1", 90, "failed");
+  const moved = state("repair-a", "2", null, "failed");
+  const passed = state("repair-a", "3", 95, "passed", [96]);
+  const undelivered = state("repair-b", "4", 97, "failed", [98]);
+  const delivered = {
+    receipt: passed.receipt!,
+    readRequests: () => Promise.resolve([red, moved, passed, passed]),
+  };
+  const { open, reads } = fixture({
+    [red.request.ref]: [gateRun(red, 90)],
+    [moved.request.ref]: [gateRun(moved, 94), gateRun(moved, 93)],
+    [passed.request.ref]: [gateRun(passed, 95, 2), gateRun(passed, 96)],
+    [undelivered.request.ref]: [
+      gateRun(undelivered, 97),
+      gateRun(undelivered, 98),
+    ],
+    "/actions/runs/90/attempts/1/jobs": [
+      job(90, 1, 1, 61, { conclusion: "failure" }),
+    ],
+    "/actions/runs/93/attempts/1/jobs": [job(93, 1, 2, 60)],
+    "/actions/runs/94/attempts/1/jobs": [job(94, 1, 3, 120)],
+    "/actions/runs/95/attempts/1/jobs": [job(95, 1, 4, 60)],
+    "/actions/runs/95/attempts/2/jobs": [job(95, 2, 5, 61)],
+    "/actions/runs/96/attempts/1/jobs": [job(96, 1, 6, 180)],
+    "/actions/runs/97/attempts/1/jobs": [job(97, 1, 7, 600)],
+    "/actions/runs/98/attempts/1/jobs": [job(98, 1, 8, 240)],
+  });
+  const summary = await readPrivateGateCycleMinutes({
+    delivered: [delivered, delivered],
+    observedRequests: [passed, undelivered],
+    open,
+  });
+  assert.deepEqual(summary, {
+    deliveredRepairs: 1,
+    measuredRepairs: 1,
+    deliveredMinutes: 11,
+    duplicateMinutes: 9,
+    duplicateRuns: 3,
+    incompleteRequests: 0,
+  });
+  assert.equal(reads.filter((item) => item === "repo").length, 1);
+  assert.equal(reads.filter((item) => item === passed.request.ref).length, 1);
+  const report = renderPrivateGateMinutesSummary(summary);
+  assert.match(report, /\| 1 \| 11 \| 11\.00 \| 3 \| 9 \|/);
+  assert.doesNotMatch(report, /example\/gate|repair-a|workflow id/);
+});
+
+Deno.test("private gate cycle holds the ratio when a known duplicate is pending or missing", async () => {
+  const passed = state("repair-a", "3", 10, "passed", [11, 12]);
+  const wrongCommit = "b".repeat(40) as GitSha;
+  const { open } = fixture({
+    [passed.request.ref]: [
+      gateRun(passed, 10),
+      { ...gateRun(passed, 11), status: "in_progress" },
+      { ...gateRun(passed, 13), path: ".github/workflows/unrelated.yml" },
+      { ...gateRun(passed, 14), head_sha: wrongCommit },
+    ],
+    "/actions/runs/10/attempts/1/jobs": [job(10, 1, 1, 121)],
+    "/actions/runs/11/attempts/1/jobs": [
+      job(11, 1, 2, 60),
+      job(11, 1, 3, 121, { status: "in_progress", completed_at: null }),
+    ],
+    "/actions/runs/14/attempts/1/jobs": [
+      job(14, 1, 4, 60, { head_sha: wrongCommit }),
+    ],
+  });
+  const summary = await readPrivateGateCycleMinutes({
+    delivered: [{
+      receipt: passed.receipt!,
+      readRequests: () => Promise.resolve([passed]),
+    }],
+    open,
+  });
+  assert.deepEqual(summary, {
+    deliveredRepairs: 1,
+    measuredRepairs: 0,
+    deliveredMinutes: 5,
+    duplicateMinutes: 2,
+    duplicateRuns: 2,
+    incompleteRequests: 1,
+  });
+  assert.match(
+    renderPrivateGateMinutesSummary(summary),
+    /\| 1 \| at least 5 \| unavailable \| at least 2 \| at least 2 \|/,
+  );
+});
+
+Deno.test("private gate cycle does not create a delivery from a failed gate or read without a summary destination", async () => {
+  const failed = state("repair-b", "4", 12, "failed");
+  const { open, reads } = fixture({});
+  let historyReads = 0;
+  await emitPrivateGateMinutesSummary({
+    delivered: [{
+      receipt: failed.receipt!,
+      readRequests: () => {
+        historyReads++;
+        return Promise.resolve([failed]);
+      },
+    }],
+    observedRequests: [failed],
+    open,
+    appendFile: () => Promise.reject(new Error("unexpected append")),
+  });
+  const noDelivery = await readPrivateGateCycleMinutes({
+    delivered: [{
+      receipt: failed.receipt!,
+      readRequests: () => {
+        historyReads++;
+        return Promise.resolve([failed]);
+      },
+    }],
+    open,
+  });
+  assert.equal(historyReads, 0);
+  assert.deepEqual(reads, []);
+  assert.match(
+    renderPrivateGateMinutesSummary(noDelivery),
+    /\| 0 \| 0 \| unavailable \| 0 \| 0 \|/,
+  );
+});
+
+function repairedWork(gate: PrivateGateStateV1, nextStep: "delivery" | "done") {
+  const binding = gate.request.binding;
+  return workRecord(binding.workId, {
+    source: { kind: "issue", id: String(binding.issueNumber), revision: HEAD },
+    repository: { owner: "example", name: "target", installationId: 14 },
+    related: { incidentId: null, issueNumber: binding.issueNumber },
+    target: {
+      base: binding.base,
+      head: binding.head,
+      branch: binding.headRef,
+      checkpoint: null,
+      pr: binding.pullNumber,
+    },
+    nextStep,
+    updatedAt: nextStep === "done" ? T0 + 1 : T0,
+  });
+}
+
+function repairSnapshot(
+  sequence: number,
+  work: RepairStateSnapshotV1["work"],
+): RepairStateSnapshotV1 {
+  return {
+    version: "v1",
+    kind: "repair_state_snapshot",
+    sequence,
+    stateHead: HEAD,
+    updatedAt: T0 + sequence,
+    incidents: [],
+    evidence: [],
+    work,
+    reservations: [],
+    reviews: [],
+    replays: [],
+    releaseRequests: [],
+    githubCooldowns: [],
+    attemptMemory: [],
+    lessons: [],
+  };
+}
+
+Deno.test("private gate finalizer counts only newly completed, authenticated App landings", async () => {
+  const passed = state("repair-a", "3", 95, "passed", [96]);
+  const earlier = state("repair-a", "2", 93, "failed");
+  const doneEarlier = state("repair-b", "4", 97, "passed");
+  const human = state("repair-c", "5", 99, "passed");
+  const pending = state("repair-d", "6", 100, "failed", [101]);
+  const unposted = {
+    ...state("repair-unposted", "9", 104, "passed"),
+    commentId: null,
+  };
+  const ambiguous = state("repair-e", "7", 102, "passed");
+  const unknown = state("repair-f", "8", 103, "passed");
+  const start = "1".repeat(40) as GitSha;
+  const end = "2".repeat(40) as GitSha;
+  const readIds: string[] = [];
+  const before = repairSnapshot(7, [
+    repairedWork(passed, "delivery"),
+    repairedWork(doneEarlier, "done"),
+    repairedWork(human, "delivery"),
+    repairedWork(ambiguous, "delivery"),
+    repairedWork(unposted, "delivery"),
+    repairedWork(unknown, "delivery"),
+  ]);
+  const now = repairSnapshot(8, [
+    repairedWork(passed, "done"),
+    repairedWork(doneEarlier, "done"),
+    repairedWork(human, "done"),
+    repairedWork(pending, "delivery"),
+    repairedWork(ambiguous, "done"),
+    repairedWork(unposted, "done"),
+    repairedWork(unknown, "done"),
+  ]);
+  const enrollment = {
+    target: TARGET,
+    gate: GATE,
+    workflowPath: WORKFLOW,
+    workflowBlob: HEAD,
+    event: "workflow_dispatch" as const,
+    dispatchCoversPullRequest: true,
+    exclusiveBaseWriterWindow: true,
+  };
+  const result = await readFinalizedPrivateGateMinutes({
+    startHead: start,
+    state: {
+      readRepair: () =>
+        Promise.resolve(
+          portOk({ status: "found", head: end, snapshot: now, ref: null }),
+        ),
+      readRepairAt: ({ commit, expectedHead }) => {
+        assert.equal(commit, start);
+        assert.equal(expectedHead, end);
+        return Promise.resolve(
+          portOk({ status: "found", head: start, snapshot: before, ref: null }),
+        );
+      },
+    },
+    enrollments: [enrollment],
+    listForRepair: (targetId, workId) => {
+      assert.equal(targetId, TARGET.id);
+      readIds.push(workId);
+      if (workId === passed.request.binding.workId) {
+        return Promise.resolve(portOk([earlier, passed]));
+      }
+      if (workId === unknown.request.binding.workId) {
+        return Promise.resolve(portError("unavailable", "restricted"));
+      }
+      const row = [human, pending, ambiguous, unposted].find((item) =>
+        item.request.binding.workId === workId
+      );
+      assert.ok(row);
+      return Promise.resolve(portOk([row]));
+    },
+    verifyLanding: (receipt) => {
+      assert.notEqual(receipt, unposted.receipt);
+      return receipt.run.id === ambiguous.canonical?.id
+        ? Promise.reject(new Error("restricted"))
+        : Promise.resolve(receipt === passed.receipt);
+    },
+  });
+  assert.deepEqual(readIds, [
+    "repair-a",
+    "repair-c",
+    "repair-d",
+    "repair-e",
+    "repair-unposted",
+    "repair-f",
+  ]);
+  assert.equal(result.incompleteDeliveries, true);
+  assert.equal(result.incompleteRequests, true);
+  assert.deepEqual(result.delivered.map(({ receipt }) => receipt), [
+    passed.receipt,
+  ]);
+  assert.equal(result.delivered.length, 1);
+  assert.deepEqual(await result.delivered[0].readRequests(), [earlier, passed]);
+  assert.deepEqual(result.observedRequests, [
+    earlier,
+    passed,
+    human,
+    pending,
+    ambiguous,
+    unposted,
+  ]);
+});
+
+Deno.test("private gate landing binds the App, PR refs and exact landed commit", async () => {
+  const stateRow = state("repair-a", "3", 95, "passed");
+  const receipt = stateRow.receipt!;
+  const binding = stateRow.request.binding;
+  const landed = "7".repeat(40) as GitSha;
+  const repo = { id: TARGET.id, full_name: TARGET.fullName, private: true };
+  const pull = {
+    number: binding.pullNumber,
+    merged: true,
+    merged_by: { login: "ubiquity-sentinel[bot]" },
+    head: { sha: binding.head, ref: binding.headRef, repo },
+    base: { ref: binding.baseRef, repo },
+    merge_commit_sha: landed,
+  };
+  const commit = {
+    sha: landed,
+    parents: [{ sha: binding.base }, { sha: binding.head }],
+    tree: { sha: binding.tree },
+  };
+  const check = async (pullData: unknown, commitData: unknown) =>
+    await verifyPrivateGateLanding(
+      (repository) => {
+        assert.deepEqual(repository, TARGET);
+        return Promise.resolve({
+          json: (path: string) =>
+            Promise.resolve(
+              path === `/pulls/${binding.pullNumber}`
+                ? pullData
+                : path === `/git/commits/${landed}`
+                ? commitData
+                : assert.fail(`unexpected read ${path}`),
+            ),
+        });
+      },
+      receipt,
+    );
+  assert.equal(await check(pull, commit), true);
+  assert.equal(
+    await check(pull, { ...commit, parents: [commit.parents[0]] }),
+    true,
+  );
+  assert.equal(await check({ ...pull, merged: false }, commit), false);
+  assert.equal(
+    await check({ ...pull, merged_by: { login: "human" } }, commit),
+    false,
+  );
+  assert.equal(
+    await check(pull, { ...commit, parents: [...commit.parents].reverse() }),
+    false,
+  );
+  assert.equal(await check(pull, { ...commit, tree: { sha: HEAD } }), false);
+});
+
+Deno.test("private gate finalizer does no state, journal or landing reads without enrollment", async () => {
+  const unavailable = () => assert.fail("read without enrollment");
+  const result = await readFinalizedPrivateGateMinutes({
+    startHead: HEAD,
+    state: { readRepair: unavailable, readRepairAt: unavailable },
+    enrollments: [],
+    listForRepair: unavailable,
+    verifyLanding: unavailable,
+  });
+  assert.deepEqual(result, {
+    delivered: [],
+    observedRequests: [],
+    incompleteDeliveries: false,
+    incompleteRequests: false,
+  });
+});

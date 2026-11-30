@@ -53,6 +53,7 @@ import {
   SELF_IMPROVE_ENV,
 } from "./throughput-watchdog-finalize.ts";
 import { createHostedAutonomyRequest } from "../../ops/hosted-autonomy-github-listing.ts";
+import { emitHostedPrivateGateMinutes } from "../../ops/private-gate-minutes-finalize-host.ts";
 import { createHostedWatchdogIssues } from "../../ops/hosted-autonomy-watchdog-issues.ts";
 import { createHostedUpkeepIssues } from "../../ops/hosted-autonomy-upkeep-issues.ts";
 import { GitThroughputMetricsStore } from "../state/throughput-metrics-store.ts";
@@ -505,10 +506,11 @@ export async function main(): Promise<void> {
   await ensurePrivateDir(gitHome);
   // Release state lives in the self repository after the org migration; the
   // target-token scope intentionally excludes that repository.
+  const stateRunner = new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken));
   const state = createReleaseStateStore({
     scratchDir: scratch,
     remoteUrl: REMOTE_URL,
-    runner: new DenoGitRunner(gitHome, githubGitAuthEnv(selfToken)),
+    runner: stateRunner,
   });
   const clock = new SystemClock();
   await ensureHostedReleaseState(state, clock.now());
@@ -566,6 +568,9 @@ export async function main(): Promise<void> {
       }),
     };
   }
+  const runSummary = job === "finalize"
+    ? { stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV) }
+    : undefined;
   const result = await runHostedSupervisorHost({
     env,
     sourceDir,
@@ -575,9 +580,7 @@ export async function main(): Promise<void> {
     process,
     writeOutput,
     ownerStartupRecoveryOnly: Deno.args[0] === "--owner-startup-recovery-only",
-    runSummary: job === "finalize"
-      ? { stepSummaryPath: Deno.env.get(STEP_SUMMARY_ENV) }
-      : undefined,
+    runSummary,
     throughputMetrics,
     upkeepDeferral,
     throughputWatchdog,
@@ -591,6 +594,25 @@ export async function main(): Promise<void> {
       identity,
     }),
   });
+  if (job === "finalize" && HOSTED_CONTROLLER_PROFILE.privateGate) {
+    await emitHostedPrivateGateMinutes({
+      env: (name) => {
+        try {
+          return Deno.env.get(name);
+        } catch {
+          return undefined;
+        }
+      },
+      stepSummaryPath: runSummary?.stepSummaryPath,
+      targetToken: appToken,
+      state,
+      gateStore: {
+        scratchDir: joinPath(sentinelDir, "private-gate-minutes"),
+        remoteUrl: REMOTE_URL,
+        runner: stateRunner,
+      },
+    }).catch(() => undefined);
+  }
   // Bounded trusted result only; no raw error or credential is ever logged.
   console.log(JSON.stringify({
     job: result.job,

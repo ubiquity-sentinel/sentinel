@@ -150,6 +150,14 @@ export interface HostedDeliveryCheckV1 {
 }
 
 export interface HostedAutonomyGitHubV1 {
+  /** Trusted capabilities installed only on an enrolled private target. */
+  privateGate?:
+    import("../src/contracts/private-gate.ts").PrivateGateDeliveryPortV1;
+  privateGateChecks?(
+    head: GitSha,
+  ): Promise<
+    readonly import("../src/contracts/ports.ts").GitHubCheckV1[] | null
+  >;
   /**
    * Post-merge delivery read (sentinel #337): every check run and commit
    * status on exactly `commit`, read from complete listings bound to that

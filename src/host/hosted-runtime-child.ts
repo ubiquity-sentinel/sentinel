@@ -2,6 +2,10 @@
 import { isGitSha } from "../contracts/brands.ts";
 import type { GitSha } from "../contracts/brands.ts";
 import {
+  HOSTED_CONTROLLER_PROFILE,
+  PRIVATE_GATE_ENROLLMENT_VARIABLE,
+} from "../contracts/hosted-controller-deployment.ts";
+import {
   HOSTED_SUPERVISOR_REF,
   HOSTED_SUPERVISOR_REPOSITORY,
 } from "../contracts/hosted-supervisor.ts";
@@ -19,6 +23,7 @@ import {
 } from "./hosted-runtime-identity.ts";
 import type { HostedRuntimeIdentityV1 } from "./hosted-runtime-identity.ts";
 import { LEGACY_REVIEW_CUTOFF_ENV } from "./legacy-review-cutoff-env.ts";
+import { PRIVATE_GATE_TOKEN_FILE_ENV } from "./private-gate-token.ts";
 import {
   HOSTED_APP_GRANT_MAX_BYTES,
   HOSTED_APP_MINT_GRANT_ENV,
@@ -150,6 +155,26 @@ export function buildChildEnvironment(
     const output = env.GITHUB_OUTPUT;
     if (!isNonEmptyText(output)) throw new Error(HOSTED_RUNTIME_STATIC_ENV);
     child.GITHUB_OUTPUT = output;
+  }
+  if (
+    (identity.job === "repair" || identity.job === "matrix_plan") &&
+    Object.hasOwn(env, PRIVATE_GATE_ENROLLMENT_VARIABLE)
+  ) {
+    const enrollment = env[PRIVATE_GATE_ENROLLMENT_VARIABLE];
+    if (isNonEmptyText(enrollment)) {
+      child[PRIVATE_GATE_ENROLLMENT_VARIABLE] =
+        HOSTED_CONTROLLER_PROFILE.privateGate ? enrollment : "present";
+    }
+  }
+  if (
+    HOSTED_CONTROLLER_PROFILE.privateGate &&
+    child[PRIVATE_GATE_ENROLLMENT_VARIABLE] !== undefined &&
+    Object.hasOwn(env, PRIVATE_GATE_TOKEN_FILE_ENV)
+  ) {
+    const gateTokenFile = env[PRIVATE_GATE_TOKEN_FILE_ENV];
+    if (isNonEmptyText(gateTokenFile)) {
+      child[PRIVATE_GATE_TOKEN_FILE_ENV] = gateTokenFile;
+    }
   }
   // Repair and planner share the same conservative App lifetime. Without an
   // App token every write uses the

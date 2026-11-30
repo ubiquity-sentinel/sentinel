@@ -1,4 +1,5 @@
 import type { NativeQueueGuardV1 } from "./native-queue-guard.ts";
+import type { PrivateGateDeliveryPortV1 } from "../contracts/private-gate.ts";
 // port contracts.
 
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
@@ -13,6 +14,7 @@ import type {
 } from "./review-service.ts";
 
 export interface GitHubPortOptionsV1 {
+  readonly privateGate?: PrivateGateDeliveryPortV1;
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */
   readonly nativeQueue?: NativeQueueGuardV1;
   /** Protected host-only self strategy; ignored for every foreign target. */

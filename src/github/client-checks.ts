@@ -232,10 +232,16 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
   }
 
   /** Every check-run page of exactly one commit, raw, item bound applied. */
-  protected collectCheckRuns(sha: GitSha): Promise<PortResultV1<unknown[]>> {
+  protected collectCheckRuns(
+    sha: GitSha,
+    includeAllRuns = false,
+  ): Promise<PortResultV1<unknown[]>> {
     return this.collectPages(
       `/repos/${repoPath(this.repository)}/commits/${sha}/check-runs`,
-      { per_page: String(this.perPage) },
+      {
+        per_page: String(this.perPage),
+        ...(includeAllRuns ? { filter: "all" } : {}),
+      },
       (body) => {
         const obj = expectRecord(body, "$");
         return expectArray(
@@ -253,7 +259,7 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
     names?: ReadonlySet<string>,
     options?: GitHubChecksReadOptionsV1,
   ): Promise<PortResultV1<GitHubChecksV1>> {
-    const collected = await this.collectCheckRuns(sha);
+    const collected = await this.collectCheckRuns(sha, options?.includeAllRuns);
     if (!collected.ok) return collected;
     // A name filter skips unrelated entries before the strict parse; an entry
     // whose raw name is not a requested string is never read (`readChecks`

@@ -256,7 +256,10 @@ export async function gateReviewOnCi(
   // this state with its trusted test command id, so the park is written here,
   // where the head would otherwise be admitted to review, uncharged.
   const config = configFor(deps, record.repository);
-  if (config !== null && isNoTestEvidenceTargetV1(config)) {
+  if (
+    deps.github.privateGate === undefined && config !== null &&
+    isNoTestEvidenceTargetV1(config)
+  ) {
     return persistWork(
       deps,
       context,
@@ -279,6 +282,12 @@ export async function gateReviewOnCi(
   if (cooling.kind === "deferred") {
     return { kind: "deferred", detail: cooling.detail };
   }
+  // Review the published ordinary candidate before starting its private gate.
+  // A workflow change still needs the target's own strict CI qualification.
+  if (
+    deps.github.privateGate !== undefined &&
+    await headCiChange(deps, record) === "none"
+  ) return null;
   const now = deps.clock.now();
   const observed = await readCiChecks(deps.github, head);
   if (!observed.ok) return UNAVAILABLE;

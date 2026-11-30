@@ -74,6 +74,9 @@ export async function trainMemberGate(
   record: HostedAutonomyRecordV1,
   receiptId: string | null,
 ): Promise<TrainGateV1> {
+  if (scope.surface?.privateGate !== undefined) {
+    return { refusal: "private_gate_enrolled" };
+  }
   // A protected-path change is merged only by its repository owner.
   if (record.ownerLanding !== undefined) {
     return { refusal: OWNER_MERGE_REQUIRED };

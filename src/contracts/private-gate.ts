@@ -15,6 +15,8 @@ export interface PrivateGateEnrollmentV1 {
   workflowBlob: GitSha;
   event: "workflow_dispatch";
   dispatchCoversPullRequest: boolean;
+  /** The owner has reserved the pilot base's writer window for Sentinel. */
+  exclusiveBaseWriterWindow?: boolean;
   expectedJobs?: readonly string[];
   /** Additional target-owned CI control files/directories that must match the base. */
   ciPaths?: readonly string[];
@@ -97,6 +99,11 @@ export type PrivateGateDecisionV1 =
   | { kind: "failed"; receipt: PrivateGateReceiptV1 }
   | { kind: "waiting"; reason: string }
   | { kind: "changed_ci" };
+
+export interface PrivateGateMergeProofV1 {
+  workId: string;
+  tree: GitSha;
+}
 
 export interface PrivateGateDeliveryPortV1 {
   /** Only advance may stage, dispatch or publish a comment. Verify is read-only. */

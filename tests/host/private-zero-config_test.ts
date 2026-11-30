@@ -59,6 +59,7 @@ const ABSENT_VARIABLES: Readonly<Record<string, string | string[]>> = {
   SENTINEL_AGENT_JOBS_CODEX_VERSION: "latest",
   // The default is the current Free plan without paid overage.
   SENTINEL_PRIVATE_PAID_ACTIONS_OVERAGE: "",
+  SENTINEL_PRIVATE_GATE_ENROLLMENT: "",
 };
 
 /** Every secret they read: required, or optional with the committed route. */
@@ -80,10 +81,38 @@ const FORM = /^\s*(vars|secrets)\.([A-Z0-9_]+)(?:\s*\|\|\s*'([^']*)')?\s*$/;
 /** The absent value of one `${{ }}` body, or null when it reads neither. */
 function absentValue(body: string, path: string): Read | null {
   if (!/\b(vars|secrets)\./.test(body)) return null;
-  const match = FORM.exec(body.replace(
-    /^\s*github\.repository == 'ubiquity-sentinel-private\/sentinel' && /,
+  const expression = body.trim().replace(
+    /^github\.repository == 'ubiquity-sentinel-private\/sentinel' && /,
     "",
-  ));
+  );
+  const gate = "vars.SENTINEL_PRIVATE_GATE_ENROLLMENT";
+  if (
+    expression === `${gate} || (${gate} != '' && 'present' || '')` ||
+    expression === `${gate} != ''` ||
+    expression ===
+      `${gate} != '' && needs.prepare.outputs.executionPurpose == 'ordinary'` ||
+    expression ===
+      `${gate} != '' && needs.maintenance.outputs.privateGateStartHead != ''`
+  ) {
+    return {
+      kind: "vars",
+      name: "SENTINEL_PRIVATE_GATE_ENROLLMENT",
+      absent: "",
+      path,
+    };
+  }
+  if (
+    expression ===
+      `${gate} != '' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || ''`
+  ) {
+    return {
+      kind: "secrets",
+      name: "SENTINEL_SUPERVISOR_APP_PRIVATE_KEY",
+      absent: "",
+      path,
+    };
+  }
+  const match = FORM.exec(expression);
   assert.ok(match, `${path}: unreviewed expression \${{${body}}}`);
   const kind = match[1] as Read["kind"];
   return { kind, name: match[2], absent: match[3] ?? "", path };
@@ -126,6 +155,10 @@ Deno.test("private zero config: pacing uses the GitHub token and repository iden
   assert.deepEqual(guard?.env, {
     GH_TOKEN: "${{ github.token }}",
     GH_REPO: "${{ github.repository }}",
+    SENTINEL_PRIVATE_GATE_ENROLLMENT:
+      "${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT }}",
+    SENTINEL_SUPERVISOR_APP_PRIVATE_KEY:
+      "${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}",
   });
 });
 
@@ -166,6 +199,10 @@ Deno.test("private zero config: two required secrets; the DeepSeek key is only a
       assert.ok(
         read.path.endsWith(".with.private-key") ||
           /^(agent-jobs|agent-jobs-cleanup)\.yml\.jobs\.plan\.steps\[\d+\]\.env\.AGENT_JOBS_APP_PRIVATE_KEY$/
+            .test(read.path) ||
+          /^supervisor\.yml\.jobs\.(maintenance|matrix_plan|repair|finalize)\.steps\[\d+\]\.env\.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY$/
+            .test(read.path) ||
+          /^private-daily\.yml\.jobs\.daily\.steps\[\d+\]\.env\.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY$/
             .test(read.path),
         read.path,
       );

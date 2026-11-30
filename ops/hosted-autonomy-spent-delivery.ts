@@ -461,6 +461,10 @@ export async function preMergeGate(input: {
   const self = isHostedSelf(record.repository);
   const parked = parkedStep(record);
   const moved = baseTip !== base;
+  const gateEnrolled = surface.privateGate !== undefined;
+  if (gateEnrolled && moved) {
+    return { refusal: "base_moved", spent: false };
+  }
   if (parked || moved) {
     if (
       moved &&
@@ -481,9 +485,9 @@ export async function preMergeGate(input: {
   if (!self && pull.baseRef !== scope.baseBranch) {
     return { refusal: "base_mismatch", spent: false };
   }
-  // Red, pending or incomplete required CI on the exact head never merges:
-  // every check the reviewed base's suites expect must exist on it.
-  if (!await headIsGreen(surface, self, head, base)) {
+  // Unenrolled delivery requires every expected native check. The private
+  // gate path independently verifies its receipt and any native failures.
+  if (!gateEnrolled && !await headIsGreen(surface, self, head, base)) {
     return { refusal: "checks_pending", spent: false };
   }
   if (moved) {
@@ -887,6 +891,12 @@ export async function carriedMergeGate(input: {
   baseTip: string;
 }): Promise<{ refusal: string | null; proof: CarriedMergeProofV1 | null }> {
   const { context, scope, record, receipt, pull, baseTip } = input;
+  if (scope.surface?.privateGate !== undefined) {
+    return {
+      refusal: "private_gate_current_head_review_required",
+      proof: null,
+    };
+  }
   // A protected-path change is merged only by its repository owner.
   if (record.ownerLanding !== undefined) {
     return { refusal: OWNER_MERGE_REQUIRED, proof: null };

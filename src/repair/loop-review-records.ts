@@ -1,6 +1,7 @@
 /** Repair loop internals: review records. */
 import { hasBlockingSeverity } from "../contracts/review-receipt.ts";
 import type { ReviewObservationV1 } from "../contracts/ports.ts";
+import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type { ReviewReceiptV1 } from "../contracts/review-receipt.ts";
 import type { RepairStateSnapshotV1 } from "../contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
@@ -216,9 +217,8 @@ export function correctionFindings(
   snapshot: RepairStateSnapshotV1,
   record: WorkRecordV1,
   /** The live-verified CI finding of this exact head, never persisted. */
-  ciFinding: { severity: string; path: string | null; message: string } | null =
-    null,
-): { severity: string; path: string | null; message: string }[] | null {
+  ciFinding: ModelCorrectionFindingV1 | null = null,
+): ModelCorrectionFindingV1[] | null {
   const current = rejectedReceipt(snapshot, record);
   if (current === null && ciFinding === null) return null;
   // The rejection of this exact candidate FIRST (its live CI failure, then its

@@ -1,5 +1,13 @@
 # Sentinel decisions
 
+## Opt-in gate for private target CI (2026-11-30)
+
+An enrolled private controller can run a target's own CI in a separate private repository in its billing organization. Enrollment pins both repository IDs, the workflow path and blob, the dispatch event and a coverage assertion. A changed base workflow needs a new assertion. The pilot also requires its owner to assert an exclusive base-writer window for the enrolled base. GitHub's merge request accepts an expected head. The existing per-base queue orders Sentinel writes, and the operator excludes other writers during the window. An unexpected landed tree or parent prevents a success receipt. A public controller refuses enrollment. Unenrolled targets continue on the existing delivery path.
+
+The controller stages the exact PR merge tree as a parentless commit and records its request before dispatch. A subsequent controller pass verifies the original ref, commit, workflow, run attempt and expected runner jobs. Recovery uses the first-created run on the request ref. After an ambiguous send, a later pass can retry the same ref once the existing review settlement interval has elapsed. Additional runs contribute to the minutes estimate.
+
+The enrolled merge requires current native review, the live admitted task, matching base, head and tree, and a verified gate receipt. A target check that ran and failed blocks delivery. The ordinary, launcher and carried paths recheck their authority before merge. Enrolled repairs stay out of delivery trains. A failed candidate returns through the existing CI correction path. The App maintains one gate comment per PR head. The separate state ref allows an older controller to resume ordinary native CI after rollback.
+
 ## Native issue review before delivery (2026-11-30)
 
 On 2026-11-28 the owner directed, “Sentinel should automatically run codex review as a pre delivery step”. This succeeds the October 16 CI-first decision for the first review of an issue candidate on both deployments. CI-first avoided paying for reviews of heads that failed CI and needed replacement. Reviewing first gives the owner a completed verdict when the PR opens, including when target CI cannot start.

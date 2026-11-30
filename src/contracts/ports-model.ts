@@ -16,6 +16,14 @@ import type { PortResultV1 } from "./ports.ts";
 export type ModelIdV1 = string;
 export type ReasoningEffortV1 = "max";
 
+export interface ModelCorrectionFindingV1 {
+  severity: string;
+  path: string | null;
+  message: string;
+  /** Set by the trusted repair planner for a verified private gate failure. */
+  origin?: "private_gate";
+}
+
 /**
  * One bounded, VERIFIED prior-attempt fact from durable attempt memory for the
  * same work item at the same base and runtime revision. It is evidence for the
@@ -76,14 +84,10 @@ export interface ModelRunRequestV1 {
   /**
    * Exact unresolved findings of the review that rejected this candidate, when
    * the run is a CORRECTION. Without them a correction cannot know what the
-   * reviewer objected to and re-implements the same change; they are bounded
-   * severity/path/message triples (the reviewer's own text), never a payload.
+   * reviewer objected to and re-implements the same change. Native findings
+   * carry the reviewer's own text. A verified CI failure may supply feedback.
    */
-  reviewFindings?: readonly {
-    severity: string;
-    path: string | null;
-    message: string;
-  }[];
+  reviewFindings?: readonly ModelCorrectionFindingV1[];
   /**
    * Bounded verified prior-attempt facts from durable attempt memory, present
    * only when equivalent failures were recorded for the current base and

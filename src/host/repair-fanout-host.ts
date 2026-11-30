@@ -82,6 +82,7 @@ export function noRepairFanoutOutputs(): string {
  */
 export async function publishRepairFanoutPlan(input: {
   issueReviewFirst?: boolean;
+  keepWithTrustedRepair?: ActionsTargetCyclesInputV1["keepWithTrustedRepair"];
   snapshot: RepairStateSnapshotV1;
   head: GitSha;
   configs: ActionsTargetCyclesInputV1["configs"];
@@ -91,6 +92,7 @@ export async function publishRepairFanoutPlan(input: {
 }): Promise<RepairFanoutPlanV1> {
   const plan = await planRepairFanoutV1({
     issueReviewFirst: input.issueReviewFirst,
+    keepWithTrustedRepair: input.keepWithTrustedRepair,
     snapshot: input.snapshot,
     head: input.head,
     configs: input.configs,
@@ -120,6 +122,7 @@ export async function publishRepairFanoutPlan(input: {
 /** Publish the plan, or the no-cell outputs when it cannot be planned. */
 export async function publishRepairFanoutOrNone(input: {
   issueReviewFirst?: boolean;
+  keepWithTrustedRepair?: ActionsTargetCyclesInputV1["keepWithTrustedRepair"];
   state: Pick<ActionsTargetCyclesInputV1["state"], "readRepair">;
   configs: ActionsTargetCyclesInputV1["configs"];
   run: { runId: number; runAttempt: number };
@@ -131,6 +134,7 @@ export async function publishRepairFanoutOrNone(input: {
     if (read.ok && read.value.status === "found") {
       return await publishRepairFanoutPlan({
         issueReviewFirst: input.issueReviewFirst,
+        keepWithTrustedRepair: input.keepWithTrustedRepair,
         snapshot: read.value.snapshot,
         head: read.value.head,
         configs: input.configs,
@@ -190,7 +194,7 @@ export async function delegatedRecordsOfRun(
       carrier.repairPlanDigest,
       host.run,
     );
-    return delegatedRecordsV1(plan);
+    return delegatedRecordsV1(plan, input.keepWithTrustedRepair);
   } catch {
     // `outcome`, never `status`: this serial child's stdout also carries its
     // one result record, and the launcher's child-status scan reads any line

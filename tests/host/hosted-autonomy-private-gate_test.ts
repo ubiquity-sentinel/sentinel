@@ -1,0 +1,721 @@
+import assert from "node:assert/strict";
+import { runHostedDeliveryPass } from "../../ops/hosted-autonomy-delivery-pass.ts";
+import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
+import {
+  createHostedAutonomyScopes,
+  type HostedAutonomyPassContextV1,
+} from "../../ops/hosted-autonomy-scopes.ts";
+import type {
+  HostedAutonomyDepsV1,
+  HostedAutonomyGitHubV1,
+  HostedAutonomyRecordV1,
+} from "../../ops/hosted-autonomy-types.ts";
+import { INACTIVE_CI_MINUTES } from "../../src/budget/ci-minutes.ts";
+import { type GitHubCheckV1, portOk } from "../../src/contracts/ports.ts";
+import {
+  type PrivateGateBindingV1,
+  type PrivateGateDecisionV1,
+  privateGateKey,
+  privateGateRef,
+  type PrivateGateSubjectV1,
+} from "../../src/contracts/private-gate.ts";
+import { carriedMergeMarker } from "../../src/repair/carried-review.ts";
+import {
+  mergeIntentKey,
+  reviewOperationKey,
+  reviewReceiptId,
+} from "../../src/repair/keys.ts";
+import { standingReviewAttempt } from "../../src/repair/loop-review-records.ts";
+import { ciFirstRig, taskRecord } from "../repair/ci-first-rig.ts";
+import { SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
+import {
+  BASE,
+  finding,
+  FOREIGN_BRANCH,
+  FOREIGN_PR,
+  FOREIGN_REPO,
+  FOREIGN_TARGET,
+  FOREIGN_TASK,
+  foreignPullFacts,
+  foreignReceipt,
+  foreignRecord,
+  HEAD,
+  MERGE,
+  OWNER_ISSUE_USER,
+} from "./hosted-autonomy-fixtures.ts";
+import { makeRig, repairSnapshot, type RigV1 } from "./hosted-autonomy-rig.ts";
+
+const NOW = T0 + 5_000_000;
+
+async function runDelivery(
+  rig: RigV1,
+  surface: HostedAutonomyGitHubV1,
+  extra: Partial<HostedAutonomyDepsV1> = {},
+) {
+  const repair = await rig.state.readRepair();
+  const release = await rig.state.readRelease();
+  assert.ok(repair.ok && repair.value.status === "found");
+  assert.ok(release.ok && release.value.status === "found");
+  const deps: HostedAutonomyDepsV1 = {
+    state: rig.state,
+    githubFor: () => surface,
+    clock: { now: () => NOW },
+    ciMinutes: INACTIVE_CI_MINUTES,
+    ...extra,
+  };
+  const context: HostedAutonomyPassContextV1 = {
+    deps,
+    ...createHostedAutonomyScopes(deps),
+    snapshot: repair.value.snapshot,
+    observedHead: repair.value.head,
+    initialHead: repair.value.head,
+    releaseSnapshot: release.value.snapshot,
+    actions: [],
+    revisions: [],
+    closedIssues: new Set(),
+    foreignMerged: new Map(),
+    dedicatedReservations: new Set(),
+  };
+  await runHostedDeliveryPass(context);
+  return context;
+}
+
+function openPull() {
+  return foreignPullFacts({
+    state: "open",
+    merged: false,
+    mergeCommitSha: null,
+    parents: [],
+    revisionOnBaseBranch: false,
+    mergeable: true,
+    author: "ubiquity-sentinel[bot]",
+  });
+}
+
+function landedPull() {
+  return foreignPullFacts({
+    author: "ubiquity-sentinel[bot]",
+    mergedBy: "ubiquity-sentinel[bot]",
+  });
+}
+
+async function passed(
+  subject: PrivateGateSubjectV1,
+  overrides: Partial<PrivateGateBindingV1> = {},
+): Promise<PrivateGateDecisionV1> {
+  const binding: PrivateGateBindingV1 = {
+    ...subject,
+    target: { fullName: `${FOREIGN_REPO.owner}/${FOREIGN_REPO.name}`, id: 7 },
+    gate: { fullName: "example-org/example-gate", id: 9 },
+    workflowId: 12,
+    workflowPath: ".github/workflows/ci.yml",
+    workflowBlob: SHA2,
+    event: "workflow_dispatch",
+    expectedJobs: ["validation"],
+    tree: SHA2,
+    ...overrides,
+  };
+  const key = await privateGateKey(binding);
+  return {
+    kind: "passed",
+    receipt: {
+      version: 1,
+      request: {
+        version: 1,
+        binding,
+        key,
+        ref: privateGateRef(key),
+        commit: SHA2,
+      },
+      run: { id: 101, runNumber: 2, attempt: 1 },
+      outcome: "passed",
+      jobs: [{
+        id: 103,
+        name: "validation",
+        runnerId: 104,
+        conclusion: "success",
+      }],
+      url: "https://github.com/example-org/example-gate/actions/runs/101",
+    },
+  };
+}
+
+function targetFailure(overrides: Partial<GitHubCheckV1> = {}): GitHubCheckV1 {
+  return {
+    name: "validation",
+    head: HEAD,
+    status: "completed",
+    conclusion: "failure",
+    app: "github-actions",
+    startedAt: T0,
+    completedAt: T0 + 10,
+    ...overrides,
+  };
+}
+
+async function enrolledFixture(
+  name: string,
+  record: HostedAutonomyRecordV1 = foreignRecord(),
+  reviews?: ReturnType<typeof foreignReceipt>[],
+) {
+  const fixtures = {
+    pull: openPull(),
+    issue: {
+      ...FOREIGN_TASK,
+      author: OWNER_ISSUE_USER.login,
+      authorId: OWNER_ISSUE_USER.id,
+      state: "open" as "open" | "closed",
+    },
+    head: HEAD,
+    tip: BASE,
+    checks: [] as readonly GitHubCheckV1[],
+    verify: passed as (
+      subject: PrivateGateSubjectV1,
+    ) => Promise<PrivateGateDecisionV1>,
+  };
+  const { pr, head } = record.target;
+  assert.ok(pr !== null && head !== null);
+  const currentReview = foreignReceipt({
+    id: await reviewReceiptId(
+      reviewOperationKey(pr, head, standingReviewAttempt(record)),
+      head,
+    ),
+  });
+  const { rig, github } = await makeRig(name, {
+    repair: repairSnapshot([record], reviews ?? [currentReview]),
+    afterMerge: landedPull(),
+    defaultBranch: FOREIGN_BRANCH,
+    branchTip: (branch) =>
+      branch === FOREIGN_BRANCH
+        ? fixtures.tip
+        : branch === record.target.branch
+        ? fixtures.head
+        : null,
+    issueFacts: () => fixtures.issue,
+  });
+  const calls: PrivateGateSubjectV1[] = [];
+  const surface: HostedAutonomyGitHubV1 = {
+    ...github,
+    readPull: () => Promise.resolve(fixtures.pull),
+    hasAllChecksGreen: () => {
+      throw new Error("the enrolled path must use verified gate evidence");
+    },
+    privateGateChecks: (head) => {
+      assert.equal(head, HEAD);
+      return Promise.resolve(fixtures.checks);
+    },
+    privateGate: {
+      evaluate: async (subject, mode) => {
+        assert.equal(mode, "verify", "maintenance must never dispatch");
+        calls.push(subject);
+        return await fixtures.verify(subject);
+      },
+    },
+  };
+  const readWork = async () => {
+    const current = await rig.state.readRepair();
+    assert.ok(current.ok && current.value.status === "found");
+    return current.value.snapshot.work[0];
+  };
+  return {
+    fixtures,
+    rig,
+    surface,
+    calls,
+    readWork,
+    run: () => runDelivery(rig, surface),
+    cleanup: () => Deno.remove(rig.tmp, { recursive: true }),
+  };
+}
+
+Deno.test("launcher delivery keeps ordinary CI and performs no extra state write without enrollment", async () => {
+  const { rig, github } = await makeRig("private-gate-disabled", {
+    repair: repairSnapshot([foreignRecord()], [foreignReceipt()]),
+    pull: openPull(),
+    afterMerge: landedPull(),
+    defaultBranch: FOREIGN_BRANCH,
+  });
+  try {
+    const checks: string[][] = [];
+    const context = await runDelivery(rig, {
+      ...github,
+      hasAllChecksGreen: (head, base) => {
+        checks.push(base === undefined ? [head] : [head, base]);
+        return Promise.resolve(true);
+      },
+      get privateGateChecks(): never {
+        throw new Error(
+          "unenrolled records never resolve gate settings or reads",
+        );
+      },
+    });
+    assert.deepEqual(checks, [[HEAD, BASE]]);
+    assert.equal(rig.merges, 1);
+    assert.equal(rig.writes, 0);
+    assert.equal(
+      context.foreignMerged.get(
+        hostedDeliveryKey(FOREIGN_REPO, FOREIGN_PR, HEAD, BASE),
+      )?.revision,
+      MERGE,
+    );
+    assert.deepEqual(context.actions, [
+      `merge:${FOREIGN_TARGET}:pr=${FOREIGN_PR}:sha=${MERGE}`,
+      `delivery:${FOREIGN_TARGET}:foreign_merged`,
+    ]);
+  } finally {
+    await Deno.remove(rig.tmp, { recursive: true });
+  }
+});
+
+Deno.test("enrolled launcher rejects unverified and stale green receipts", async (t) => {
+  const fixture = await enrolledFixture("private-gate-invalid");
+  try {
+    for (
+      const [name, verify] of [
+        ["waiting", () =>
+          Promise.resolve<PrivateGateDecisionV1>({
+            kind: "waiting",
+            reason: "queued",
+          })],
+        [
+          "changed CI",
+          () => Promise.resolve<PrivateGateDecisionV1>({ kind: "changed_ci" }),
+        ],
+        [
+          "wrong PR",
+          (subject: PrivateGateSubjectV1) => passed(subject, { pullNumber: 1 }),
+        ],
+        [
+          "wrong base",
+          (subject: PrivateGateSubjectV1) => passed(subject, { base: SHA2 }),
+        ],
+        [
+          "wrong head",
+          (subject: PrivateGateSubjectV1) => passed(subject, { head: SHA2 }),
+        ],
+        [
+          "wrong work",
+          (subject: PrivateGateSubjectV1) =>
+            passed(subject, { workId: "other" }),
+        ],
+        [
+          "wrong task",
+          (subject: PrivateGateSubjectV1) =>
+            passed(subject, { taskDigest: "a".repeat(64) }),
+        ],
+        [
+          "wrong repository",
+          (subject: PrivateGateSubjectV1) =>
+            passed(subject, {
+              target: { fullName: "example-org/unrelated", id: 2 },
+            }),
+        ],
+      ] as const
+    ) {
+      await t.step(name, async () => {
+        fixture.fixtures.verify = verify;
+        const result = await fixture.run();
+        assert.ok(
+          result.actions.some((line) => line.includes("private_gate_")),
+        );
+        assert.equal(fixture.rig.merges, 0);
+        assert.equal(fixture.rig.writes, 0);
+        assert.equal((await fixture.readWork()).intent, null);
+      });
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("enrolled launcher re-reads PR, branch, base and issue before merge intent CAS", async (t) => {
+  const fixture = await enrolledFixture("private-gate-drift");
+  const initial = { ...fixture.fixtures };
+  try {
+    for (
+      const [name, drift, reason] of [
+        [
+          "closed PR",
+          { pull: { ...openPull(), state: "closed" } },
+          "pull_changed",
+        ],
+        [
+          "new head",
+          { pull: { ...openPull(), headSha: SHA2 } },
+          "pull_changed",
+        ],
+        ["new branch head", { head: SHA2 }, "pull_changed"],
+        ["moved base", { tip: SHA2 }, "base_moved"],
+        ["edited task", {
+          issue: { ...initial.issue, body: "Updated after review." },
+        }, "task_acceptance_refused"],
+        [
+          "closed issue",
+          { issue: { ...initial.issue, state: "closed" } },
+          "issue_not_open",
+        ],
+      ] as const
+    ) {
+      await t.step(name, async () => {
+        Object.assign(fixture.fixtures, initial, {
+          verify: (subject: PrivateGateSubjectV1) => {
+            Object.assign(fixture.fixtures, drift);
+            return passed(subject);
+          },
+        });
+        const result = await fixture.run();
+        assert.ok(
+          result.actions.includes(`delivery:${FOREIGN_TARGET}:${reason}`),
+          result.actions.join("\n"),
+        );
+        assert.equal(fixture.rig.merges, 0);
+        assert.equal(fixture.rig.writes, 0);
+      });
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("enrolled launcher hands one durable intent to runtime with missing or never-started native CI", async (t) => {
+  for (
+    const checks of [
+      [],
+      [targetFailure({ startedAt: null, neverStarted: true })],
+    ]
+  ) {
+    await t.step(checks.length === 0 ? "absent" : "never started", async () => {
+      const fixture = await enrolledFixture("private-gate-handoff");
+      fixture.fixtures.checks = checks;
+      try {
+        const approved = await fixture.run();
+        assert.ok(
+          approved.actions.includes(
+            `delivery:${FOREIGN_TARGET}:private_gate_runtime_merge_intent`,
+          ),
+          approved.actions.join("\n"),
+        );
+        const row = await fixture.readWork();
+        const review = foreignReceipt();
+        assert.deepEqual(row.intent, {
+          kind: "merge",
+          key: mergeIntentKey(FOREIGN_PR, HEAD),
+          startedAt: NOW,
+          branch: row.target.branch,
+          pr: FOREIGN_PR,
+          expectedHead: HEAD,
+          observedBase: BASE,
+          requestId: review.requestId,
+          resultId: review.resultId,
+        });
+        assert.equal(row.nextStep, "delivery");
+        assert.equal(fixture.rig.writes, 1);
+        assert.equal(fixture.rig.merges, 0);
+        assert.equal(fixture.calls.length, 1);
+        assert.equal(fixture.calls[0].taskDigest, FOREIGN_TASK.digest);
+        assert.equal(fixture.calls[0].workId, row.id);
+
+        await fixture.run();
+        assert.equal(
+          fixture.rig.writes,
+          1,
+          "replay leaves the saved intent to runtime",
+        );
+        assert.equal(fixture.rig.merges, 0);
+        fixture.fixtures.pull = landedPull();
+        const landed = await fixture.run();
+        assert.equal(
+          landed.foreignMerged.get(
+            hostedDeliveryKey(FOREIGN_REPO, FOREIGN_PR, HEAD, BASE),
+          )?.revision,
+          MERGE,
+        );
+        assert.equal(fixture.rig.writes, 1);
+        assert.equal(
+          fixture.rig.merges,
+          0,
+          "bookkeeping does not replay a merge",
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+});
+
+Deno.test("an exact gate never overrides a genuine native failure or a blocking review", async (t) => {
+  await t.step("target job ran and failed", async () => {
+    const fixture = await enrolledFixture("private-gate-target-failure");
+    fixture.fixtures.checks = [
+      targetFailure(),
+      targetFailure({
+        app: undefined,
+        conclusion: "success",
+        completedAt: T0 + 100,
+      }),
+    ];
+    try {
+      const result = await fixture.run();
+      assert.ok(
+        result.actions.includes(
+          `delivery:${FOREIGN_TARGET}:target_checks_failed`,
+        ),
+      );
+      assert.equal(fixture.rig.merges, 0);
+      assert.equal(fixture.rig.writes, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+  await t.step("latest review reports P0", async () => {
+    const blocked = foreignReceipt({
+      id: `review-receipt:${"f".repeat(64)}`,
+      requestId: "review-rerun",
+      resultId: "msg_second",
+      findings: [finding("P0")],
+      unresolvedSeverities: ["P0"],
+      completedAt: T0 + 5_000,
+      observedAt: T0 + 5_000,
+    });
+    const fixture = await enrolledFixture(
+      "private-gate-blocking-review",
+      foreignRecord(),
+      [foreignReceipt(), blocked],
+    );
+    try {
+      const result = await fixture.run();
+      assert.ok(
+        result.actions.includes(
+          `delivery:${FOREIGN_TARGET}:latest_review_blocking`,
+        ),
+      );
+      assert.equal(fixture.calls.length, 0);
+      assert.equal(fixture.rig.merges, 0);
+      assert.equal(fixture.rig.writes, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
+
+Deno.test("enrolled launcher wakes an eligible spent park so runtime can obtain the missing receipt", async () => {
+  const fixture = await enrolledFixture(
+    "private-gate-legacy-spent",
+    foreignRecord({
+      nextStep: "blocked",
+      blocker: {
+        kind: "other",
+        message: "CI checks failed: validation",
+        since: T0 + 1,
+      },
+      counters: { attempts: 1, retries: 0, reviewRounds: 5 },
+    }),
+  );
+  fixture.fixtures.verify = () =>
+    Promise.resolve({ kind: "waiting", reason: "not yet staged" });
+  try {
+    const result = await fixture.run();
+    assert.ok(
+      result.actions.includes(
+        `delivery:${FOREIGN_TARGET}:private_gate_runtime_delivery`,
+      ),
+      result.actions.join("\n"),
+    );
+    const row = await fixture.readWork();
+    assert.equal(row.intent, null);
+    assert.equal(row.nextStep, "delivery");
+    assert.equal(row.blocker, null);
+    assert.equal(fixture.rig.merges, 0);
+    assert.equal(fixture.rig.writes, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("enrolled launcher refuses a carried predecessor verdict and a mismatched saved merge intent", async (t) => {
+  await t.step("predecessor review", async () => {
+    const fixture = await enrolledFixture(
+      "private-gate-carried",
+      foreignRecord({
+        nextStep: "work",
+        wait: carriedMergeMarker(T0 + 1_000),
+        counters: { attempts: 1, retries: 0, reviewRounds: 5 },
+      }),
+      [
+        foreignReceipt({
+          pullRequest: { number: FOREIGN_PR, head: SHA2, base: BASE },
+        }),
+      ],
+    );
+    try {
+      const result = await fixture.run();
+      assert.ok(
+        result.actions.includes(
+          `delivery:${FOREIGN_TARGET}:private_gate_current_head_review_required`,
+        ),
+        result.actions.join("\n"),
+      );
+      assert.equal(fixture.calls.length, 0);
+      assert.equal(fixture.rig.merges, 0);
+      assert.equal(fixture.rig.writes, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+  await t.step("wrong saved request", async () => {
+    const fixture = await enrolledFixture(
+      "private-gate-old-intent",
+      foreignRecord({
+        intent: {
+          kind: "merge",
+          key: mergeIntentKey(FOREIGN_PR, HEAD),
+          startedAt: NOW - 1,
+          branch: foreignRecord().target.branch,
+          pr: FOREIGN_PR,
+          expectedHead: HEAD,
+          observedBase: BASE,
+          requestId: "unrelated-review-request",
+          resultId: "unrelated-review-result",
+        },
+      }),
+    );
+    try {
+      const result = await fixture.run();
+      assert.ok(
+        result.actions.includes(
+          `delivery:${FOREIGN_TARGET}:private_gate_merge_intent_changed`,
+        ),
+        result.actions.join("\n"),
+      );
+      assert.equal(fixture.calls.length, 0);
+      assert.equal(fixture.rig.merges, 0);
+      assert.equal(fixture.rig.writes, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
+
+Deno.test("private gate launcher hands its exact stored intent to ordinary repair runtime for one merge", async () => {
+  const nativeReview = foreignReceipt({
+    id: await reviewReceiptId(reviewOperationKey(7, SHA3, 1), SHA3),
+    pullRequest: { number: 7, head: SHA3, base: SHA1 },
+  });
+  const runtime = await ciFirstRig("private-gate-launcher-runtime", {
+    identity: {
+      repository: FOREIGN_REPO,
+      id: FOREIGN_TARGET,
+      issue: FOREIGN_TASK.issueNumber,
+    },
+    configOverrides: { adapter: { kind: "github" } },
+    nextStep: "delivery",
+    reviewRounds: 1,
+    reviews: [nativeReview],
+    checks: { [SHA3]: [] },
+  });
+  const { rig: launcher, github } = await makeRig(
+    "private-gate-launcher-view",
+    {
+      defaultBranch: "development",
+      branchTip: (branch) => branch === "development" ? SHA1 : SHA3,
+      pull: foreignPullFacts({
+        number: 7,
+        state: "open",
+        merged: false,
+        headSha: SHA3,
+        baseSha: SHA1,
+        baseRef: "development",
+        mergeCommitSha: null,
+        mergeable: true,
+        author: "ubiquity-sentinel[bot]",
+      }),
+      issueFacts: () => ({
+        ...FOREIGN_TASK,
+        author: OWNER_ISSUE_USER.login,
+        authorId: OWNER_ISSUE_USER.id,
+      }),
+    },
+  );
+  const modes: string[] = [];
+  const gate: NonNullable<HostedAutonomyGitHubV1["privateGate"]> = {
+    evaluate: (subject, mode) => {
+      modes.push(mode);
+      assert.equal(subject.head, SHA3);
+      assert.equal(subject.base, SHA1);
+      assert.equal(subject.workId, FOREIGN_TARGET);
+      assert.equal(subject.taskDigest, FOREIGN_TASK.digest);
+      return passed(subject);
+    },
+  };
+  const storage = runtime.rig.store;
+  const clock = runtime.rig.clock;
+  try {
+    const publish = runtime.rig.github.candidatePullRequests.get(7);
+    assert.ok(publish);
+    runtime.rig.github.candidatePullRequests.set(7, {
+      ...publish,
+      body: `Resolves #${FOREIGN_TASK.issueNumber}`,
+      author: "ubiquity-sentinel[bot]",
+    });
+    const originalReadIssue = runtime.rig.github.readIssue.bind(
+      runtime.rig.github,
+    );
+    Object.assign(runtime.rig.github, {
+      privateGate: gate,
+      reviewerIdentity: "ubiquity-sentinel[bot]",
+      readIssue: async (issueNumber: number) => {
+        const issue = await originalReadIssue(issueNumber);
+        return issue.ok && issue.value !== null
+          ? portOk({
+            ...issue.value,
+            title: FOREIGN_TASK.title,
+            body: FOREIGN_TASK.body,
+          })
+          : issue;
+      },
+      readCommitTree: () => Promise.resolve(portOk(SHA2)),
+    });
+    const sharedState = {
+      ...launcher.state,
+      readRepair: storage.readRepair.bind(storage),
+      writeRepair: storage.writeRepair.bind(storage),
+    };
+    const result = await runDelivery(
+      { ...launcher, state: sharedState },
+      {
+        ...github,
+        privateGate: gate,
+        privateGateChecks: () => Promise.resolve([]),
+      },
+      { clock },
+    );
+    assert.ok(
+      result.actions.includes(
+        `delivery:${FOREIGN_TARGET}:private_gate_runtime_merge_intent`,
+      ),
+      result.actions.join("\n"),
+    );
+    const admitted = taskRecord(await runtime.rig.snapshot(), FOREIGN_TARGET);
+    assert.ok(admitted.intent?.kind === "merge");
+    assert.equal(admitted.intent.requestId, nativeReview.requestId);
+    assert.deepEqual(modes, ["verify"]);
+    assert.equal(launcher.merges, 0);
+
+    const runtimeResult = await runtime.rig.entry();
+    assert.equal(
+      runtime.rig.github.candidatePullRequests.get(7)?.state,
+      "merged",
+      JSON.stringify(runtimeResult),
+    );
+    assert.equal(
+      runtime.rig.github.calls.filter((call) => call === "merge").length,
+      1,
+    );
+    assert.ok(modes.includes("advance"));
+    assert.ok(modes.filter((mode) => mode === "verify").length >= 2);
+    assert.deepEqual(runtime.rig.github.reviewRequestIdentities, []);
+  } finally {
+    await Deno.remove(launcher.tmp, { recursive: true });
+    await runtime.rig.ctx.cleanup();
+  }
+});
