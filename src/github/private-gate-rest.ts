@@ -9,6 +9,7 @@ import {
   type PrivateGateCommentAuthor,
   privateGateCommentDeleted,
   publishPrivateGateComment,
+  recoverPrivateGateComment,
 } from "./private-gate-comment.ts";
 import {
   gateWorkflowPath,
@@ -196,6 +197,23 @@ export function createPrivateGateRestV1(
             target,
             request,
             id,
+            options.appAuthor,
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async recoverComment(request, claim) {
+      try {
+        await requirePrivateGateRequest(request);
+        const target = await open(request.binding.target);
+        return portOk(
+          await recoverPrivateGateComment(
+            target,
+            request,
+            claim,
             options.appAuthor,
           ),
         );

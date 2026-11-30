@@ -550,6 +550,8 @@ function isCommentState(value: unknown): value is PrivateGateCommentStateV1 {
   return row?.version === 1 && isSha256Hex(row.key) && isGateRun(row.run) &&
     nonempty(row.passId) && isGateTime(row.at) &&
     typeof row.settled === "boolean" &&
+    (row.outcome === undefined || row.outcome === "passed" ||
+      row.outcome === "failed") &&
     (isGateNumber(row.commentId) || (row.commentId === null && !row.settled)) &&
     (row.replaces === undefined ||
       (isGateNumber(row.replaces) && row.replaces !== row.commentId));

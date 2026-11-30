@@ -635,6 +635,36 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const read = await store.readComment(binding);
     if (!read.ok) return waiting(read.error.detail);
     let { revision, value: claim } = read.value;
+    if (
+      claim !== null && !claim.settled && claim.commentId === null &&
+      !matchesComment(claim, request, receipt.run)
+    ) {
+      const earlier = await store.read(claim.key);
+      if (!earlier.ok) return commentPending();
+      const prior = earlier.value.value?.request;
+      if (
+        prior === undefined || prior.binding.kind === "base" ||
+        !sameGateValue(prior.binding.target, binding.target) ||
+        prior.binding.pullNumber !== binding.pullNumber ||
+        prior.binding.head !== binding.head
+      ) return commentPending();
+      const recovered = await remote.recoverComment(
+        prior as PrivateGateRequestV1,
+        claim,
+      );
+      if (!recovered.ok) return commentPending();
+      if (recovered.value !== null) {
+        claim = { ...claim, settled: true, commentId: recovered.value };
+        const settled = await store.writeComment(binding, revision, claim);
+        if (!settled.ok || settled.value !== "applied") return commentPending();
+        const readback = await store.readComment(binding);
+        if (
+          !readback.ok || !isGitSha(readback.value.revision) ||
+          !sameGateValue(readback.value.value, claim)
+        ) return commentPending();
+        revision = readback.value.revision;
+      }
+    }
     const knownId = claim?.commentId ?? null;
     let replaces = claim?.replaces;
     if (knownId !== null) {
@@ -658,6 +688,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           version: 1,
           key: request.key,
           run: receipt.run,
+          outcome: receipt.outcome,
           passId: pass.id,
           at,
           commentId: replacing ? null : knownId,

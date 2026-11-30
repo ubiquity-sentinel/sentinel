@@ -17,6 +17,7 @@ import {
   CI_LOG_TAIL_BYTES,
   MAX_CI_CHECK_SHARE_CHARS,
 } from "../../src/repair/ci-evidence-types.ts";
+import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
 import { DenoGitRunner } from "../../src/state/state-git.ts";
 import { makeRemoteCtx, testGitEnv } from "../state/helpers.ts";
@@ -842,9 +843,10 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
   const exact = await request();
   let dispatches = 0;
   let staged = false;
-  let deleted = false;
+  let nextCommentId = COMMENT_ID;
   const replacementId = COMMENT_ID + 1;
-  const replacementPath = `${TARGET_SCOPE}/issues/comments/${replacementId}`;
+  let attempt = RUN.attempt;
+  let now = 100;
   let comment: ReturnType<typeof commentWire> | null = null;
   const { remote, calls } = fixture(exact, ({ url, method, body }) => {
     if (
@@ -868,16 +870,36 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
     if (url.pathname === COMMENT_LIST && method === "GET") {
       return json(comment ? [comment] : []);
     }
-    if (url.pathname === COMMENT && method === "GET") {
-      return deleted ? json({ message: "Not Found" }, 404) : json(comment);
+    const runPath = `${GATE_SCOPE}/actions/runs/${RUN.id}`;
+    const attemptPath = `${runPath}/attempts/${attempt}`;
+    const run = runWire(exact.ref, { run_attempt: attempt });
+    if ([runPath, attemptPath].includes(url.pathname)) return json(run);
+    if (url.pathname === attemptPath + "/jobs") {
+      return json({
+        total_count: 2,
+        jobs: [
+          jobWire(exact.ref, 11, "validate", { run_attempt: attempt }),
+          jobWire(exact.ref, 12, "test", { run_attempt: attempt }),
+        ],
+      });
     }
-    if (url.pathname === replacementPath && method === "GET") {
+    if (
+      url.pathname === `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/runs`
+    ) {
+      return json({ total_count: 1, workflow_runs: [run] });
+    }
+    if (url.pathname.startsWith(TARGET_SCOPE + "/issues/comments/")) {
+      const id = Number(url.pathname.split("/").at(-1));
+      if (!comment || comment.id !== id) return json({}, 404);
+      if (method === "PATCH") {
+        comment = commentWire(JSON.parse(body ?? "{}").body, id);
+      }
       return json(comment);
     }
     if (url.pathname === COMMENT_LIST && method === "POST") {
       comment = commentWire(
         JSON.parse(body ?? "{}").body,
-        deleted ? replacementId : COMMENT_ID,
+        nextCommentId++,
       );
       throw new Error("fixture loses the comment POST response");
     }
@@ -908,8 +930,8 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
         enrollment: ENROLLMENT,
         remote,
         store: makeStore(),
-        clock: { now: () => 100 },
-        pass: { id, startedAt: 100 },
+        clock: { now: () => now },
+        pass: { id, startedAt: now },
         validate: allowWrite,
         git: {
           prepare: () =>
@@ -960,7 +982,6 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
     await t.step(
       "confirms a deleted comment and recovers exactly one replacement after a lost POST reply",
       async () => {
-        deleted = true;
         comment = null;
         const offset = calls.length;
         assert.equal(
@@ -985,6 +1006,51 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
         assert(missing >= 0 && missing < replacementCalls.indexOf(posts[0]));
         assert.equal(posts.length, 1);
         assert.equal(dispatches, 1);
+      },
+    );
+    await t.step(
+      "a lost replacement is recovered before rebinding to a newer attempt",
+      async () => {
+        comment = null;
+        const strandedId = nextCommentId;
+        assert.equal(
+          (await worker("lost-replacement").evaluate(subject, "advance")).kind,
+          "waiting",
+        );
+        const before = await makeStore().readComment(BINDING);
+        assert(before.ok && before.value.value);
+        assert.equal(before.value.value.commentId, null);
+        assert.equal(before.value.value.replaces, replacementId);
+        assert.equal(before.value.value.settled, false);
+
+        attempt++;
+        now += REVIEW_BOUND_MS;
+        const offset = calls.length;
+        const recovered = await worker("rerun").evaluate(subject, "advance");
+        assert.equal(recovered.kind, "passed");
+        assert.equal(recovered.receipt.run.attempt, attempt);
+        const latest = calls.slice(offset);
+        const path = `${TARGET_SCOPE}/issues/comments/${strandedId}`;
+        assert.equal(
+          latest.filter(({ method }) => method === "POST").length,
+          0,
+        );
+        const readAt = latest.findIndex(({ url, method }) =>
+          url.pathname === path && method === "GET"
+        );
+        const patchAt = latest.findIndex(({ url, method }) =>
+          url.pathname === path && method === "PATCH"
+        );
+        assert(readAt >= 0 && patchAt > readAt);
+        const row = await makeStore().readComment(BINDING);
+        assert(row.ok && row.value.value);
+        assert.equal(row.value.value.commentId, strandedId);
+        assert.equal(row.value.value.run.attempt, attempt);
+        assert.equal(row.value.value.settled, true);
+        assert.deepEqual(
+          await worker("verify-new").evaluate(subject, "verify"),
+          recovered,
+        );
       },
     );
   } finally {

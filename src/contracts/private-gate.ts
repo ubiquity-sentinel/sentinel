@@ -250,6 +250,8 @@ export interface PrivateGateCommentStateV1 {
   passId: string;
   at: number;
   commentId: number | null;
+  /** The exact comment body is bound before publication. */
+  outcome?: PrivateGateReceiptV1["outcome"];
   /** Known comment confirmed deleted before reserving a replacement. */
   replaces?: number;
   settled: boolean;
@@ -355,6 +357,10 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1,
     id: number,
   ): Promise<PortResultV1<boolean>>;
+  recoverComment(
+    request: PrivateGateRequestV1,
+    claim: PrivateGateCommentStateV1,
+  ): Promise<PortResultV1<number | null>>;
   publishComment(
     request: PrivateGateRequestV1,
     receipt: PrivateGateReceiptV1,

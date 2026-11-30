@@ -224,6 +224,16 @@ class Fixture {
   };
 
   readonly remote: PrivateGateRemoteV1 = {
+    recoverComment: (request, claim) => {
+      const existing = this.comments.get(request.binding.head);
+      return Promise.resolve(portOk(
+        existing?.receipt.request.key === request.key &&
+          existing.receipt.run.id === claim.run.id &&
+          existing.receipt.run.attempt === claim.run.attempt
+          ? existing.id
+          : null,
+      ));
+    },
     commentDeleted: () => Promise.resolve(portOk(false)),
     checkEnrollment: () => {
       this.enrollmentCalls++;
