@@ -98,7 +98,7 @@ async function trainPass(
     await Deno.remove(rig.tmp, { recursive: true });
     await Deno.remove(tmp, { recursive: true });
   };
-  return { rig, world, metrics, once, cleanup };
+  return { rig, world, surface, metrics, once, cleanup };
 }
 
 async function steps(rig: Awaited<ReturnType<typeof makeRig>>["rig"]) {
@@ -990,59 +990,217 @@ Deno.test("train: a member whose patch would change on the train leaves it", asy
   }
 });
 
-Deno.test("train: a deadline mid-train stops with every intent persisted and no unrecorded merge; the next pass resumes", async () => {
-  let now = T0 + 5_000_000;
-  const clock = { now: () => now };
-  const { rig, world, once, cleanup } = await trainPass(
-    "train-deadline",
-    FIVE,
-    {
+for (
+  const scenario of [
+    "green",
+    "green_lost",
+    "red",
+    "red_lost",
+    "red_unreadable",
+    "closed",
+    "changed",
+    "moved",
+    "pending",
+    "unavailable",
+    "legacy",
+    "parent",
+    "tree",
+  ]
+) {
+  Deno.test(`train: a deadline mid-train resumes safely with ${scenario}`, async () => {
+    let now = T0 + 5_000_000;
+    const clock = { now: () => now };
+    const lost = scenario.endsWith("_lost") ||
+      ["parent", "tree"].includes(scenario);
+    const waits = ["pending", "unavailable", "legacy"].includes(scenario);
+    const red = scenario.startsWith("red");
+    const f = await trainPass(`train-deadline-${scenario}`, FIVE, {
       clock,
       prepare: (w) => {
+        w.ci = () => true;
         w.onMerge = (count) => {
-          if (count === 2) now += HOSTED_AUTONOMY_PASS_DEADLINE_MS;
+          if (count === 1) now += HOSTED_AUTONOMY_PASS_DEADLINE_MS;
+        };
+        const write = w.journal.write;
+        let lostOnce = false;
+        w.journal.write = (input) => {
+          if (lost && !lostOnce && input.ledger.landings.length === 1) {
+            lostOnce = true;
+            return Promise.resolve({
+              status: "conflict",
+              head: input.expectedHead,
+            });
+          }
+          return write(input);
         };
       },
-    },
-  );
-  try {
-    const first = await once();
-    const text = JSON.stringify(first.actions);
-    assert.deepEqual(world.merges, [500, 501], text);
-    assert.ok(
-      first.actions.includes("continuation:delivery:deferred_deadline"),
-      text,
-    );
-    const ledger = await world.ledger();
-    assert.equal(ledger.train?.phase, "merging");
-    assert.equal(ledger.train?.pendingMerge, null);
-    assert.deepEqual(
-      ledger.train?.members.map((m) => m.revision !== null),
-      [true, true, false, false, false],
-    );
-    // Every merge made is a recorded landing.
-    assert.deepEqual(ledger.landings.map((l) => l.pullRequest), [500, 501]);
-
-    now += 60_000;
-    // The persisted merging phase already records green CI on this train SHA.
-    world.ci = (sha) => sha === ledger.train?.sha ? null : true;
-    const second = await once();
-    const text2 = JSON.stringify(second.actions);
-    assert.deepEqual(world.merges, [500, 501, 502, 503, 504], text2);
-    assert.equal(
-      [...first.actions, ...second.actions].filter(published).length,
-      1,
-      "the same train ref",
-    );
-    assert.deepEqual(await world.trainRefs(), []);
-    assert.equal(world.ciReads.size, 1, "the one CI run is not repeated");
-    assert.equal((await world.ledger()).train, null);
-    const after = await steps(rig);
-    for (const m of world.members) assert.equal(after.get(m.id), "done", text2);
-  } finally {
-    await cleanup();
-  }
-});
+    });
+    const { rig, world, surface, once, cleanup, metrics } = f;
+    const prs = world.members.map((m) => m.pr);
+    try {
+      const first = await once();
+      assert.deepEqual(world.merges, [500]);
+      assert.ok(
+        first.actions.includes("continuation:delivery:deferred_deadline"),
+      );
+      const ledger = await world.ledger();
+      const saved = ledger.train;
+      assert.ok(saved);
+      assert.equal(saved.phase, "merging");
+      assert.equal(saved.pendingMerge, lost ? 0 : null);
+      assert.deepEqual(saved.members.map((m) => m.revision !== null), [
+        !lost,
+        false,
+        false,
+        false,
+        false,
+      ]);
+      assert.deepEqual(
+        ledger.landings.map((l) => l.pullRequest),
+        lost ? [] : [500],
+      );
+      const landing = world.tip();
+      now += 60_000;
+      if (scenario === "legacy") {
+        const legacy = { ...saved };
+        delete legacy.ciStartedAt;
+        const read = await world.journal.read(FOREIGN_REPO);
+        assert.ok(read);
+        assert.equal(
+          (await world.journal.write({
+            repository: FOREIGN_REPO,
+            expectedHead: read.head,
+            ledger: { ...ledger, train: legacy },
+          }))?.status,
+          "applied",
+        );
+      }
+      world.ci = () =>
+        red ? false : scenario === "pending" ? "pending" : waits ? null : true;
+      surface.failedChecks = () => Promise.resolve(red ? ["rerun failed"] : []);
+      if (scenario === "red_unreadable") {
+        surface.readBaseTip = () => Promise.resolve(null);
+      }
+      if (scenario === "moved") {
+        surface.readBaseTip = () => Promise.resolve(world.initialTip);
+      }
+      if (["closed", "changed", "parent"].includes(scenario)) {
+        const readPull = surface.readPull;
+        surface.readPull = async (pr, base) => {
+          const pull = await readPull(pr, base);
+          if (pull === null) return null;
+          if (pr === 501 && scenario === "closed") {
+            return { ...pull, state: "closed" };
+          }
+          if (pr === 501 && scenario === "changed") {
+            return { ...pull, headSha: world.members[2].head };
+          }
+          if (pr === 500 && scenario === "parent") {
+            return { ...pull, parents: [world.base] };
+          }
+          return pull;
+        };
+      }
+      if (scenario === "tree") {
+        const readTree = surface.readCommitTree!;
+        surface.readCommitTree = (sha) =>
+          readTree(sha === landing ? world.base : sha);
+      }
+      const ciInputs: [string, string | undefined][] = [];
+      const check = surface.hasAllChecksGreen;
+      surface.hasAllChecksGreen = (sha, tip) => {
+        ciInputs.push([sha, tip]);
+        return check(sha, tip);
+      };
+      const second = await once();
+      const text = JSON.stringify(second.actions);
+      const has = (part: string) =>
+        second.actions.some((a) => a.includes(part));
+      const green = scenario.startsWith("green");
+      assert.deepEqual(world.merges, green ? prs : [500], text);
+      if (green || red || waits || scenario === "moved") {
+        assert.ok(
+          ciInputs.some(([sha, tip]) => sha === saved.sha && tip === saved.tip),
+          text,
+        );
+      }
+      if (red) assert.ok(has(":dissolved:ci_red"), text);
+      if (scenario === "closed" || scenario === "changed") {
+        assert.ok(has(":pull_changed"), text);
+      }
+      if (scenario === "moved") assert.ok(has(":dissolved:base_moved"), text);
+      const unproved = scenario === "parent" || scenario === "tree";
+      if (unproved) assert.ok(has(":merged_off_train:"), text);
+      let after = await world.ledger();
+      assert.deepEqual(
+        after.landings.map((l) => l.pullRequest),
+        unproved ? [] : green ? prs : [500],
+      );
+      if (!unproved) {
+        assert.equal(after.landings[0].landedOn, saved.tip);
+        assert.equal(after.landings[0].revision, landing);
+        const tree = await surface.readCommitTree!(saved.members[0].commit);
+        assert.equal(after.landings[0].tree, tree);
+      }
+      if (waits) {
+        assert.equal(after.train?.phase, "merging");
+        assert.equal(
+          after.train?.ciStartedAt,
+          scenario === "legacy" ? undefined : saved.ciStartedAt,
+        );
+        assert.equal(after.train?.createdAt, saved.createdAt);
+        assert.ok(has(":train_in_flight:"), text);
+        now = (saved.ciStartedAt ?? saved.createdAt) +
+          DELIVERY_TRAIN_CI_WAIT_MS + 1;
+        surface.readBaseTip = () => Promise.resolve(null);
+        const expired = await once();
+        assert.ok(
+          expired.actions.some((a) => a.endsWith(":dissolved:ci_unavailable")),
+          JSON.stringify(expired.actions),
+        );
+        assert.ok(
+          !expired.actions.some((a) => a.includes(":train_in_flight:")),
+        );
+        after = await world.ledger();
+        assert.deepEqual(after.landings.map((l) => l.pullRequest), [500]);
+        assert.deepEqual(world.merges, [500]);
+      }
+      assert.equal(after.train, null);
+      if (red || waits) {
+        assert.deepEqual(
+          after.drops.map((d) => d.recordId),
+          world.members.slice(1).map((m) => m.id),
+        );
+      }
+      assert.equal(
+        [...first.actions, ...second.actions].filter(published).length,
+        1,
+        "no new workflow",
+      );
+      assert.deepEqual(await world.trainRefs(), []);
+      assert.deepEqual(counts(metrics), {
+        trainsBuilt: 1,
+        targetCiRunsTriggered: 1,
+        mergesCompleted: green ? 5 : 1,
+      });
+      if (green) {
+        await once();
+        assert.deepEqual(world.merges, prs);
+        assert.equal(
+          (await world.ledger()).landings.length,
+          5,
+          "each landing booked once",
+        );
+        const done = await steps(rig);
+        for (const m of world.members) {
+          assert.equal(done.get(m.id), "done", text);
+        }
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+}
 
 Deno.test("train: initial CI requires the expected jobs on the published train commit", async () => {
   let coveredTrain: string | null = null;
