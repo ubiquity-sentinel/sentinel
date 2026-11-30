@@ -73,6 +73,34 @@ Deno.test("private gate derives the dispatch job from an approved workflow with 
   );
 });
 
+Deno.test("private gate refuses workflow dispatch inputs", () => {
+  const workflow = FIXTURE.replace(
+    "  workflow_dispatch:",
+    [
+      "  workflow_dispatch:",
+      "    inputs:",
+      "      profile:",
+      "        type: choice",
+      "        options: [full, smoke]",
+      "        default: full",
+      "        required: true",
+    ].join("\n"),
+  );
+  assert.deepEqual(check(workflow), {
+    ok: false,
+    reason: "gate_workflow_trigger",
+  });
+  assert.equal(
+    privateGateDefaultTriggersV1(
+      filesFor(workflow),
+      PATH,
+      NAMESPACE,
+      "gate-default",
+    ),
+    false,
+  );
+});
+
 Deno.test("private gate holds sibling triggers that could run for a push or dispatch", () => {
   for (
     const extra of [
