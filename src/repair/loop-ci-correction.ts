@@ -375,8 +375,9 @@ export async function confirmCiCorrection(
   | StepResultV1
 > {
   const gate = deps.github.privateGate;
-  const acceptanceMissing = headTaskAcceptanceMissing(context.snapshot, record);
-  if (gate !== undefined && !acceptanceMissing) {
+  if (
+    gate !== undefined && !headTaskAcceptanceMissing(context.snapshot, record)
+  ) {
     const live = await readPrivateGateSubject(deps, record);
     if (live.kind === "base_moved") {
       return persistWork(
@@ -436,7 +437,7 @@ export async function confirmCiCorrection(
     };
   }
   const now = deps.clock.now();
-  if (acceptanceMissing) {
+  if (headTaskAcceptanceMissing(context.snapshot, record)) {
     return persistWork(
       deps,
       context,
