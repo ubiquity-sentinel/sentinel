@@ -108,7 +108,7 @@ export function readPrivateGateEnrollmentV1(
       entries.get(`${owner}/${name}`.toLowerCase()) ?? null,
   });
   if (!raw?.trim()) return result();
-  if (profile.role !== "private") {
+  if (profile.privateGate !== true) {
     errors.add("private gate enrollment refused on public controller");
     return result();
   }

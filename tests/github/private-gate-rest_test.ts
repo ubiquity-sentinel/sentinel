@@ -368,6 +368,9 @@ Deno.test("private gate validates identities, workflow blob, and staged ref befo
   const conflicts: [string, unknown][] = [
     [GATE_SCOPE, { ...repo(), id: 999, visibility: "private" }],
     [GATE_SCOPE, { ...repo(), visibility: "public" }],
+    [GATE_SCOPE, { ...repo(), visibility: "internal" }],
+    [GATE_SCOPE, { ...repo(), private: false, visibility: "private" }],
+    [GATE_SCOPE, repo()],
     [TARGET_SCOPE, { ...repo(TARGET), id: 999, visibility: "private" }],
     [`${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}`, {
       id: WORKFLOW_ID,

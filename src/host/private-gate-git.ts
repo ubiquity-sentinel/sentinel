@@ -5,6 +5,7 @@ import {
 import { BACKUP_CI_WORKFLOW_PATH_RE } from "../../ops/backup-ci-workflow-map.ts";
 import { isGitSha, isSha256Hex, isWorkItemId } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
+import { isProvenPrivateRepositoryV1 } from "../contracts/hosted-controller-deployment.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
   type PrivateGateBindingV1,
@@ -81,9 +82,7 @@ async function authenticatedDefaultBranch(
   const row = metadata as Record<string, unknown>;
   return row.id === repository.id && typeof row.full_name === "string" &&
       row.full_name.toLowerCase() === repository.fullName.toLowerCase() &&
-      row.private === true &&
-      (row.visibility === "private" ||
-        (side === "target" && row.visibility === "internal")) &&
+      isProvenPrivateRepositoryV1(row) &&
       typeof row.default_branch === "string" && row.default_branch !== ""
     ? row.default_branch
     : null;

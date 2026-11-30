@@ -1,3 +1,4 @@
+import { isProvenPrivateRepositoryV1 } from "../contracts/hosted-controller-deployment.ts";
 import type { PrivateGateRepositoryV1 } from "../contracts/private-gate.ts";
 import {
   createDeadline,
@@ -64,10 +65,10 @@ export function gatePath(path: string): string {
 export function sameGateRepository(
   value: unknown,
   expected: PrivateGateRepositoryV1,
+  shape: "complete" | "nested" = "nested",
 ): boolean {
   const row = gateObject(value);
-  return row.id === expected.id && row.private === true &&
-    (row.visibility === undefined || row.visibility === "private") &&
+  return row.id === expected.id && isProvenPrivateRepositoryV1(row, shape) &&
     typeof row.full_name === "string" &&
     row.full_name.toLowerCase() === expected.fullName.toLowerCase();
 }
@@ -215,9 +216,9 @@ export function privateGateRead(options: PrivateGateReadOptions) {
     }
     const scope = new PrivateGateRepoRead(repository, http, token);
     const row = gateObject(await scope.json(""));
-    if (
-      !sameGateRepository(row, repository) || row.visibility !== "private"
-    ) gateFailure("repository_mismatch");
+    if (!sameGateRepository(row, repository, "complete")) {
+      gateFailure("repository_mismatch");
+    }
     return scope;
   }
 

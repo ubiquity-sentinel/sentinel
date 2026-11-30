@@ -384,6 +384,8 @@ Deno.test("private gate checks both repo identities and default triggers before 
     const gateWire of [
       { id: 9001 },
       { private: false, visibility: "public" },
+      { private: true, visibility: "internal" },
+      { private: false, visibility: "private" },
       { full_name: "fixture/other" },
     ]
   ) {
