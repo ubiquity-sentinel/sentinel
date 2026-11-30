@@ -1,0 +1,258 @@
+import type {
+  PrivateGateDecisionV1,
+  PrivateGateJobV1,
+  PrivateGateRequestV1,
+  PrivateGateRunV1,
+} from "../contracts/private-gate.ts";
+import {
+  capChars,
+  cleanLogLine,
+  sanitizeEvidenceLine,
+} from "../repair/ci-evidence-sanitize.ts";
+import {
+  CI_LOG_TAIL_BYTES,
+  MAX_CI_CHECK_SHARE_CHARS,
+  MAX_CI_EVIDENCE_COLLECTION_MS,
+} from "../repair/ci-evidence-types.ts";
+import { trustedActionsLogUrl } from "./client-hosted-log-wire.ts";
+import {
+  createDeadline,
+  type HttpResponseV1,
+  type HttpTransportV1,
+} from "./http.ts";
+import {
+  gateInstant,
+  gateRunUrl,
+  parseNativeGateRun,
+  sameGateRun,
+} from "./private-gate-native.ts";
+import {
+  gateFailure,
+  gateObject,
+  gatePositiveId,
+  type PrivateGateRepoRead,
+} from "./private-gate-read.ts";
+
+const PENDING = new Set([
+  "queued",
+  "in_progress",
+  "requested",
+  "waiting",
+  "pending",
+]);
+
+export function gateRunPath(run: PrivateGateRunV1): string {
+  if (![run.id, run.runNumber, run.attempt].every(gatePositiveId)) {
+    gateFailure("run_mismatch");
+  }
+  return `/actions/runs/${run.id}`;
+}
+
+export async function requireCurrentGateRun(
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+  conclusion: "success" | "failure",
+): Promise<void> {
+  const current = parseNativeGateRun(
+    await gate.json(gateRunPath(run)),
+    request,
+  );
+  if (
+    !sameGateRun(current.identity, run) || current.status !== "completed" ||
+    current.conclusion !== conclusion
+  ) gateFailure("run_mismatch");
+}
+
+type JobsResult =
+  | { jobs: PrivateGateJobV1[] }
+  | { reason: "never_started" | "job_unproven" };
+
+function verifyJobs(
+  rows: unknown[],
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): JobsResult {
+  const expected = new Set(request.binding.expectedJobs);
+  if (rows.length !== expected.size) return { reason: "job_unproven" };
+  const ids = new Set<number>();
+  const jobs: PrivateGateJobV1[] = [];
+  for (const raw of rows) {
+    const job = gateObject(raw);
+    if (
+      !gatePositiveId(job.id) || ids.has(job.id) ||
+      typeof job.name !== "string" || !expected.delete(job.name) ||
+      job.head_sha !== request.commit || job.head_branch !== request.ref ||
+      job.run_id !== run.id ||
+      (job.run_attempt !== undefined && job.run_attempt !== run.attempt)
+    ) gateFailure("job_mismatch");
+    ids.add(job.id);
+    if (
+      job.status !== "completed" ||
+      (job.conclusion !== "success" && job.conclusion !== "failure") ||
+      !Array.isArray(job.steps)
+    ) return { reason: "job_unproven" };
+    if (
+      job.conclusion === "failure" && job.steps.length === 0 &&
+      (job.runner_id === null || job.runner_id === 0)
+    ) return { reason: "never_started" };
+    const start = gateInstant(job.started_at);
+    const end = gateInstant(job.completed_at);
+    if (
+      !gatePositiveId(job.runner_id) || start === null || end === null ||
+      end < start || !job.steps.some((step) =>
+        gateInstant(gateObject(step).started_at) !== null
+      )
+    ) {
+      return { reason: "job_unproven" };
+    }
+    jobs.push({
+      id: job.id,
+      name: job.name,
+      runnerId: job.runner_id,
+      conclusion: job.conclusion,
+    });
+  }
+  // Order by the enrolled names so provider job-list order is immaterial.
+  const order = new Map(
+    request.binding.expectedJobs.map((name, index) => [name, index]),
+  );
+  jobs.sort((a, b) => order.get(a.name)! - order.get(b.name)!);
+  return { jobs };
+}
+
+function sanitizedTail(bytes: Uint8Array): string | undefined {
+  const raw = new TextDecoder().decode(bytes.subarray(-CI_LOG_TAIL_BYTES));
+  const lines: string[] = [];
+  let remaining = MAX_CI_CHECK_SHARE_CHARS;
+  for (const rawLine of raw.split(/\r?\n/).reverse()) {
+    if (remaining <= 0) break;
+    const line = capChars(
+      sanitizeEvidenceLine(cleanLogLine(rawLine)),
+      remaining,
+    );
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  return lines.reverse().join("\n").trim() || undefined;
+}
+
+async function failingJobFeedback(
+  gate: PrivateGateRepoRead,
+  http: HttpTransportV1,
+  jobId: number,
+): Promise<string | undefined> {
+  const deadline = createDeadline(MAX_CI_EVIDENCE_COLLECTION_MS);
+  try {
+    const redirect = await deadline.race(
+      gate.request("GET", `/actions/jobs/${jobId}/logs`, undefined, "manual"),
+    );
+    const location = redirect.headers.get("location");
+    const url = redirect.status === 302 && location !== null
+      ? trustedActionsLogUrl(location)
+      : null;
+    if (url === null) return undefined;
+
+    const range = (first: number, last: number): Promise<HttpResponseV1> =>
+      deadline.race(http({
+        method: "GET",
+        url,
+        headers: new Map([["range", `bytes=${first}-${last}`]]),
+        body: null,
+        redirect: "error",
+        responseType: "bytes",
+      }));
+    // The signed host supports explicit ranges. Discover the length without
+    // downloading the log, then request its tail with no API credentials.
+    const first = await range(0, 0);
+    if (first.status === 200 && first.bodyBytes !== undefined) {
+      return sanitizedTail(first.bodyBytes);
+    }
+    const length = Number(
+      /^bytes 0-0\/(\d+)$/.exec(
+        first.headers.get("content-range") ?? "",
+      )?.[1],
+    );
+    if (
+      first.status !== 206 || first.bodyBytes?.length !== 1 ||
+      !gatePositiveId(length)
+    ) {
+      return undefined;
+    }
+    if (length === 1) return sanitizedTail(first.bodyBytes);
+    const start = Math.max(0, length - CI_LOG_TAIL_BYTES);
+    const tail = await range(start, length - 1);
+    if (tail.status === 200 && tail.bodyBytes !== undefined) {
+      return sanitizedTail(tail.bodyBytes);
+    }
+    if (
+      tail.status !== 206 ||
+      tail.headers.get("content-range") !==
+        `bytes ${start}-${length - 1}/${length}` ||
+      tail.bodyBytes?.length !== length - start
+    ) return undefined;
+    return sanitizedTail(tail.bodyBytes);
+  } catch {
+    // Failing logs are optional untrusted feedback. Native job evidence
+    // already decided whether the workflow actually ran and failed.
+    return undefined;
+  } finally {
+    deadline.dispose();
+  }
+}
+
+export async function verifyGateAttempt(
+  gate: PrivateGateRepoRead,
+  http: HttpTransportV1,
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): Promise<PrivateGateDecisionV1> {
+  const attemptPath = `${gateRunPath(run)}/attempts/${run.attempt}`;
+  const native = parseNativeGateRun(await gate.json(attemptPath), request);
+  if (!sameGateRun(native.identity, run)) gateFailure("run_mismatch");
+  if (
+    typeof native.status === "string" && PENDING.has(native.status) &&
+    native.conclusion === null
+  ) return { kind: "waiting", reason: "run_pending" };
+  if (
+    native.status !== "completed" ||
+    (native.conclusion !== "success" && native.conclusion !== "failure")
+  ) return { kind: "waiting", reason: "run_unproven" };
+
+  const evidence = verifyJobs(
+    await gate.pages(attemptPath + "/jobs", "jobs"),
+    request,
+    run,
+  );
+  if ("reason" in evidence) {
+    if (
+      evidence.reason === "never_started" && native.conclusion === "success"
+    ) {
+      gateFailure("job_mismatch");
+    }
+    return { kind: "waiting", reason: evidence.reason };
+  }
+  const failed = evidence.jobs.find((job) => job.conclusion === "failure");
+  if ((failed === undefined) !== (native.conclusion === "success")) {
+    gateFailure("job_mismatch");
+  }
+  const feedback = failed === undefined
+    ? undefined
+    : await failingJobFeedback(gate, http, failed.id);
+  // Provider reruns can change the active attempt while its prior attempt's
+  // exact endpoints still answer. Check the active attempt last.
+  await requireCurrentGateRun(gate, request, run, native.conclusion);
+  const outcome = failed === undefined ? "passed" : "failed";
+  return {
+    kind: outcome,
+    receipt: {
+      version: 1,
+      request,
+      run,
+      outcome,
+      jobs: evidence.jobs,
+      url: gateRunUrl(request, run),
+      ...(feedback === undefined ? {} : { feedback }),
+    },
+  };
+}

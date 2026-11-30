@@ -1,0 +1,222 @@
+import { type GitSha, isGitSha } from "../contracts/brands.ts";
+import {
+  type PrivateGateBindingV1,
+  privateGateKey,
+  privateGateRef,
+  type PrivateGateRequestV1,
+  type PrivateGateRunV1,
+} from "../contracts/private-gate.ts";
+import {
+  gateFailure,
+  gateObject,
+  gatePath,
+  gatePositiveId,
+  type PrivateGateRepoRead,
+  sameGateRepository,
+} from "./private-gate-read.ts";
+
+export function gateWorkflowPath(path: string): boolean {
+  return /^\.github\/workflows\/[a-z0-9_.-]+\.ya?ml$/i.test(path);
+}
+
+export async function requirePrivateGateRequest(
+  request: PrivateGateRequestV1,
+): Promise<void> {
+  const { binding } = request;
+  if (
+    request.version !== 1 || !gatePositiveId(binding.workflowId) ||
+    !gatePositiveId(binding.pullNumber) ||
+    !gatePositiveId(binding.issueNumber) ||
+    binding.target.id === binding.gate.id ||
+    binding.event !== "workflow_dispatch" ||
+    !gateWorkflowPath(binding.workflowPath) ||
+    ![
+      request.commit,
+      binding.base,
+      binding.head,
+      binding.tree,
+      binding.workflowBlob,
+    ]
+      .every(isGitSha) ||
+    binding.expectedJobs.length === 0 ||
+    !binding.expectedJobs.every((name) =>
+      typeof name === "string" && name.trim() !== ""
+    ) ||
+    new Set(binding.expectedJobs).size !== binding.expectedJobs.length ||
+    request.key !== await privateGateKey(binding) ||
+    request.ref !== privateGateRef(request.key)
+  ) gateFailure("run_mismatch");
+}
+
+export async function readGateWorkflow(
+  gate: PrivateGateRepoRead,
+  path: string,
+  id?: number,
+): Promise<number> {
+  if (!gateWorkflowPath(path)) gateFailure("workflow_mismatch");
+  const key = id ?? encodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
+  const row = gateObject(await gate.json(`/actions/workflows/${key}`));
+  if (
+    !gatePositiveId(row.id) || (id !== undefined && row.id !== id) ||
+    row.path !== path || row.state !== "active"
+  ) gateFailure("workflow_mismatch");
+  return row.id;
+}
+
+async function readCommit(
+  scope: PrivateGateRepoRead,
+  commit: GitSha,
+): Promise<{ tree: GitSha; parents: unknown[] }> {
+  const row = gateObject(await scope.json(`/git/commits/${commit}`));
+  const tree = gateObject(row.tree).sha;
+  if (row.sha !== commit || !isGitSha(tree) || !Array.isArray(row.parents)) {
+    gateFailure("commit_mismatch");
+  }
+  return { tree, parents: row.parents };
+}
+
+async function requireWorkflowBlob(
+  scope: PrivateGateRepoRead,
+  root: GitSha,
+  binding: PrivateGateBindingV1,
+): Promise<void> {
+  let current = root;
+  const parts = binding.workflowPath.split("/");
+  for (const [index, part] of parts.entries()) {
+    const row = gateObject(await scope.json(`/git/trees/${current}`));
+    if (
+      row.sha !== current || row.truncated !== false || !Array.isArray(row.tree)
+    ) {
+      gateFailure("workflow_mismatch");
+    }
+    const rows = row.tree.map(gateObject).filter((entry) =>
+      entry.path === part
+    );
+    const entry = rows[0];
+    if (rows.length !== 1 || !isGitSha(entry.sha)) {
+      gateFailure("workflow_mismatch");
+    }
+    const blob = index === parts.length - 1;
+    if (blob) {
+      if (
+        entry.type !== "blob" ||
+        (entry.mode !== "100644" && entry.mode !== "100755") ||
+        entry.sha !== binding.workflowBlob
+      ) gateFailure("workflow_mismatch");
+    } else if (entry.type !== "tree" || entry.mode !== "040000") {
+      gateFailure("workflow_mismatch");
+    }
+    current = entry.sha;
+  }
+}
+
+export async function requireGateGitBinding(
+  target: PrivateGateRepoRead,
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+): Promise<void> {
+  const { binding } = request;
+  const [base, staged] = await Promise.all([
+    readCommit(target, binding.base),
+    readCommit(gate, request.commit),
+  ]);
+  if (staged.parents.length !== 0 || staged.tree !== binding.tree) {
+    gateFailure("commit_mismatch");
+  }
+  await Promise.all([
+    requireWorkflowBlob(target, base.tree, binding),
+    requireWorkflowBlob(gate, staged.tree, binding),
+  ]);
+}
+
+export async function requireGateStagedRef(
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+): Promise<void> {
+  const row = gateObject(
+    await gate.json(`/git/ref/heads/${gatePath(request.ref)}`),
+  );
+  const object = gateObject(row.object);
+  if (
+    row.ref !== `refs/heads/${request.ref}` || object.type !== "commit" ||
+    object.sha !== request.commit
+  ) gateFailure("ref_mismatch");
+}
+
+export async function requireGateOpenPull(
+  target: PrivateGateRepoRead,
+  binding: PrivateGateBindingV1,
+): Promise<void> {
+  const pull = gateObject(await target.json(`/pulls/${binding.pullNumber}`));
+  const base = gateObject(pull.base);
+  const head = gateObject(pull.head);
+  if (
+    pull.state !== "open" || pull.draft !== false ||
+    pull.number !== binding.pullNumber ||
+    base.sha !== binding.base || base.ref !== binding.baseRef ||
+    head.sha !== binding.head || head.ref !== binding.headRef ||
+    !sameGateRepository(base.repo, binding.target)
+  ) gateFailure("pull_changed");
+}
+
+export function gateInstant(value: unknown): number | null {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)
+  ) return null;
+  const millis = Date.parse(value);
+  return Number.isFinite(millis) ? millis : null;
+}
+
+export interface NativePrivateGateRun {
+  identity: PrivateGateRunV1;
+  createdAt: number;
+  status: unknown;
+  conclusion: unknown;
+}
+
+export function parseNativeGateRun(
+  input: unknown,
+  request: PrivateGateRequestV1,
+  requireBoundHead = true,
+): NativePrivateGateRun {
+  const { binding } = request;
+  const row = gateObject(input);
+  const createdAt = gateInstant(row.created_at);
+  if (
+    !gatePositiveId(row.id) || !gatePositiveId(row.run_number) ||
+    !gatePositiveId(row.run_attempt) || createdAt === null ||
+    row.workflow_id !== binding.workflowId ||
+    row.path !== binding.workflowPath ||
+    row.event !== binding.event || row.head_branch !== request.ref ||
+    !isGitSha(row.head_sha) ||
+    (requireBoundHead && row.head_sha !== request.commit) ||
+    gateObject(row.head_commit).id !== row.head_sha ||
+    !sameGateRepository(row.repository, binding.gate) ||
+    !sameGateRepository(row.head_repository, binding.gate)
+  ) gateFailure("run_mismatch");
+  return {
+    identity: {
+      id: row.id,
+      runNumber: row.run_number,
+      attempt: row.run_attempt,
+    },
+    createdAt,
+    status: row.status,
+    conclusion: row.conclusion,
+  };
+}
+
+export function sameGateRun(a: PrivateGateRunV1, b: PrivateGateRunV1): boolean {
+  return a.id === b.id && a.runNumber === b.runNumber &&
+    a.attempt === b.attempt;
+}
+
+export function gateRunUrl(
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): string {
+  return `https://github.com/${
+    gatePath(request.binding.gate.fullName)
+  }/actions/runs/${run.id}/attempts/${run.attempt}`;
+}
