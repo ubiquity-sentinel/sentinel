@@ -1,5 +1,4 @@
 /** Trusted issue-only review and closure; no pull request capability is used. */
-import type { GitSha } from "../contracts/brands.ts";
 import { isPublicControllerNameV1 } from "../contracts/hosted-controller-deployment.ts";
 import {
   canonicalStringify,
@@ -7,7 +6,6 @@ import {
 } from "../contracts/canonical.ts";
 import {
   type Clock,
-  type GitHubIssueV1,
   portError,
   portOk,
   type PortResultV1,
@@ -26,7 +24,6 @@ import { isBaseRepairIssue } from "../repair/base-repair.ts";
 import { baseCheckState } from "../repair/base-repair-start.ts";
 import {
   baseReviewOrigin,
-  candidateBaseReviewMarker,
   noChangeIssue,
 } from "../repair/base-satisfaction-marker.ts";
 import type { GitHubApiClient } from "./client.ts";
@@ -41,7 +38,6 @@ import {
   BASE_REVIEW_CI_NOT_GREEN,
   baseResultSatisfied,
   baseReviewEvidenceRef,
-  type BaseReviewEvidenceV1,
   baseReviewRequestId,
   type BaseTaskReviewPortV1,
   parseBaseReviewEvidenceRef,
@@ -95,19 +91,6 @@ function requiredChecks(repository: RepositoryIdentityV1): readonly string[] {
   return [];
 }
 
-async function confirmedClosure(
-  issue: GitHubIssueV1 | null,
-  binding: BaseReviewEvidenceV1,
-): Promise<boolean> {
-  return issue !== null && issue.number === binding.issueNumber &&
-    issue.state === "closed" &&
-    await reviewTaskStatementDigest({
-        issueNumber: issue.number,
-        title: issue.title,
-        body: issue.body,
-      }) === binding.taskDigest;
-}
-
 export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
   constructor(private readonly options: BaseTaskReviewOptionsV1) {}
 
@@ -123,29 +106,26 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       row.id === record.id
     );
     const charge = findReservationV1(read.value.snapshot, admission);
-    const base = candidateBaseReviewMarker(record) === null
-      ? record.target.base
-      : record.intent?.observedBase;
     return current !== undefined &&
-      base != null &&
       canonicalStringify(current) === canonicalStringify(record) &&
       baseReviewOrigin(record, read.value.snapshot) !== null &&
       canonicalStringify(record.repository) ===
         canonicalStringify(this.options.repository) &&
       record.source.kind === "issue" && record.related.issueNumber !== null &&
       record.source.id === String(record.related.issueNumber) &&
+      noChangeIssue(record) &&
       record.nextStep === "work" && record.wait?.reason === "backoff" &&
       record.intent?.kind === "issue_closure" &&
       record.intent.key.startsWith("base-review:") &&
-      record.intent.expectedHead === base &&
-      record.intent.observedBase === base &&
+      record.intent.expectedHead === record.target.base &&
+      record.intent.observedBase === record.target.base &&
       record.intent.pr === null && record.intent.branch === null &&
       record.intent.requestId === admission &&
       charge !== undefined && charge.purpose === "review_request" &&
       charge.taskId === record.id &&
       canonicalStringify(charge.repository) ===
         canonicalStringify(record.repository) &&
-      charge.head === base &&
+      charge.head === record.target.base &&
       charge.attempt === record.counters.reviewRounds &&
       (starting
         ? charge.outcome === "reserved"
@@ -155,7 +135,6 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
   /** CI first, current base and live issue task, including native dependencies. */
   private async facts(
     record: WorkRecordV1,
-    expectedBase: GitSha,
     deadline: number,
     expectedDigest?: string,
   ): Promise<PortResultV1<{ task: ReviewTaskStatementV1; closed: boolean }>> {
@@ -166,7 +145,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       `refs/heads/${this.options.baseBranch}`,
     );
     if (!base.ok) return base;
-    if (base.value?.sha !== expectedBase) {
+    if (base.value?.sha !== record.target.base) {
       return portError("conflict", "base review base moved");
     }
     const issue = await this.options.client.readIssue(
@@ -214,14 +193,14 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
     const names = requiredChecks(this.options.repository);
     const generic = names.length === 0;
     const checks = generic
-      ? await this.options.client.readChecks(expectedBase)
+      ? await this.options.client.readChecks(record.target.base)
       : await this.options.client.readBaseReviewChecks(
-        expectedBase,
+        record.target.base,
         names,
       );
     if (!checks.ok) return checks;
     if (
-      checks.value.head !== expectedBase ||
+      checks.value.head !== record.target.base ||
       names.some((name) =>
         !checks.value.checks.some((check) => check.name === name)
       ) ||
@@ -235,7 +214,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       // Decided from these reads, so no other task pays a read for it.
       return portError(
         "unavailable",
-        checks.value.head === expectedBase &&
+        checks.value.head === record.target.base &&
           isBaseRepairIssue(issue.value, record.related.issueNumber!) &&
           baseCheckState(this.options.repository, checks.value.checks)
               .kind === "red"
@@ -250,7 +229,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       `refs/heads/${this.options.baseBranch}`,
     );
     if (!finalBase.ok) return finalBase;
-    if (finalBase.value?.sha !== expectedBase) {
+    if (finalBase.value?.sha !== record.target.base) {
       return portError("conflict", "base review base moved");
     }
     return portOk({
@@ -262,18 +241,13 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
   async inspect(
     input: Parameters<BaseTaskReviewPortV1["inspect"]>[0],
   ): ReturnType<BaseTaskReviewPortV1["inspect"]> {
-    const candidate = candidateBaseReviewMarker(input.record);
-    if (!noChangeIssue(input.record) && candidate === null) {
+    if (!noChangeIssue(input.record)) {
       return portError(
         "invalid",
         "base review requires an issue without a candidate",
       );
     }
-    const base = candidate === null ? input.record.target.base : input.base;
-    if (base === undefined) {
-      return portError("invalid", "candidate base review tip unavailable");
-    }
-    const facts = await this.facts(input.record, base, input.deadline);
+    const facts = await this.facts(input.record, input.deadline);
     if (!facts.ok) return facts;
     return facts.value.closed
       ? portError("conflict", "base review source already closed")
@@ -310,37 +284,31 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
     input: Parameters<BaseTaskReviewPortV1["run"]>[0],
   ): ReturnType<BaseTaskReviewPortV1["run"]> {
     const { record, admission, latestStartAt, settleBy } = input;
-    const base = record.intent?.observedBase;
     const requestId = baseReviewRequestId(admission);
-    if (base == null || !record.intent?.key.endsWith(`:${input.task.digest}`)) {
+    if (!record.intent?.key.endsWith(`:${input.task.digest}`)) {
       return portError("invalid", "base review task intent mismatch");
     }
     if (!await this.admitted(record, admission, true)) {
       return portError("invalid", "base review admission unavailable");
     }
-    const facts = await this.facts(
-      record,
-      base,
-      latestStartAt,
-      input.task.digest,
-    );
+    const facts = await this.facts(record, latestStartAt, input.task.digest);
     if (!facts.ok) return facts;
     if (facts.value.closed) {
       return portError("conflict", "base review source already closed");
     }
     const captured = await this.options.snapshot.capture({
-      base,
-      head: base,
+      base: record.target.base,
+      head: record.target.base,
     });
     if (!captured.ok) return captured;
     if (
-      captured.value.base !== base ||
-      captured.value.head !== base ||
+      captured.value.base !== record.target.base ||
+      captured.value.head !== record.target.base ||
       captured.value.files.length !== 0
     ) return portError("invalid", "base review snapshot is not the exact base");
     await this.options.custody?.registerBaseReview({
       repository: record.repository,
-      base,
+      base: record.target.base,
       taskDigest: facts.value.task.digest,
       reservationId: admission,
       requestId,
@@ -365,7 +333,6 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
         if (!running.ok) return running;
         const fresh = await this.facts(
           record,
-          base,
           latestStartAt,
           facts.value.task.digest,
         );
@@ -397,7 +364,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       if (!executionComment.ok) return executionComment;
       const ref = baseReviewEvidenceRef({
         issueNumber: facts.value.task.issueNumber,
-        base,
+        base: record.target.base,
         taskDigest: facts.value.task.digest,
         admission,
         resultComment: resultComment.value,
@@ -418,16 +385,10 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
     input: Parameters<BaseTaskReviewPortV1["close"]>[0],
   ): ReturnType<BaseTaskReviewPortV1["close"]> {
     const { record, ref, deadline } = input;
-    if (record.target.pr !== null) {
-      return portError(
-        "invalid",
-        "base review cannot close an issue with a PR",
-      );
-    }
     const binding = parseBaseReviewEvidenceRef(ref);
     if (
       !binding || binding.issueNumber !== record.related.issueNumber ||
-      binding.base !== record.intent?.observedBase ||
+      binding.base !== record.target.base ||
       record.intent?.requestId !== binding.admission ||
       record.intent.resultId !== binding.resultDigest ||
       !record.intent.key.endsWith(`:${binding.taskDigest}`) ||
@@ -468,12 +429,7 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
         execution.actual.terminalOrigin !== "runtime" ||
         execution.actual.observedTerminalStatus !== "completed"
       ) return portError("invalid", "base closure native evidence mismatch");
-      const facts = await this.facts(
-        record,
-        binding.base,
-        deadline,
-        binding.taskDigest,
-      );
+      const facts = await this.facts(record, deadline, binding.taskDigest);
       if (!facts.ok) return facts;
       if (facts.value.closed) return portOk("already_closed");
       if (
@@ -482,18 +438,15 @@ export class BaseTaskReviewService implements BaseTaskReviewPortV1 {
       ) return portError("unavailable", "base closure admission changed");
       const closed = await this.options.client.closeIssue(binding.issueNumber);
       if (!closed.ok) return closed;
-      if (!await confirmedClosure(closed.value, binding)) {
-        return portError("conflict", "base closure response identity changed");
-      }
-      if (candidateBaseReviewMarker(record) !== null) {
-        const readback = await this.options.client.readIssue(
-          binding.issueNumber,
-        );
-        if (!readback.ok) return readback;
-        if (!await confirmedClosure(readback.value, binding)) {
-          return portError("unavailable", "base closure has no exact readback");
-        }
-      }
+      const value = closed.value;
+      if (
+        value.number !== binding.issueNumber || value.state !== "closed" ||
+        await reviewTaskStatementDigest({
+            issueNumber: value.number,
+            title: value.title,
+            body: value.body,
+          }) !== binding.taskDigest
+      ) return portError("conflict", "base closure response identity changed");
       return portOk("closed");
     } catch {
       return portError("invalid", "base closure evidence unavailable");
