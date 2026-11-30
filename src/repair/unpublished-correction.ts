@@ -9,6 +9,7 @@ import {
   isIssueCandidateMode,
   pendingIssueCandidatePreservation,
 } from "./issue-candidate-markers.ts";
+import { candidateBranch } from "./keys.ts";
 import { candidateCorrectionFindings } from "./loop-candidate-review.ts";
 import { isOwnCandidatePull } from "./loop-candidate-review-publication.ts";
 import { configFor } from "./loop-records.ts";
@@ -27,8 +28,7 @@ function hasPreservedCorrectionHead(
   return anchor.base !== anchor.head &&
     state?.preserved?.base === anchor.base &&
     state.preserved.head === anchor.head &&
-    (state.publishedHead !== anchor.head ||
-      (record.target.pr !== null && record.target.branch !== null));
+    (state.publishedHead !== anchor.head || record.target.branch !== null);
 }
 
 async function verifyPublishedCorrectionHead(
@@ -37,14 +37,23 @@ async function verifyPublishedCorrectionHead(
   head: GitSha,
 ): Promise<boolean> {
   const { pr, branch } = record.target;
-  const config = configFor(deps, record.repository);
-  if (pr === null || branch === null || config === null) return false;
-  const read = await deps.github.readPullRequest(pr);
-  if (
-    !read.ok || read.value === null || read.value.state !== "open" ||
-    read.value.mergeSha !== null || read.value.head !== head ||
-    !isOwnCandidatePull(deps, record, config, read.value)
-  ) return false;
+  if (branch === null) return false;
+  if (pr === null) {
+    // The task can change after the exact push has been acknowledged.
+    // Continue the managed branch only after proving no PR owns it.
+    if (branch !== candidateBranch(record.id)) return false;
+    const read = await deps.github.findPullRequestByHeadRef(branch);
+    if (!read.ok || read.value !== null) return false;
+  } else {
+    const config = configFor(deps, record.repository);
+    if (config === null) return false;
+    const read = await deps.github.readPullRequest(pr);
+    if (
+      !read.ok || read.value === null || read.value.state !== "open" ||
+      read.value.mergeSha !== null || read.value.head !== head ||
+      !isOwnCandidatePull(deps, record, config, read.value)
+    ) return false;
+  }
   const ref = await deps.github.readRef(`refs/heads/${branch}`);
   return ref.ok && ref.value?.sha === head;
 }
@@ -66,7 +75,11 @@ export async function readUnpublishedCorrection(
     return { kind: "unavailable" };
   }
   try {
-    const read = await store.read(record.repository, anchor.key, "ready");
+    const read = await store.read(
+      record.repository,
+      anchor.attemptKey,
+      "ready",
+    );
     if (!read.ok || read.value?.phase !== "ready") {
       return { kind: "unavailable" };
     }

@@ -208,7 +208,8 @@ export function isMatrixImplementationReadyV1(
   if (record.target.branch === null) return false;
   if (config.sessionBound === null) return false;
   if (isIssueCandidateMode(record)) {
-    return record.intent === null &&
+    return (record.intent === null ||
+      isRetirableStaleImplementationIntent(record.intent, now)) &&
       candidateCorrectionAnchor(record) !== null &&
       candidateState?.preserved?.head === record.target.head;
   }

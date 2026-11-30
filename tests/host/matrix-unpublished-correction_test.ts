@@ -7,7 +7,11 @@ import {
   createGitBundleExporter,
   createGitBundleImporter,
 } from "../../src/host/matrix-git.ts";
-import { ingestMatrixResults, runMatrixCell } from "../../src/host/matrix.ts";
+import {
+  ingestMatrixResults,
+  planMatrixWave,
+  runMatrixCell,
+} from "../../src/host/matrix.ts";
 import {
   isIssueCandidateHeld,
   markCandidateCorrection,
@@ -17,6 +21,7 @@ import {
   implementationIntentKey,
 } from "../../src/repair/keys.ts";
 import { createRunBounds, loadRepairContext } from "../../src/repair/loop.ts";
+import { STALE_IMPLEMENTATION_INTENT_TTL_MS } from "../../src/repair/loop-eligibility.ts";
 import { settleFailedImplementation } from "../../src/repair/loop-implementation-result.ts";
 import { gitRun, reservation } from "../state/helpers.ts";
 import {
@@ -26,6 +31,7 @@ import {
   issueRow,
   LAUNCHER,
   makeRig,
+  type RigV1,
   RUN,
   seedSnapshot,
   snapshot,
@@ -268,53 +274,57 @@ Deno.test("an unpublished matrix correction is rooted in the original preserved 
   }
 });
 
+async function seedHeldCorrection(rig: RigV1, issueNumber: number) {
+  const retry = "b".repeat(64);
+  const admitted = activeIntent(issueNumber, retry, rig.base);
+  const rejected = asGitSha("2".repeat(40));
+  const oldKey = implementationIntentKey("a".repeat(64));
+  const work = markCandidateCorrection({
+    ...admitted,
+    target: {
+      ...admitted.target,
+      head: rejected,
+      candidateState: {
+        publishedHead: null,
+        preserved: {
+          base: rig.base,
+          head: rejected,
+          operationKey: oldKey,
+          ref: await candidatePreservationRef(
+            admitted.repository,
+            admitted.id,
+            oldKey,
+          ),
+        },
+      },
+    },
+    counters: { ...admitted.counters, attempts: 2, reviewRounds: 1 },
+  }, {
+    key: "d".repeat(64),
+    base: rig.base,
+    head: rejected,
+    feedbackDigest: "e".repeat(64),
+  }, rig.clock.now());
+  const charge = reservation(retry, {
+    repository: work.repository,
+    taskId: work.id,
+    head: rig.base,
+    attempt: 2,
+    purpose: "retry",
+  });
+  const seeded = await rig.store.writeRepair({
+    ...seedSnapshot([work]),
+    reservations: [charge],
+  }, null);
+  assert.ok(seeded.ok && seeded.value.status === "applied");
+  return { work, charge };
+}
+
 Deno.test("a failed unpublished correction leaves its rejected head held", async () => {
   const issueNumber = 98208;
   const rig = await makeRig([issueNumber], 1);
   try {
-    const retry = "b".repeat(64);
-    const admitted = activeIntent(issueNumber, retry, rig.base);
-    const rejected = asGitSha("2".repeat(40));
-    const oldKey = implementationIntentKey("a".repeat(64));
-    const work = markCandidateCorrection({
-      ...admitted,
-      target: {
-        ...admitted.target,
-        head: rejected,
-        candidateState: {
-          publishedHead: null,
-          preserved: {
-            base: rig.base,
-            head: rejected,
-            operationKey: oldKey,
-            ref: await candidatePreservationRef(
-              admitted.repository,
-              admitted.id,
-              oldKey,
-            ),
-          },
-        },
-      },
-      counters: { ...admitted.counters, attempts: 2, reviewRounds: 1 },
-    }, {
-      key: "d".repeat(64),
-      base: rig.base,
-      head: rejected,
-      feedbackDigest: "e".repeat(64),
-    }, rig.clock.now());
-    const seeded = await rig.store.writeRepair({
-      ...seedSnapshot([work]),
-      reservations: [
-        reservation(retry, {
-          repository: work.repository,
-          taskId: work.id,
-          head: rig.base,
-          attempt: 2,
-          purpose: "retry",
-        }),
-      ],
-    }, null);
-    assert.ok(seeded.ok && seeded.value.status === "applied");
+    const { work, charge } = await seedHeldCorrection(rig, issueNumber);
     const bounds = createRunBounds(rig.deps, { deadline: DEADLINE });
     const context = await loadRepairContext(rig.deps, bounds);
     assert.ok(context);
@@ -322,7 +332,7 @@ Deno.test("a failed unpublished correction leaves its rejected head held", async
       rig.deps,
       context,
       work,
-      retry,
+      charge.id,
       "model run failed (unavailable)",
     );
     assert.deepEqual(failed, { kind: "progress", yield: true });
@@ -338,6 +348,39 @@ Deno.test("a failed unpublished correction leaves its rejected head held", async
       after.attemptMemory[0]?.entries[0]?.detail,
       "model run failed (unavailable)",
     );
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+Deno.test("a stale unpublished correction grant is retired without losing its held rejection", async () => {
+  const issueNumber = 98209;
+  const rig = await makeRig([issueNumber], 1);
+  try {
+    const { work, charge } = await seedHeldCorrection(rig, issueNumber);
+    rig.clock.advance(STALE_IMPLEMENTATION_INTENT_TTL_MS - 1);
+    const plan = () =>
+      planMatrixWave(rig.deps, {
+        ...rig.planOptions(),
+        runStartedAt: rig.clock.now(),
+        plannedAt: rig.clock.now(),
+        deadline: rig.clock.now() + 60 * 60_000,
+      });
+    assert.equal((await plan()).prepared, 0);
+    let observed = await snapshot(rig);
+    assert.deepEqual(observed.work[0]?.intent, work.intent);
+
+    rig.clock.advance(1);
+    assert.equal((await plan()).prepared, 0);
+    observed = await snapshot(rig);
+    const held = observed.work[0]!;
+    assert.equal(held.intent, null);
+    assert.ok(isIssueCandidateHeld(held));
+    assert.deepEqual(held.target, work.target);
+    assert.deepEqual(held.evidence, work.evidence);
+    assert.deepEqual(held.counters, work.counters);
+    assert.deepEqual(observed.reservations, [charge]);
+    assert.equal(rig.model.requests.length, 0);
   } finally {
     await rig.cleanup();
   }
