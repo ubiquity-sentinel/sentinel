@@ -4,8 +4,10 @@ import { runActionsMatrixAggregateCycles } from "../../src/host/matrix-actions.t
 import { rig } from "./matrix-actions-fixtures.ts";
 import { runFreshMatrixCells } from "./matrix-actions-cell-fixtures.ts";
 
-Deno.test("matrix readiness: a verified fast target publishes and reviews before its sibling cell arrives", async () => {
+Deno.test("matrix readiness: the fast target starts native review before publication or sibling arrival", async () => {
   const r = await rig();
+  const finish = Promise.withResolvers<void>();
+  let overlapWatchdog: ReturnType<typeof setTimeout> | undefined;
   try {
     const { planner, results, archive } = await runFreshMatrixCells(r, false);
     const self = r.github.get("ubiquity-sentinel/sentinel")!;
@@ -14,27 +16,8 @@ Deno.test("matrix readiness: a verified fast target publishes and reviews before
       port.prepareBaseRefresh = () =>
         Promise.reject(new Error("unchanged fixture base must not refresh"));
     }
-    self.reviewStatus = "pending";
-    foreign.reviewStatus = "pending";
-    let notify: (key: string) => void = () => {};
-    Object.assign(self, {
-      onReviewCompletion: (listener: (key: string) => void) => {
-        notify = listener;
-        return () => {
-          notify = () => {};
-        };
-      },
-    });
-    const submit = self.requestReview.bind(self);
-    self.requestReview = async (request) => {
-      const result = await submit(request);
-      const key = (request as { operationKey: string }).operationKey;
-      // The event arrives before the request's final state acknowledgement:
-      // it must survive the next progress yield and only prompt a fresh read.
-      notify(key);
-      return result;
-    };
     let siblingReady = false;
+    let concurrentReviews = false;
     let polls = 0;
     let activeWrites = 0;
     let peakWrites = 0;
@@ -45,7 +28,18 @@ Deno.test("matrix readiness: a verified fast target publishes and reviews before
     const originalCharges = before.value.snapshot.reservations.map((row) =>
       row.id
     );
-    const deps = await r.job("ready-aggregate", "repair");
+    const deps = await r.job("ready-aggregate", "repair", {
+      finish: finish.promise,
+      onStart(slug): void {
+        if (slug !== "ubiquity/ai.ubq.fi") return;
+        const fast = deps.candidateReviews.get("ubiquity-sentinel/sentinel");
+        const first = fast?.starts[0];
+        concurrentReviews = fast !== undefined && first !== undefined &&
+          fast.service.owns(first.requestId) &&
+          self.candidatePullRequests.size === 0;
+        finish.resolve();
+      },
+    });
     const result = await runActionsRepairHost({
       ...deps,
       model: {
@@ -103,35 +97,42 @@ Deno.test("matrix readiness: a verified fast target publishes and reviews before
           {
             pollWait: async (ms) => {
               polls++;
-              const observed = await input.state.readRepair();
-              assert.ok(
-                self.calls.includes("requestReview"),
-                "the fast target reaches native-review admission before waiting for its sibling: " +
-                  JSON.stringify({
-                    calls: self.calls.slice(-20),
-                    work: observed.ok && observed.value.status === "found"
-                      ? observed.value.snapshot.work.filter((row) =>
-                        row.repository.name === "sentinel"
-                      )
-                      : null,
-                  }),
-              );
-              assert.ok(
-                self.calls.includes("observeReview"),
-                "a matching completion received at a progress yield wakes observation before the wait expires",
-              );
-              assert.ok(
-                self.candidatePullRequests.size > 0,
-                "the real lifecycle publishes the fast candidate first",
-              );
-              assert.equal(
-                self.reviewStatus,
-                "pending",
-                "another target may progress while the first review is owned",
-              );
+              try {
+                assert.equal(polls, 1);
+                const fast = deps.candidateReviews.get(
+                  "ubiquity-sentinel/sentinel",
+                );
+                assert.ok(
+                  fast && fast.starts.length === 1,
+                  "the verified fast target reaches native review before its sibling arrives",
+                );
+                assert.ok(fast.service.owns(fast.starts[0].requestId));
+                assert.deepEqual(fast.starts[0].paths, ["repair.txt"]);
+                assert.equal(
+                  deps.candidateReviews.get("ubiquity/ai.ubq.fi")?.starts
+                    .length ?? 0,
+                  0,
+                );
+                const observed = await input.state.readRepair();
+                assert.ok(observed.ok && observed.value.status === "found");
+                const work = observed.value.snapshot.work.find((row) =>
+                  row.repository.name === "sentinel"
+                );
+                assert.equal(
+                  work?.target.candidateState?.preserved?.head,
+                  fast.starts[0].head,
+                );
+                assert.equal(work?.target.pr, null);
+                assert.equal(self.candidatePullRequests.size, 0);
+              } catch (error) {
+                finish.resolve();
+                throw error;
+              }
               siblingReady = true;
+              // A scheduling regression must fail the overlap assertion instead
+              // of leaving a scripted native result behind a frozen clock.
+              overlapWatchdog = setTimeout(finish.resolve, 30_000);
               r.clock.advance(ms);
-              return Promise.resolve();
             },
           },
         );
@@ -140,9 +141,30 @@ Deno.test("matrix readiness: a verified fast target publishes and reviews before
     assert.equal(result.status, "ran");
     assert.equal(polls, 1);
     assert.ok(
-      foreign.calls.includes("requestReview"),
-      "the later verified target publishes and starts review while the first remains pending",
+      concurrentReviews,
+      "the later target reaches native review while the fast review is still owned",
     );
+    for (const [slug, port] of r.github) {
+      const native = deps.candidateReviews.get(slug);
+      assert.ok(native);
+      assert.equal(native.starts.length, 1);
+      const [start] = native.starts;
+      assert.deepEqual(start.session.sent, [
+        "initialize",
+        "thread/start",
+        "review/start",
+      ]);
+      assert.equal(start.session.closed, 1);
+      assert.ok(native.completions.includes(start.requestId));
+      assert.equal(port.calls.includes("requestReview"), false);
+      const [pull] = port.candidatePullRequests.values();
+      assert.equal(port.candidatePullRequests.size, 1);
+      assert.equal(pull.head, start.head);
+      assert.deepEqual(native.comments, [{
+        pr: pull.number,
+        head: start.head,
+      }]);
+    }
     assert.equal(peakWrites, 1);
     assert.equal(casConflicts, 0);
     assert.ok(
@@ -170,6 +192,8 @@ Deno.test("matrix readiness: a verified fast target publishes and reviews before
       ),
     );
   } finally {
+    clearTimeout(overlapWatchdog);
+    finish.resolve();
     await r.cleanup();
   }
 });

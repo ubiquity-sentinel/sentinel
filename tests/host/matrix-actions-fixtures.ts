@@ -13,6 +13,7 @@ import {
   parseHostedExecutionIntentV1,
 } from "../../src/contracts/hosted-supervisor.ts";
 import type { GitHubIssueV1 } from "../../src/contracts/ports.ts";
+import type { RepositoryConfigV1 } from "../../src/contracts/repository-config.ts";
 import {
   portError,
   portOk,
@@ -31,12 +32,15 @@ import {
   createRepairStateStore,
   type RepairGitStateStore,
 } from "../../src/state/mod.ts";
+import { GitIssueCandidateReviewStore } from "../../src/state/issue-candidate-review-store.ts";
+import { DenoGitRunner } from "../../src/state/state-git.ts";
 import { FakeClock, FakeGithub, MemoryState } from "../repair/helpers.ts";
 import { gitRun, makeRemoteCtx, T0, testGitEnv } from "../state/helpers.ts";
 import { createHostedReviewOwnerCustody } from "../../src/host/review-owner-host.ts";
 import type { ReviewOwnerCustodyBroker } from "../../src/host/review-owner-custody.ts";
 import { response, snapshotWire } from "../github/merge-queue-fixtures.ts";
 import type { HttpRequestV1 } from "../../src/github/http.ts";
+import { matrixTargetReview } from "./matrix-ready-target-fixtures.ts";
 
 export const ROOT = decodeURIComponent(
   new URL("../../", import.meta.url).pathname,
@@ -304,6 +308,13 @@ export async function rig(
         ) => fastState!.writeRepair(next, expectedHead),
       },
     );
+  Object.assign(store, {
+    issueCandidateReviews: new GitIssueCandidateReviewStore({
+      scratchDir: root + "/candidate-reviews",
+      remoteUrl: remote.remoteUrl,
+      runner: new DenoGitRunner(root + "/home"),
+    }),
+  });
   const github = new Map<string, TargetGithub>();
   for (
     const [slug, base] of [[HOSTED_CONTROLLER_REPOSITORY, sha], [
@@ -405,14 +416,22 @@ export async function rig(
     );
     currentRun = runId;
   }
-  async function job(name: string, role: string) {
+  async function job(name: string, role: string, reviews: {
+    finish?: Promise<void>;
+    onStart?: (slug: string) => void;
+  } = {}) {
     const dir = root + "/" + name + "/runtime";
     await Deno.mkdir(root + "/" + name, { recursive: true });
     await checked(root, ["clone", "-q", root + "/seed", dir], env);
     jobs.set(name, dir);
+    const candidateReviews = new Map<
+      string,
+      ReturnType<typeof matrixTargetReview>
+    >();
     const input = {
       clock,
       workDir: dir,
+      candidateReviews,
       stateRemoteUrl: remote.remoteUrl,
       refreshSelf: () => Promise.resolve(sha),
       resolveRepository: () =>
@@ -470,9 +489,28 @@ export async function rig(
         config: { repository: { owner: string; name: string } },
       ) => github.get(config.repository.owner + "/" + config.repository.name)!,
       prepareTarget: async (
-        config: { repository: { name: string } },
+        config: RepositoryConfigV1,
         source: string,
       ) => {
+        const slug = config.repository.owner + "/" + config.repository.name;
+        if (role === "repair" && !candidateReviews.has(slug)) {
+          candidateReviews.set(
+            slug,
+            matrixTargetReview({
+              config,
+              state: store,
+              clock,
+              controllerSha: sha,
+              github: github.get(slug)!,
+              source,
+              checkout: root + "/" + name + "/review-" + config.repository.name,
+              custody: root + "/custody-" + config.repository.name,
+              env,
+              finish: reviews.finish,
+              onStart: () => reviews.onStart?.(slug),
+            }),
+          );
+        }
         if (config.repository.name === "sentinel") return;
         try {
           await Deno.stat(source);
