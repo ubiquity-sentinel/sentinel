@@ -319,7 +319,7 @@ export async function executeMerge(
     context,
     record,
     now,
-    "attribute",
+    "merge",
   );
   if (ciGate !== null) return ciGate;
   // A protected-path change is reviewed and tested, but only its owner
