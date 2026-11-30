@@ -5,7 +5,7 @@ import {
   type IssueCandidatePhaseV1,
   type IssueCandidateReviewRowV1,
 } from "../../src/contracts/issue-candidate-review.ts";
-import { portOk } from "../../src/contracts/ports.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
 import { CandidateReviewService } from "../../src/github/candidate-review-service.ts";
 import { CLOSE_BOUND_MS } from "../../src/github/codex-reviewer.ts";
@@ -42,6 +42,7 @@ async function fixture(
   name: string,
   acquire = checkout(),
   captureGate?: Promise<void>,
+  rejectReady = false,
 ) {
   const snapshot = await snapshotFixture();
   const repository = { ...REPO, name };
@@ -190,6 +191,11 @@ async function fixture(
       read: (_repository, _key, phase) =>
         Promise.resolve(portOk(rows.get(phase) ?? null)),
       append: (row) => {
+        if (rejectReady && row.phase === "ready") {
+          return Promise.resolve(
+            portError("invalid", "fixture declined ready save"),
+          );
+        }
         rows.set(row.phase, row);
         return Promise.resolve(portOk("applied"));
       },
@@ -329,4 +335,20 @@ Deno.test("candidate drain interrupts one owned turn and awaits its settled clos
   assert.equal(cell.session.closed, 1);
   assert.equal(cell.service.nextCompletion(), null);
   assert.equal((await cell.service.submit(cell.input)).ok, false);
+});
+
+Deno.test("candidate drain reports a completed verdict whose ready save failed", async () => {
+  const cell = await fixture("failed-ready-save", checkout(), undefined, true);
+  assert.deepEqual(await cell.service.submit(cell.input), portOk("submitted"));
+  cell.finishNative();
+  const report = await cell.service.drain({
+    deadline: Date.now() + CLOSE_BOUND_MS,
+    interrupt: false,
+  });
+  assert.equal(cell.session.closed, 1);
+  assert.equal(cell.rows.has("ready"), false);
+  assert.equal(report.operations[0]?.processSettled, true);
+  assert.equal(report.operations[0]?.durable, false);
+  assert.equal(report.operations[0]?.outcome, "faulted");
+  assert.equal(report.ok, false);
 });

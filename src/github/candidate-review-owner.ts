@@ -1,6 +1,6 @@
 import {
+  issueCandidateAttemptKey,
   type IssueCandidateIntentV1,
-  issueCandidateKey,
   parseIssueCandidateReviewRowV1,
 } from "../contracts/issue-candidate-review.ts";
 import {
@@ -53,7 +53,7 @@ export async function parseCandidateReviewOwnerRegistration(
   if (
     intent.phase !== "intent" ||
     requestId(intent.requestId) !==
-      `issue-review:${await issueCandidateKey(intent.binding)}`
+      `issue-review:${await issueCandidateAttemptKey(intent)}`
   ) fail("$.intent", "invalid_lifecycle", "candidate review intent mismatch");
   return {
     intent,

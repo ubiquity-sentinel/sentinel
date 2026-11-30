@@ -1,6 +1,6 @@
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
-  issueCandidateKey,
+  issueCandidateAttemptKey,
   type IssueCandidateReadyV1,
   type IssueCandidateReviewPortV1,
 } from "../contracts/issue-candidate-review.ts";
@@ -30,6 +30,7 @@ type CheckoutLease = () => (() => void) | null;
 const STOPPED = "candidate review admission is closed";
 const UNSETTLED = "candidate review owner did not settle";
 const CLOSE_UNPROVED = "candidate review process close is unproved";
+const READY_UNPROVED = "candidate review ready save is unproved";
 
 /** Owns the checkout and native process from preparation through close. */
 export class CandidateReviewOperation {
@@ -38,6 +39,7 @@ export class CandidateReviewOperation {
   finished = false;
   attempted = false;
   processSettled = true;
+  resultCompleted = false;
   phase: ReviewDrainOperationV1["phase"] = "none";
   fault: string | null = null;
   private prepared: PreparedStructuredReviewV1 | undefined;
@@ -128,9 +130,10 @@ export class CandidateReviewOperation {
   }
 
   report(): ReviewDrainOperationV1 {
-    const fault = this.fault ?? (!this.finished ? UNSETTLED : null) ??
-      (!this.processSettled ? CLOSE_UNPROVED : null);
     const durable = this.phase === "ready";
+    const fault = this.fault ?? (!this.finished ? UNSETTLED : null) ??
+      (!this.processSettled ? CLOSE_UNPROVED : null) ??
+      (this.resultCompleted && !durable ? READY_UNPROVED : null);
     return {
       operationKey: this.requestId,
       outcome: fault !== null ? "faulted" : durable ? "recoverable" : "settled",
@@ -180,7 +183,7 @@ export class CandidateReviewLifecycle {
     }>
   > {
     try {
-      const key = await issueCandidateKey(input.intent.binding);
+      const key = await issueCandidateAttemptKey(input.intent);
       if (this.draining) return portError("unavailable", STOPPED);
       const requestId = `issue-review:${key}`;
       if (requestId !== input.intent.requestId) {
@@ -249,9 +252,21 @@ export class CandidateReviewLifecycle {
   }
 
   owns(requestId: string): boolean {
+    return this.ownerStatus(requestId) === "live";
+  }
+
+  ownerStatus(requestId: string): "live" | "ended" | null {
     const op = this.operations.get(requestId.slice("issue-review:".length));
-    return op !== undefined && op.requestId === requestId &&
-      (!op.finished || !op.processSettled);
+    if (op === undefined || op.requestId !== requestId) return null;
+    if (!op.finished || !op.processSettled) return "live";
+    // An attempt that only observed somebody else's durable row did not
+    // acquire that running claim and cannot prove its owner's process closed.
+    return op.phase === "running" || op.phase === "ready" ? "ended" : null;
+  }
+
+  recordDurableReady(requestId: string): void {
+    const op = this.operations.get(requestId.slice("issue-review:".length));
+    if (op?.requestId === requestId) op.phase = "ready";
   }
 
   nextCompletion(): Promise<void> | null {

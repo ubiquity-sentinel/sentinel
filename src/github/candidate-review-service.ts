@@ -1,6 +1,8 @@
 import type { GitSha, WorkItemId } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
+import type { HostedExecutionIntentV1 } from "../contracts/hosted-supervisor.ts";
 import {
+  issueCandidateAttemptKey,
   type IssueCandidateIntentV1,
   issueCandidateKey,
   type IssueCandidateReadyV1,
@@ -54,6 +56,7 @@ export interface CandidateReviewServiceOptionsV1 {
   baseBranch: string;
   controllerRevision: GitSha;
   ownerRunId: string;
+  ownerExecution?: HostedExecutionIntentV1;
   clock: Clock;
   state: StateReadView;
   store: IssueCandidateReviewStoreV1;
@@ -72,6 +75,10 @@ export interface CandidateReviewServiceOptionsV1 {
   custody?: CandidateReviewOwnerCustodyV1;
   pauseBeforeRetry?: (milliseconds: number) => Promise<void>;
   acquireReviewCheckout?: () => (() => void) | null;
+  readOwnerStatus?(
+    running: IssueCandidateRunningV1,
+    deadline: number,
+  ): Promise<PortResultV1<"live" | "ended">>;
 }
 
 /** Native issue review of the exact preserved candidate before it is published. */
@@ -103,6 +110,22 @@ export class CandidateReviewService implements CandidateReviewRuntime {
 
   owns(requestId: string): boolean {
     return this.lifecycle.owns(requestId);
+  }
+
+  async ownerStatus(
+    running: IssueCandidateRunningV1,
+    deadline: number,
+  ): Promise<PortResultV1<"live" | "ended">> {
+    const local = this.lifecycle.ownerStatus(running.requestId);
+    if (local === "live") return portOk(local);
+    if (
+      local === "ended" &&
+      running.execution.ownerRunId === this.options.ownerRunId
+    ) {
+      return portOk(local);
+    }
+    return await this.options.readOwnerStatus?.(running, deadline) ??
+      portError("unavailable", "candidate review owner evidence unavailable");
   }
 
   nextCompletion(): Promise<void> | null {
@@ -154,7 +177,8 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     if (
       current === undefined ||
       canonicalStringify(current) !== canonicalStringify(record) ||
-      !isIssueCandidateHeld(current) || attempt?.key !== key ||
+      !isIssueCandidateHeld(current) || attempt?.attemptKey !== key ||
+      attempt.key !== await issueCandidateKey(intent.binding) ||
       attempt.round !== intent.round || reservation === undefined ||
       reservation.purpose !== "review_request" ||
       reservation.outcome !== "reserved" ||
@@ -223,12 +247,15 @@ export class CandidateReviewService implements CandidateReviewRuntime {
   ): ReturnType<CandidateReviewRuntime["run"]> {
     const { options } = this;
     const { binding, requestId } = intent;
-    const key = await issueCandidateKey(binding);
+    const key = await issueCandidateAttemptKey(intent);
     const checkedTask = await checkReviewTaskStatement(task);
     const repository = canonicalStringify(options.repository);
     const preserved = record.target.candidateState?.preserved;
     if (
       !checkedTask.ok || requestId !== `issue-review:${key}` ||
+      (intent.attempt !== undefined &&
+        (intent.attempt.latestStartAt !== latestStartAt ||
+          intent.attempt.settleBy !== settleBy)) ||
       binding.taskId !== record.id ||
       canonicalStringify(binding.repository) !== repository ||
       canonicalStringify(record.repository) !== repository ||
@@ -254,6 +281,11 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     const prior = await options.store.read(options.repository, key, "ready");
     if (!prior.ok) return prior;
     if (prior.value !== null) return await this.reuse(prior.value, intent);
+    const terminal = await options.store.read(options.repository, key, "dead");
+    if (!terminal.ok) return terminal;
+    if (terminal.value !== null) {
+      return portError("conflict", "candidate review attempt has ended");
+    }
     const started = await options.store.read(
       options.repository,
       key,
@@ -345,6 +377,9 @@ export class CandidateReviewService implements CandidateReviewRuntime {
           ...intent,
           phase: "running",
           execution,
+          ...(intent.version === "v2" && options.ownerExecution
+            ? { ownerExecution: options.ownerExecution }
+            : {}),
         };
         const saved = await options.store.append(running);
         if (!saved.ok) return saved;
@@ -391,6 +426,7 @@ export class CandidateReviewService implements CandidateReviewRuntime {
     };
     const verified = await this.reuse(ready, intent);
     if (!verified.ok) return verified;
+    if (operation !== undefined) operation.resultCompleted = true;
     this.pendingReady.set(key, ready);
     return await this.flushReady(key, ready, settleBy);
   }
@@ -402,12 +438,13 @@ export class CandidateReviewService implements CandidateReviewRuntime {
   }): Promise<PortResultV1<IssueCandidateReadyV1 | null>> {
     const { running, deadline } = input;
     try {
-      const key = await issueCandidateKey(running.binding);
+      const key = await issueCandidateAttemptKey(running);
       const ready = this.pendingReady.get(key);
       if (ready === undefined) return portOk(null);
       const { turnId, resultId, actual } = ready.execution;
+      const { ownerExecution: _ownerExecution, ...runningIdentity } = running;
       const expected: IssueCandidateReadyV1 = {
-        ...running,
+        ...runningIdentity,
         phase: "ready",
         execution: { ...running.execution, turnId, resultId, actual },
         result: ready.result,
@@ -460,6 +497,7 @@ export class CandidateReviewService implements CandidateReviewRuntime {
             });
           } catch { /* The exact result has already been read back. */ }
         }
+        this.lifecycle.recordDurableReady(ready.requestId);
         return portOk(ready);
       }
       for (const result of [saved, read]) {
