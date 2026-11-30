@@ -39,6 +39,36 @@ export function candidateReviewDeferred(detail: string): StepResultV1 {
   return { kind: "deferred", detail };
 }
 
+/** Re-read admission and the exact verdict-bound task at the disposition boundary. */
+export async function guardCandidateVerdictTask(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  binding: Pick<IssueCandidateBindingV1, "issueNumber" | "taskDigest">,
+): Promise<StepResultV1 | null> {
+  const task = await readReviewTaskStatement(deps, record);
+  if (task === null || typeof task === "string") {
+    return candidateReviewDeferred(
+      "candidate review task statement unavailable",
+    );
+  }
+  if (
+    task.issueNumber !== binding.issueNumber ||
+    task.digest !== binding.taskDigest
+  ) {
+    return candidateReviewDeferred(
+      "candidate task changed since native review",
+    );
+  }
+  if (deps.clock.now() >= context.bounds.runDeadline) {
+    return {
+      kind: "margin",
+      detail: "candidate task observation crossed the run deadline",
+    };
+  }
+  return null;
+}
+
 export async function readCandidateReviewInput(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,

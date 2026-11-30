@@ -91,18 +91,6 @@ export async function reconcileCandidateAlreadyOnBase(
       detail: "candidate base moved during inclusion observation",
     };
   }
-  const task = await readReviewTaskStatement(deps, record);
-  if (task === "read_failed") {
-    return {
-      kind: "deferred",
-      detail: "candidate task observation unavailable during base inclusion",
-    };
-  }
-  if (
-    !task || typeof task === "string" || task.digest !== proof.input.task.digest
-  ) {
-    return null;
-  }
   const now = deps.clock.now();
   if (now >= deadline) {
     return {
@@ -110,7 +98,8 @@ export async function reconcileCandidateAlreadyOnBase(
       detail: "candidate base observation crossed run deadline",
     };
   }
-  return persistWork(
+  let requalify = false;
+  const persisted = await persistWork(
     deps,
     context,
     markTerminalBlocked(
@@ -120,5 +109,34 @@ export async function reconcileCandidateAlreadyOnBase(
       now,
     ),
     context.head ?? undefined,
+    async () => {
+      const task = await readReviewTaskStatement(deps, record);
+      if (task === "read_failed") {
+        return {
+          kind: "deferred",
+          detail:
+            "candidate task observation unavailable during base inclusion",
+        };
+      }
+      const { issueNumber, taskDigest } = proof.ready.binding;
+      if (
+        !task || typeof task === "string" || task.issueNumber !== issueNumber ||
+        task.digest !== taskDigest
+      ) {
+        requalify = true;
+        return {
+          kind: "deferred",
+          detail: "candidate task changed during base inclusion",
+        };
+      }
+      if (deps.clock.now() >= deadline) {
+        return {
+          kind: "margin",
+          detail: "candidate base observation crossed run deadline",
+        };
+      }
+      return null;
+    },
   );
+  return requalify ? null : persisted;
 }

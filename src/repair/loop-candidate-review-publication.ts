@@ -44,6 +44,7 @@ import {
   candidateReviewDeferred,
   candidateReviewDisposition,
   type CandidateReviewInput,
+  guardCandidateVerdictTask,
   nativeCandidateCompletion,
   readCandidateReviewInput,
   readCandidateReviewPhase,
@@ -255,7 +256,7 @@ export async function guardCandidatePublication(
     const pull = await observeCandidatePull(deps, context, record, config);
     if ("kind" in pull) return pull;
   }
-  return null;
+  return guardCandidateVerdictTask(deps, context, record, proof.ready.binding);
 }
 
 function receiptMatchesReady(
@@ -383,6 +384,10 @@ export async function continueCandidatePublication(
       detail: "candidate review publication crossed the run deadline",
     };
   }
+  const guardTask = () =>
+    guardCandidateVerdictTask(deps, context, record, ready.binding);
+  const commentGuard = await guardTask();
+  if (commentGuard !== null) return commentGuard;
   const published = await input.port.publish({
     record,
     ready,
@@ -450,6 +455,8 @@ export async function continueCandidatePublication(
         previousBindingDigest: await canonicalStringifySha256(predecessor),
       }),
     };
+    const bindingGuard = await guardTask();
+    if (bindingGuard !== null) return bindingGuard;
     const saved = await input.store.append(row);
     if (
       !saved.ok || (saved.value !== "applied" && saved.value !== "duplicate")
@@ -491,19 +498,25 @@ export async function continueCandidatePublication(
     clearIntent(clearIssueCandidateMode(record), now),
     now,
   );
-  return persistTransition(deps, context, (draft) => {
-    replaceWorkMutation({
-      ...delivered,
-      evidence: mergeEvidence(delivered.evidence, [
-        { kind: "review_receipt", ref: reviewEvidenceRef(receipt.id) },
-        {
-          kind: "review_receipt",
-          ref:
-            `artifact:issue-review-first/v1/bound/${input.attemptKey}/${readyDigest}/${pull.number}`,
-        },
-        { kind: "review_receipt", ref: REVIEW_FIRST_MIGRATED_REF },
-      ]),
-    })(draft);
-    if (!prior) draft.reviews.push(receipt);
-  });
+  return persistTransition(
+    deps,
+    context,
+    (draft) => {
+      replaceWorkMutation({
+        ...delivered,
+        evidence: mergeEvidence(delivered.evidence, [
+          { kind: "review_receipt", ref: reviewEvidenceRef(receipt.id) },
+          {
+            kind: "review_receipt",
+            ref:
+              `artifact:issue-review-first/v1/bound/${input.attemptKey}/${readyDigest}/${pull.number}`,
+          },
+          { kind: "review_receipt", ref: REVIEW_FIRST_MIGRATED_REF },
+        ]),
+      })(draft);
+      if (!prior) draft.reviews.push(receipt);
+    },
+    undefined,
+    guardTask,
+  );
 }

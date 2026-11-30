@@ -192,6 +192,7 @@ export async function persistTransition(
   context: LoopContextV1,
   mutate: (draft: RepairStateSnapshotV1) => void,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1> {
   for (let attempt = 1; attempt <= CHECKPOINT_CAS_ATTEMPTS; attempt++) {
     const written = await persistTransitionOnce(
@@ -199,6 +200,7 @@ export async function persistTransition(
       context,
       mutate,
       proofHead,
+      beforeWrite,
     );
     // A proof bound to one exact head can never be satisfied once the head
     // provably moved (the CAS store never rewinds), so a recomputation would
@@ -224,6 +226,7 @@ async function persistTransitionOnce(
   context: LoopContextV1,
   mutate: (draft: RepairStateSnapshotV1) => void,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1 | { kind: "lost_cas" }> {
   // Safe snapshot synchronization: the durable cooldown gate writes
   // githubCooldowns through the SAME repair state store, so the authoritative
@@ -304,6 +307,11 @@ async function persistTransitionOnce(
     parsed = parseRepairStateSnapshotV1(draft);
   } catch {
     return { kind: "state_error", detail: "invalid persisted transition" };
+  }
+  // A live external proof can change while preparing or retrying the CAS.
+  if (beforeWrite !== undefined) {
+    const refusal = await beforeWrite();
+    if (refusal !== null) return refusal;
   }
   const written = await deps.state.writeRepair(parsed, synchronized.head);
   if (written.ok && written.value.status === "applied") {
@@ -424,6 +432,7 @@ export function persistWork(
   context: LoopContextV1,
   next: WorkRecordV1,
   proofHead?: GitSha,
+  beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1> {
   // Per-record no-progress budget (run fairness): ONE execution of the
   // selected record either advanced its durable shape or only re-armed state.
@@ -444,5 +453,6 @@ export function persistWork(
     context,
     replaceWorkMutation(counted),
     proofHead,
+    beforeWrite,
   );
 }

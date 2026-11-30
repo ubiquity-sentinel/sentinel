@@ -38,6 +38,7 @@ import {
   candidateReviewDeferred,
   candidateReviewDisposition,
   type CandidateReviewInput,
+  guardCandidateVerdictTask,
   nativeCandidateCompletion,
   readCandidateReviewInput,
   readCandidateReviewPhase,
@@ -125,6 +126,8 @@ async function finishCandidateReview(
   const now = deps.clock.now();
   const counted = countCandidateRound(record, ready.round, now);
   const disposition = candidateReviewDisposition(ready, input.task);
+  const guardTask = () =>
+    guardCandidateVerdictTask(deps, settled, record, ready.binding);
   if (disposition.kind === "correct") {
     const findings = candidateCorrectionFindings(ready);
     if (findings.length === 0) {
@@ -150,6 +153,7 @@ async function finishCandidateReview(
           feedbackDigest,
         }, now),
         settled.head ?? undefined,
+        guardTask,
       );
     }
     return candidateReviewDeferred("candidate review requires correction");
@@ -165,6 +169,7 @@ async function finishCandidateReview(
       settled,
       markBlocked(counted, semanticRefusalKind(reason), reason, now),
       settled.head ?? undefined,
+      guardTask,
     );
   }
   if (counted !== record) {
