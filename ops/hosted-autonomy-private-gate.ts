@@ -7,7 +7,9 @@ import {
   checkReviewTaskStatement,
   type ReviewReceiptV1,
   reviewTaskStatementDigest,
+  type ReviewTaskStatementV1,
 } from "../src/contracts/review-receipt.ts";
+import { hasTakeoverCustody } from "../src/github/existing-pr-takeover-provenance.ts";
 import {
   isLocalRepairIssue,
   issueAuthorAdmitted,
@@ -18,6 +20,7 @@ import {
   privateGateMergeIntentReference,
   privateGateReceiptReference,
 } from "../src/repair/keys.ts";
+import { privateGateQueueAhead } from "../src/repair/private-gate-delivery-queue.ts";
 import { currentMergeReviewReceipt } from "../src/repair/private-gate-delivery.ts";
 import {
   evaluatePrivateGate,
@@ -44,6 +47,12 @@ import {
   type HostedAutonomyScopeV1,
   hostedPassDeadlineReached,
 } from "./hosted-autonomy-scopes.ts";
+import {
+  latestAuthorizingReceipt,
+  parkedStep,
+  preMergeGate,
+  spentDeliveryAdmissible,
+} from "./hosted-autonomy-spent-delivery.ts";
 import type {
   HostedAutonomyPullV1,
   HostedAutonomyRecordV1,
@@ -57,7 +66,12 @@ interface GateAdmission {
 }
 
 type SubjectRead =
-  | { kind: "current"; subject: PrivateGateSubjectV1 }
+  | {
+    kind: "current";
+    subject: PrivateGateSubjectV1;
+    pull: HostedAutonomyPullV1;
+    task: ReviewTaskStatementV1;
+  }
   | { kind: "refused"; reason: string };
 
 /** Authenticate the live issue and exact open publication before any gate effect. */
@@ -115,6 +129,8 @@ async function readSubject(
   }
   return {
     kind: "current",
+    pull,
+    task: task.statement,
     subject: {
       workId: record.id,
       pullNumber: pr,
@@ -242,8 +258,11 @@ export function privateGateOwnerHandoff(
 }
 
 /** Maintenance reads only. The runtime owns gate effects and executes the merge intent. */
-export async function authorizePrivateGateMerge(
+async function readPrivateGateMerge(
   input: GateAdmission,
+  beforeIntent: (
+    current: Extract<SubjectRead, { kind: "current" }>,
+  ) => Promise<string | null>,
 ): Promise<GateRead> {
   const { context, scope, record, review } = input;
   const gate = scope.surface?.privateGate;
@@ -287,8 +306,15 @@ export async function authorizePrivateGateMerge(
     const checks = verified.kind === "changed_ci"
       ? undefined
       : await scope.surface?.privateGateChecks?.(subject.head);
-    const beforeIntent = await readSubject(input);
-    if (beforeIntent.kind === "refused") return beforeIntent;
+    const target = checks == null
+      ? null
+      : privateGateTargetCheckState(record.repository, checks);
+    if (verified.kind === "passed" && target?.kind === "ready") {
+      const refusal = await beforeIntent(current);
+      if (refusal !== null) return { kind: "refused", reason: refusal };
+    }
+    const finalRead = await readSubject(input);
+    if (finalRead.kind === "refused") return finalRead;
     if (await context.readTip(scope) !== subject.base) {
       return { kind: "refused", reason: "base_moved" };
     }
@@ -299,10 +325,9 @@ export async function authorizePrivateGateMerge(
         paths: verified.paths,
       };
     }
-    if (checks === null || checks === undefined) {
+    if (target === null) {
       return { kind: "refused", reason: "target_checks_unavailable" };
     }
-    const target = privateGateTargetCheckState(record.repository, checks);
     if (target.kind !== "ready") {
       return {
         kind: "refused",
@@ -320,11 +345,75 @@ export async function authorizePrivateGateMerge(
     if (verified.kind === "failed") {
       return { kind: "runtime", reason: "private_gate_failed" };
     }
-    return {
-      kind: "authorized",
-      reference: privateGateReceiptReference(verified.receipt),
-    };
+    const reference = privateGateReceiptReference(verified.receipt);
+    const intentKey = record.intent?.key;
+    if (
+      intentKey !== undefined &&
+      intentKey !== mergeIntentKey(subject.pullNumber, subject.head) &&
+      intentKey !== privateGateMergeIntentKey(
+          subject.pullNumber,
+          subject.head,
+          reference,
+        )
+    ) return { kind: "refused", reason: "private_gate_merge_intent_changed" };
+    return { kind: "authorized", reference };
   } catch {
     return { kind: "refused", reason: "private_gate_unavailable" };
   }
+}
+
+/** Use the launcher's own live merge checks when testing another row's place. */
+async function verifiedPrivateGatePeer(
+  input: GateAdmission,
+  record: HostedAutonomyRecordV1,
+): Promise<boolean> {
+  const { context, scope } = input;
+  if (
+    hasTakeoverCustody(record) ||
+    (parkedStep(record) && !spentDeliveryAdmissible(record, context.snapshot))
+  ) return false;
+  const review = await currentMergeReviewReceipt(context.snapshot, record);
+  if (review === null) return false;
+  const result = await readPrivateGateMerge(
+    { ...input, record, review },
+    async ({ subject, pull, task }) => {
+      const latest = latestAuthorizingReceipt(context.snapshot, record, task);
+      if (latest.kind !== "authorized" || latest.receipt.id !== review.id) {
+        return "private_gate_current_head_review_required";
+      }
+      const { refusal } = await preMergeGate({
+        context,
+        scope,
+        record,
+        receipt: review,
+        pull,
+        baseTip: subject.base,
+        tipGreen: new Map(),
+      });
+      return refusal;
+    },
+  );
+  return result.kind === "authorized";
+}
+
+export async function authorizePrivateGateMerge(
+  input: GateAdmission,
+  eligible: (record: HostedAutonomyRecordV1) => boolean,
+): Promise<GateRead> {
+  const { context, record } = input;
+  return await readPrivateGateMerge(input, async ({ subject }) => {
+    const deadlineReached = () => hostedPassDeadlineReached(context);
+    const ahead = await privateGateQueueAhead(
+      context.snapshot,
+      record,
+      subject.base,
+      deadlineReached,
+      (peer) =>
+        eligible(peer)
+          ? verifiedPrivateGatePeer(input, peer)
+          : Promise.resolve(false),
+    );
+    if (deadlineReached()) return "private_gate_deadline";
+    return ahead === null ? null : `private_gate_queue:${ahead.id}`;
+  });
 }

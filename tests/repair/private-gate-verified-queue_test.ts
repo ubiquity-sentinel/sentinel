@@ -1,0 +1,363 @@
+import assert from "node:assert/strict";
+import type { GitSha } from "../../src/contracts/brands.ts";
+import { portOk } from "../../src/contracts/ports.ts";
+import {
+  type PrivateGateBindingV1,
+  type PrivateGateDecisionV1,
+  type PrivateGateDeliveryPortV1,
+  privateGateKey,
+  type PrivateGateLandingV1,
+  privateGateRef,
+  type PrivateGateSubjectV1,
+} from "../../src/contracts/private-gate.ts";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
+import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
+import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
+import { reviewOperationKey, reviewReceiptId } from "../../src/repair/keys.ts";
+import { runRepairCycle } from "../../src/repair/loop.ts";
+import { SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
+import { check } from "./ci-first-rig.ts";
+import { APP, queueRig } from "./delivery-queue-rig.ts";
+import { completedReceipt } from "./loop-review-fixtures.ts";
+import { MINUTE, sha } from "./review-round-cap-rig.ts";
+
+const REPOSITORY = {
+  owner: "example-org",
+  name: "repair-target",
+  installationId: 7,
+};
+const LOW = 1;
+const HIGH = 2;
+const pullNumber = (issue: number) => 100 + issue;
+const candidateHead = (issue: number) => sha(0x100 + issue);
+
+type GateOutcome = "passed" | "failed" | "waiting" | "unavailable" | "stale";
+
+async function gateDecision(
+  subject: PrivateGateSubjectV1,
+  outcome: GateOutcome,
+): Promise<PrivateGateDecisionV1> {
+  if (outcome === "unavailable") throw new Error("gate read unavailable");
+  if (outcome === "waiting") return { kind: "waiting", reason: "run pending" };
+  const binding: PrivateGateBindingV1 = {
+    ...subject,
+    target: { fullName: `${REPOSITORY.owner}/${REPOSITORY.name}`, id: 7 },
+    gate: { fullName: "example-org/ci-gate", id: 9 },
+    workflowId: 12,
+    workflowPath: ".github/workflows/ci.yml",
+    workflowBlob: SHA1,
+    event: "workflow_dispatch",
+    expectedJobs: ["validate"],
+    tree: SHA3,
+    base: outcome === "stale" ? SHA2 : subject.base,
+  };
+  const key = await privateGateKey(binding);
+  const verdict = outcome === "failed" ? "failed" : "passed";
+  return {
+    kind: verdict,
+    receipt: {
+      version: 1,
+      request: {
+        version: 1,
+        binding,
+        key,
+        ref: privateGateRef(key),
+        commit: SHA2,
+      },
+      run: {
+        id: subject.issueNumber,
+        runNumber: subject.issueNumber,
+        attempt: 1,
+      },
+      outcome: verdict,
+      jobs: [{
+        id: subject.issueNumber,
+        name: "validate",
+        runnerId: 10,
+        conclusion: verdict === "passed" ? "success" : "failure",
+      }],
+      url:
+        `https://github.com/example-org/ci-gate/actions/runs/${subject.issueNumber}`,
+    },
+  };
+}
+
+async function reviewed(issue: number, base = SHA1) {
+  const pr = pullNumber(issue);
+  const head = candidateHead(issue);
+  return completedReceipt(pr, head, base, {
+    id: await reviewReceiptId(reviewOperationKey(pr, head, 1), head),
+    repository: REPOSITORY,
+    expectedReviewer: APP,
+    observedReviewer: APP,
+    requestId: `review-${issue}`,
+    resultId: `result-${issue}`,
+    taskAcceptance: {
+      issueNumber: issue,
+      taskDigest: await reviewTaskStatementDigest({
+        issueNumber: issue,
+        title: `issue ${issue}`,
+        body: "",
+      }),
+      verdict: "fulfilled",
+      evidence: ["The candidate fulfills the task."],
+    },
+  });
+}
+
+async function fixture(options: {
+  enroll?: boolean;
+  lowGate?: GateOutcome;
+  lowBase?: GitSha;
+  lowReview?: boolean;
+  lowFailedCheck?: boolean;
+  lowIssue?: "edited" | "opted_out";
+  gateOutcome?: (issue: number, mode: "advance" | "verify") => GateOutcome;
+} = {}) {
+  const queue = await queueRig(2, {
+    repository: REPOSITORY,
+    reviewer: APP,
+    reviews: [
+      await reviewed(HIGH),
+      ...(options.lowReview === false
+        ? []
+        : [await reviewed(LOW, options.lowBase)]),
+    ],
+    shape: (records) =>
+      records.toReversed().map((row): WorkRecordV1 => ({
+        ...row,
+        nextStep: "delivery",
+        target: {
+          ...row.target,
+          base: row.related.issueNumber === LOW
+            ? options.lowBase ?? SHA1
+            : SHA1,
+        },
+        createdAt: row.related.issueNumber === HIGH ? T0 - 4_000 : T0 - 2_000,
+        updatedAt: row.related.issueNumber === HIGH ? T0 - 1_000 : T0,
+        counters: { ...row.counters, reviewRounds: 1 },
+      })),
+  });
+  const { github } = queue;
+  const readIssue = github.readIssue.bind(github);
+  github.readIssue = async (issue) => {
+    const read = await readIssue(issue);
+    if (issue !== LOW || !read.ok || read.value === null) return read;
+    return portOk({
+      ...read.value,
+      ...(options.lowIssue === "edited"
+        ? { body: "The task was edited." }
+        : {}),
+      ...(options.lowIssue === "opted_out"
+        ? { labels: ["sentinel:skip"] }
+        : {}),
+    });
+  };
+  if (options.lowFailedCheck) {
+    github.checksByHead.set(candidateHead(LOW), [
+      {
+        ...check("validate", candidateHead(LOW), "failure"),
+        app: "github-actions",
+      },
+    ]);
+  }
+  const calls: { issue: number; mode: "advance" | "verify" }[] = [];
+  const landings: PrivateGateLandingV1[] = [];
+  const gate: PrivateGateDeliveryPortV1 = {
+    evaluate: (subject, mode) => {
+      calls.push({ issue: subject.issueNumber, mode });
+      return gateDecision(
+        subject,
+        options.gateOutcome?.(subject.issueNumber, mode) ??
+          (subject.issueNumber === LOW
+            ? options.lowGate ?? "passed"
+            : "passed"),
+      );
+    },
+    recordLanding(landing) {
+      landings.push(landing);
+      return Promise.resolve(portOk(undefined));
+    },
+  };
+  const launcherSurface = github.launcherSurface.bind(github);
+  github.launcherSurface = () => {
+    const ordinary = launcherSurface();
+    return {
+      ...ordinary,
+      readBaseTip: (ref) =>
+        ref === "development"
+          ? ordinary.readBaseTip(ref)
+          : Promise.resolve(github.heads.get(ref) ?? null),
+      readIssueFacts: async (issue) => {
+        const facts = await ordinary.readIssueFacts?.(issue);
+        return facts == null ? null : {
+          ...facts,
+          labels: issue === LOW && options.lowIssue === "opted_out"
+            ? ["sentinel:skip"]
+            : [],
+        };
+      },
+      ...(options.enroll === false ? {} : {
+        privateGate: gate,
+        privateGateChecks: async (head) => {
+          const result = await github.readChecks(head as GitSha);
+          return result.ok ? result.value.checks : null;
+        },
+      }),
+    };
+  };
+  if (options.enroll !== false) {
+    Object.defineProperty(github, "privateGate", { value: gate });
+  }
+  const callsAtMerge: typeof calls[number][][] = [];
+  const merge = github.mergePullRequest.bind(github);
+  Object.assign(github, {
+    readCommitTree: () => Promise.resolve(portOk(SHA3)),
+    mergePullRequest: async (request: Parameters<typeof merge>[0]) => {
+      callsAtMerge.push([...calls]);
+      const base = github.remoteBase;
+      const result = await merge(request);
+      const pull = github.pulls.get(request.pullRequestNumber);
+      if (
+        result.ok && result.value.outcome === "merged" && pull !== undefined
+      ) {
+        pull.mergedOnto = base;
+      }
+      return result;
+    },
+  });
+  const runtime = async () =>
+    await runRepairCycle(queue.deps, {
+      deadline: queue.clock.now() + 60 * MINUTE,
+      stepLimit: 1,
+    });
+  return { ...queue, calls, callsAtMerge, landings, runtime };
+}
+
+function mergeIntentOwners(
+  writes: readonly RepairStateSnapshotV1[],
+): number[] {
+  return [
+    ...new Set(
+      writes.flatMap((snapshot) =>
+        snapshot.work.filter((row) => row.intent?.kind === "merge")
+          .map((row) => row.related.issueNumber!)
+      ),
+    ),
+  ];
+}
+
+Deno.test("private gate repair cycle elects the lowest verified issue despite older delivery peers", async () => {
+  const rig = await fixture();
+  const before = await rig.snapshot();
+  const result = await rig.runtime();
+  assert.equal(rig.github.merged[0], pullNumber(LOW), JSON.stringify(result));
+  assert.deepEqual(mergeIntentOwners(rig.writes), [LOW]);
+  assert.deepEqual(rig.callsAtMerge[0]?.slice(0, 2), [
+    { issue: HIGH, mode: "advance" },
+    { issue: LOW, mode: "verify" },
+  ]);
+  assert.equal(rig.landings[0]?.pullNumber, pullNumber(LOW));
+  assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+});
+
+Deno.test("private gate launcher arms the lowest verified issue despite snapshot and creation order", async () => {
+  const rig = await fixture();
+  const before = await rig.snapshot();
+  const actions = await rig.launcher();
+  assert.deepEqual(mergeIntentOwners(rig.writes), [LOW], actions.join("\n"));
+  assert.deepEqual(rig.github.launcherMerges, []);
+  assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+  assert.ok(rig.calls.length > 0);
+  assert.ok(rig.calls.every(({ mode }) => mode === "verify"));
+});
+
+Deno.test("private gate launcher leaves ordinary oldest-first delivery when enrollment is off", async () => {
+  const rig = await fixture({ enroll: false });
+  await rig.launcher();
+  assert.deepEqual(rig.github.launcherMerges.map(({ pr }) => pr), [
+    pullNumber(HIGH),
+  ]);
+  assert.deepEqual(rig.calls, []);
+});
+
+const faultCases: Record<string, Parameters<typeof fixture>[0]> = {
+  "stale recorded base": { lowBase: SHA2 },
+  "receipt for a stale base": { lowGate: "stale" },
+  "gate verification is unavailable": { lowGate: "unavailable" },
+  "gate verification is pending": { lowGate: "waiting" },
+  "gate was verified red": { lowGate: "failed" },
+  "current native review is missing": { lowReview: false },
+  "target CI ran and failed": { lowFailedCheck: true },
+  "issue acceptance is stale": { lowIssue: "edited" },
+  "issue opted out": { lowIssue: "opted_out" },
+};
+
+Deno.test("private gate repair and launcher let the verified issue pass each faulty lower peer", async (t) => {
+  for (const [description, options] of Object.entries(faultCases)) {
+    await t.step(description, async () => {
+      const runtime = await fixture(options);
+      const before = await runtime.snapshot();
+      const result = await runtime.runtime();
+      assert.equal(
+        runtime.github.merged[0],
+        pullNumber(HIGH),
+        JSON.stringify(result),
+      );
+      assert.deepEqual(mergeIntentOwners(runtime.writes), [HIGH]);
+      assert.ok(
+        runtime.callsAtMerge[0]?.every(
+          ({ issue, mode }) => issue !== LOW || mode === "verify",
+        ),
+      );
+      assert.deepEqual(
+        (await runtime.snapshot()).reservations,
+        before.reservations,
+      );
+      const launcher = await fixture(options);
+      const actions = await launcher.launcher();
+      assert.deepEqual(
+        mergeIntentOwners(launcher.writes),
+        [HIGH],
+        actions.join("\n"),
+      );
+      assert.ok(launcher.calls.every(({ mode }) => mode === "verify"));
+      assert.deepEqual(launcher.github.launcherMerges, []);
+    });
+  }
+});
+
+Deno.test("private gate runtime repeats the election before persisting intent", async () => {
+  let lowerReads = 0;
+  const rig = await fixture({
+    gateOutcome: (issue, mode) =>
+      issue === LOW && mode === "verify" && ++lowerReads === 1
+        ? "waiting"
+        : "passed",
+  });
+  await rig.runtime();
+  assert.deepEqual(mergeIntentOwners(rig.writes), [LOW]);
+  assert.deepEqual(rig.callsAtMerge[0]?.slice(0, 4), [
+    { issue: HIGH, mode: "advance" },
+    { issue: LOW, mode: "verify" },
+    { issue: HIGH, mode: "verify" },
+    { issue: LOW, mode: "verify" },
+  ]);
+});
+
+Deno.test("private gate already-armed merge reconciles ahead of a newly verified lower issue", async () => {
+  let ready = false;
+  const rig = await fixture({
+    gateOutcome: (issue) => issue === LOW && !ready ? "waiting" : "passed",
+  });
+  const before = await rig.snapshot();
+  await rig.launcher();
+  assert.deepEqual(mergeIntentOwners(rig.writes), [HIGH]);
+  ready = true;
+  await rig.launcher();
+  assert.deepEqual(mergeIntentOwners(rig.writes), [HIGH]);
+  await rig.runtime();
+  assert.deepEqual(rig.github.merged, [pullNumber(HIGH)]);
+  assert.equal(rig.landings[0]?.pullNumber, pullNumber(HIGH));
+  assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+});

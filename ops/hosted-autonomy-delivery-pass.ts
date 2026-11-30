@@ -532,12 +532,11 @@ async function deliveryPass(
         spentMerge = gate.spent;
       }
       if (scope.surface.privateGate !== undefined) {
-        const gate = await authorizePrivateGateMerge({
-          context,
-          scope,
-          record,
-          review: receipt,
-        });
+        const gate = await authorizePrivateGateMerge(
+          { context, scope, record, review: receipt },
+          (peer) =>
+            eligible(peer) && !strictGateway(peer) && !trains.held.has(peer.id),
+        );
         if (hostedPassDeadlineReached(context)) return defer();
         if (gate.kind !== "authorized") {
           actions.push(`delivery:${record.id}:${gate.reason}`);

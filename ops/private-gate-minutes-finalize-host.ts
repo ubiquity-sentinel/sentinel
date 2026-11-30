@@ -1,5 +1,5 @@
 import type { HostedControllerProfileV1 } from "../src/contracts/hosted-controller-deployment.ts";
-import type { StateReadView } from "../src/contracts/ports.ts";
+import type { Clock, StateReadView } from "../src/contracts/ports.ts";
 import {
   PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
   PRIVATE_GATE_ENROLLMENT_VARIABLE,
@@ -10,6 +10,7 @@ import {
   consumePrivateGateTokenFileV1,
   PRIVATE_GATE_TOKEN_FILE_ENV,
 } from "../src/host/private-gate-token.ts";
+import { FINALIZE_METRICS_BUDGET_MS } from "../src/host/throughput-metrics-finalize.ts";
 import { GitPrivateGateStore } from "../src/state/private-gate-store.ts";
 import type { GitStateStoreOptions } from "../src/state/state-git.ts";
 import {
@@ -22,6 +23,7 @@ import {
 /** Compose reporting only on the protected, enrolled private finalizer. */
 export async function emitHostedPrivateGateMinutes(input: {
   profile: HostedControllerProfileV1;
+  clock: Clock;
   env(name: string): string | undefined;
   stepSummaryPath: string | undefined;
   state: Pick<StateReadView, "readRepair" | "readRepairAt">;
@@ -43,7 +45,11 @@ export async function emitHostedPrivateGateMinutes(input: {
     return;
   }
   if (enrollments.length === 0) return;
-  const store = new GitPrivateGateStore(input.gateStore);
+  const deadline = input.clock.now() + FINALIZE_METRICS_BUDGET_MS;
+  const store = new GitPrivateGateStore({
+    ...input.gateStore,
+    remainingMs: () => deadline - input.clock.now(),
+  });
   const tokens = consumePrivateGateTokenFileV1(
     input.env(PRIVATE_GATE_TOKEN_FILE_ENV),
   );

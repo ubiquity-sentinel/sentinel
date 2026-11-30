@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { emitHostedPrivateGateMinutes } from "../../ops/private-gate-minutes-finalize-host.ts";
+import { PRIVATE_GATE_START_HEAD_ENV } from "../../ops/private-gate-minutes-finalize.ts";
+import { portOk } from "../../src/contracts/ports.ts";
+import { FINALIZE_METRICS_BUDGET_MS } from "../../src/host/throughput-metrics-finalize.ts";
 import {
   HOSTED_CONTROLLER_PROFILES,
 } from "../../src/contracts/hosted-controller-deployment.ts";
@@ -244,6 +247,7 @@ Deno.test("malformed enrollment finalizer appends one fixed line with no eligibl
   try {
     await emitHostedPrivateGateMinutes({
       profile,
+      clock: { now: forbidden },
       stepSummaryPath: path,
       env(name) {
         assert.equal(name, PRIVATE_GATE_ENROLLMENT_VARIABLE);
@@ -257,5 +261,92 @@ Deno.test("malformed enrollment finalizer appends one fixed line with no eligibl
     ]);
   } finally {
     await Deno.remove(path);
+  }
+});
+
+Deno.test("private gate billing finalization passes one remaining deadline to each journal Git command", async () => {
+  const dir = await Deno.makeTempDir({
+    dir: ".",
+    prefix: "gate-finalizer-deadline-",
+  });
+  const stepSummaryPath = `${dir}/summary`;
+  const record = foreignRecord();
+  const initial = repairSnapshot([record], []);
+  const current = {
+    ...initial,
+    sequence: initial.sequence + 1,
+    work: [{ ...record, updatedAt: record.updatedAt + 1 }],
+  };
+  const enrollment = JSON.stringify({
+    version: 1,
+    targets: [{
+      target: {
+        fullName: `${record.repository.owner}/${record.repository.name}`,
+        id: 39,
+      },
+      gate: { fullName: `${profile.selfTokenOwner}/example-ci`, id: 57 },
+      workflowPath: ".github/workflows/ci.yml",
+      workflowBlob: SHA1,
+      event: "workflow_dispatch",
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    }],
+  });
+  let now = T0;
+  const timeouts: (number | undefined)[] = [];
+  const input = {
+    profile,
+    clock: { now: () => now },
+    stepSummaryPath,
+    env(name: string) {
+      if (name === PRIVATE_GATE_START_HEAD_ENV) return SHA1;
+      if (name === PRIVATE_GATE_ENROLLMENT_VARIABLE) return enrollment;
+      return undefined;
+    },
+    state: {
+      readRepair: () =>
+        Promise.resolve(
+          portOk({
+            status: "found" as const,
+            head: SHA3,
+            snapshot: current,
+            ref: null,
+          }),
+        ),
+      readRepairAt: () =>
+        Promise.resolve(
+          portOk({
+            status: "found" as const,
+            head: SHA1,
+            snapshot: initial,
+            ref: null,
+          }),
+        ),
+    },
+    gateStore: {
+      scratchDir: `${dir}/journal`,
+      remoteUrl: "fixture-remote",
+      runner: {
+        runGit(_args: string[], options: { timeoutMs?: number }) {
+          timeouts.push(options.timeoutMs);
+          now += 25;
+          return Promise.resolve({
+            ok: false,
+            code: 1,
+            stdout: "",
+            stderr: "",
+          });
+        },
+      },
+    },
+  };
+  try {
+    await emitHostedPrivateGateMinutes(input);
+    assert.deepEqual(timeouts, [
+      FINALIZE_METRICS_BUDGET_MS,
+      FINALIZE_METRICS_BUDGET_MS - 25,
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });
