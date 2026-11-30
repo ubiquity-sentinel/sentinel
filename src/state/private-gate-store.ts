@@ -348,9 +348,11 @@ export class GitPrivateGateStore extends StateGitTransport
     if (!fresh.ok) return fresh;
     if (fresh.value !== head) return portOk("conflict");
 
-    // A plain fast-forward push loses to a concurrent replacement of its parent.
+    // The server must compare the exact old ref at the update, even after a
+    // late rewind or deletion. An empty expected value is a create-only lease.
     await this.git(op, [
       "push",
+      `--force-with-lease=${PRIVATE_GATE_STATE_REF}:${head ?? ""}`,
       "origin",
       `${candidate}:${PRIVATE_GATE_STATE_REF}`,
     ]);

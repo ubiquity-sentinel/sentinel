@@ -194,6 +194,64 @@ Deno.test("private gate journal grants only one CAS on identical concurrent disp
   });
 });
 
+Deno.test("private gate journal push requires the exact prior ref even after a late deletion or rewind", async (t) => {
+  for (const change of ["delete", "rewind"] as const) {
+    await t.step(change, async () => {
+      await withJournal(async ({ makeStore, runner, repo, env }) => {
+        const store = makeStore();
+        const initial = await rowFor();
+        const admitted = {
+          ...initial,
+          sends: [{ passId: "pass-1", at: 20, runId: null }],
+        };
+        assert.deepEqual(await store.write(null, initial), APPLIED);
+        const initialHead = await gitRun(
+          repo.bare,
+          ["rev-parse", PRIVATE_GATE_STATE_REF],
+          env,
+        );
+        assert(initialHead.ok);
+        assert.deepEqual(
+          await store.write(await revision(store, initial), admitted),
+          APPLIED,
+        );
+        const expected = await revision(store, admitted);
+        const raced = makeStore({
+          async runGit(args, opts) {
+            if (args[0] === "push") {
+              const update = change === "delete"
+                ? ["update-ref", "-d", PRIVATE_GATE_STATE_REF]
+                : [
+                  "update-ref",
+                  PRIVATE_GATE_STATE_REF,
+                  initialHead.stdout.trim(),
+                ];
+              assert((await gitRun(repo.bare, update, env)).ok);
+            }
+            // A receive pack that has the original history may accept a plain
+            // fast-forward or recreate a deleted ref. Keep that history local.
+            return runner.runGit(
+              args.filter((arg) => arg !== "--depth=1"),
+              opts,
+            );
+          },
+        });
+        const acknowledged = {
+          ...admitted,
+          sends: [{ ...admitted.sends[0], runId: 85 }],
+        };
+        assert.deepEqual(await raced.write(expected, acknowledged), CONFLICT);
+        const result = await store.read(initial.request.key);
+        assert(result.ok);
+        assert.deepEqual(
+          result.value.value,
+          change === "delete" ? null : initial,
+        );
+      });
+    });
+  }
+});
+
 Deno.test("private gate journal recovers a lost push response only from its exact commit and holds unreadable readback", async () => {
   await withJournal(async ({ makeStore, runner }) => {
     const initial = await rowFor();
