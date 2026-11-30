@@ -35,6 +35,7 @@ const DOT_GITHUB = sha("1");
 const WORKFLOWS = sha("2");
 const PATH = ".github/workflows/ci.yml";
 const WORKFLOW_ID = 303;
+const DEFAULT_TIP = { branch: "gate-default", commit: sha("e") };
 const APP = { id: 404, login: "test-app[bot]", appId: 505 };
 const RUN: PrivateGateRunV1 = { id: 606, runNumber: 10, attempt: 1 };
 const STARTED = "2026-01-01T12:00:00Z";
@@ -213,6 +214,7 @@ function fixture(
       return Promise.resolve(json({
         ...repo(target ? TARGET : GATE),
         visibility: "private",
+        default_branch: target ? BINDING.baseRef : DEFAULT_TIP.branch,
       }));
     }
     if (
@@ -246,6 +248,12 @@ function fixture(
     }
     if (resource === `/git/trees/${WORKFLOWS}`) {
       return Promise.resolve(json(treeWire(WORKFLOWS, "ci.yml", "blob", BLOB)));
+    }
+    if (!target && resource === `/git/ref/heads/${DEFAULT_TIP.branch}`) {
+      return Promise.resolve(json({
+        ref: `refs/heads/${DEFAULT_TIP.branch}`,
+        object: { type: "commit", sha: DEFAULT_TIP.commit },
+      }));
     }
     if (resource === `/git/ref/heads/${input.ref}`) {
       return Promise.resolve(json({
@@ -287,7 +295,7 @@ Deno.test("private gate dispatch returns its native run id and verifies exact pa
     ok: true,
     value: { workflowId: WORKFLOW_ID },
   });
-  assert.deepEqual(await remote.dispatch(exact, allowWrite), {
+  assert.deepEqual(await remote.dispatch(exact, allowWrite, DEFAULT_TIP), {
     ok: true,
     value: RUN.id,
   });
@@ -398,7 +406,11 @@ Deno.test("private gate validates identities, workflow blob, and staged ref befo
     const { remote, calls } = fixture(exact, ({ url }) => {
       if (url.pathname === path) return json(body);
     });
-    assert.equal((await remote.dispatch(exact, allowWrite)).ok, false, path);
+    assert.equal(
+      (await remote.dispatch(exact, allowWrite, DEFAULT_TIP)).ok,
+      false,
+      path,
+    );
     assert(!calls.some(({ method }) => method === "POST"), path);
   }
 });
@@ -786,7 +798,10 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
         pass: { id, startedAt: 100 },
         validate: allowWrite,
         git: {
-          prepare: () => Promise.resolve(portOk(exact)),
+          prepare: () =>
+            Promise.resolve(
+              portOk({ request: exact, defaultTip: DEFAULT_TIP }),
+            ),
           stage: allowWrite,
         },
       });
@@ -860,6 +875,23 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
   }
 });
 
+Deno.test("private gate refuses dispatch from a plan with a moved default branch tip", async () => {
+  const exact = await request();
+  const { remote, calls } = fixture(exact, ({ url }) => {
+    if (url.pathname === `${GATE_SCOPE}/git/ref/heads/${DEFAULT_TIP.branch}`) {
+      return json({
+        ref: `refs/heads/${DEFAULT_TIP.branch}`,
+        object: { type: "commit", sha: sha("4") },
+      });
+    }
+  });
+  assert.deepEqual(await remote.dispatch(exact, allowWrite, DEFAULT_TIP), {
+    ok: false,
+    error: { kind: "conflict", detail: "default_tip_changed" },
+  });
+  assert(!calls.some(({ method }) => method === "POST"));
+});
+
 Deno.test("private gate refuses an edited task after native dispatch preflight", async () => {
   const exact = await request();
   const { remote, calls } = fixture(exact);
@@ -871,7 +903,7 @@ Deno.test("private gate refuses an edited task after native dispatch preflight",
       ),
     );
     return Promise.resolve(portError("conflict", "edited task"));
-  });
+  }, DEFAULT_TIP);
   assert(!denied.ok);
   assert.equal(denied.error.detail, "edited task");
   assert(!calls.some(({ method }) => method === "POST"));

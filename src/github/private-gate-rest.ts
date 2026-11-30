@@ -13,6 +13,7 @@ import {
   gateWorkflowPath,
   parseNativeGateRun,
   readGateWorkflow,
+  requireGateDefaultTip,
   requireGateGitBinding,
   requireGateOpenPull,
   requireGateStagedRef,
@@ -87,11 +88,12 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async dispatch(request, beforeWrite) {
+    async dispatch(request, beforeWrite, defaultTip) {
       try {
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
+        await requireGateDefaultTip(gate, defaultTip);
         await requireGateOpenPull(target, request.binding);
         const ready = await beforeWrite();
         if (!ready.ok) return ready;

@@ -1,6 +1,7 @@
 import { type GitSha, isGitSha } from "../contracts/brands.ts";
 import {
   type PrivateGateBindingV1,
+  type PrivateGateDefaultTipV1,
   privateGateKey,
   privateGateRef,
   type PrivateGateRequestV1,
@@ -127,6 +128,26 @@ export async function requireGateGitBinding(
     requireWorkflowBlob(target, base.tree, binding),
     requireWorkflowBlob(gate, staged.tree, binding),
   ]);
+}
+
+export async function requireGateDefaultTip(
+  gate: PrivateGateRepoRead,
+  expected: PrivateGateDefaultTipV1,
+): Promise<void> {
+  const repository = gateObject(await gate.json(""));
+  if (
+    !isGitSha(expected.commit) ||
+    !sameGateRepository(repository, gate.repository, "complete") ||
+    repository.default_branch !== expected.branch
+  ) gateFailure("default_tip_changed");
+  const row = gateObject(
+    await gate.json(`/git/ref/heads/${gatePath(expected.branch)}`),
+  );
+  const commit = gateObject(row.object);
+  if (
+    row.ref !== `refs/heads/${expected.branch}` || commit.type !== "commit" ||
+    commit.sha !== expected.commit
+  ) gateFailure("default_tip_changed");
 }
 
 export async function requireGateStagedRef(

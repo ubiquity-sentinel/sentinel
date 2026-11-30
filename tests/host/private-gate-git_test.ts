@@ -50,6 +50,7 @@ interface FixtureOptions {
   candidateFiles?: Record<string, string>;
   loseReply?: boolean;
   race?: boolean;
+  moveDefaultDuringExport?: boolean;
 }
 
 async function rig(options: FixtureOptions = {}) {
@@ -119,13 +120,29 @@ async function rig(options: FixtureOptions = {}) {
     const readbacks: string[] = [];
     const pushErrors: string[] = [];
     let pushes = 0;
+    let movedDefault = false;
     const fixtureGitPort: BackupCiGitV1 = {
       async runGit(args, opts) {
         gitCalls.push(args);
         const remote = args.find((arg) =>
           arg === github(TARGET) || arg === github(GATE)
         );
-        if (!remote) return git.runGit(args, opts);
+        if (!remote) {
+          if (
+            options.moveDefaultDuringExport && !movedDefault &&
+            args.includes("fetch") &&
+            args.includes("refs/private-gate/export:refs/private-gate/export")
+          ) {
+            movedDefault = true;
+            const next = await gate.commit({ "README.md": "new gate default" });
+            await fixtureGit(gate.remote, [
+              "update-ref",
+              "refs/heads/bootstrap",
+              next,
+            ]);
+          }
+          return git.runGit(args, opts);
+        }
         remoteCalls.push({ args, env: opts.env });
         const isTarget = remote === github(TARGET);
         assert.equal(
@@ -234,7 +251,7 @@ Deno.test("private gate exports only the exact GitHub merge tree and recovers a 
   try {
     const plan = await fixture.prepare();
     assert(plan.ok, JSON.stringify(plan));
-    const request = plan.value;
+    const { request } = plan.value;
     assert.deepEqual(await fixture.prepare(), plan);
     assert.equal(request.binding.tree, fixture.tree);
     assert.notEqual(
@@ -253,12 +270,12 @@ Deno.test("private gate exports only the exact GitHub merge tree and recovers a 
 
     const first = await fixture.staging.stage(
       fixture.enrollment,
-      request,
+      plan.value,
       allowStage,
     );
     assert(first.ok, JSON.stringify({ first, pushErrors: fixture.pushErrors }));
     assert.deepEqual(
-      await fixture.staging.stage(fixture.enrollment, request, allowStage),
+      await fixture.staging.stage(fixture.enrollment, plan.value, allowStage),
       { ok: true, value: undefined },
     );
     assert.equal(fixture.pushes(), 1);
@@ -299,10 +316,10 @@ Deno.test("private gate's create-only lease never replaces an occupied ref", asy
   try {
     const plan = await fixture.prepare();
     assert(plan.ok, JSON.stringify(plan));
-    const { value: request } = plan;
+    const { request } = plan.value;
     const outcome = await fixture.staging.stage(
       fixture.enrollment,
-      request,
+      plan.value,
       allowStage,
     );
     assert(!outcome.ok);
@@ -315,11 +332,46 @@ Deno.test("private gate's create-only lease never replaces an occupied ref", asy
     );
     const replay = await fixture.staging.stage(
       fixture.enrollment,
-      request,
+      plan.value,
       allowStage,
     );
     assert(!replay.ok);
     assert.equal(replay.error.detail, "gate_ref_conflict");
+    assert.equal(fixture.pushes(), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate requalifies a default branch tip that moved during export", async () => {
+  const fixture = await rig({ moveDefaultDuringExport: true });
+  try {
+    const original = await fixture.prepare();
+    assert(original.ok);
+    const outdated = await fixture.staging.stage(
+      fixture.enrollment,
+      original.value,
+      allowStage,
+    );
+    assert(!outdated.ok);
+    assert.equal(outdated.error.detail, "gate_default_tip_changed");
+    assert.equal(fixture.pushes(), 0);
+
+    const refreshed = await fixture.prepare();
+    assert(refreshed.ok);
+    assert.deepEqual(refreshed.value.request, original.value.request);
+    assert.notEqual(
+      refreshed.value.defaultTip.commit,
+      original.value.defaultTip.commit,
+    );
+    assert.deepEqual(
+      await fixture.staging.stage(
+        fixture.enrollment,
+        refreshed.value,
+        allowStage,
+      ),
+      { ok: true, value: undefined },
+    );
     assert.equal(fixture.pushes(), 1);
   } finally {
     await fixture.close();

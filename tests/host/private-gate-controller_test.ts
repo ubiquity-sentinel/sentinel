@@ -168,14 +168,17 @@ class Fixture {
       };
       const key = await privateGateKey(binding);
       return portOk({
-        version: 1,
-        binding,
-        key,
-        ref: privateGateRef(key),
-        commit: COMMIT,
+        request: {
+          version: 1,
+          binding,
+          key,
+          ref: privateGateRef(key),
+          commit: COMMIT,
+        },
+        defaultTip: { branch: "gate-default", commit: COMMIT },
       });
     },
-    stage: async (enrollment, request, beforeWrite) => {
+    stage: async (enrollment, { request }, beforeWrite) => {
       const valid = await beforeWrite();
       if (!valid.ok) return valid;
       assert.deepEqual(enrollment, ENROLLMENT);

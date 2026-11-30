@@ -171,16 +171,27 @@ export interface PrivateGateStoreV1 {
   ): Promise<PortResultV1<PrivateGateWriteV1>>;
 }
 
+export interface PrivateGateDefaultTipV1 {
+  branch: string;
+  commit: GitSha;
+}
+
+/** Transient gate preflight. A moved default branch does not change the request. */
+export interface PrivateGatePlanV1 {
+  request: PrivateGateRequestV1;
+  defaultTip: PrivateGateDefaultTipV1;
+}
+
 export interface PrivateGateGitV1 {
   /** Read-only planning and identity/CI policy checks. */
   prepare(
     enrollment: PrivateGateEnrollmentV1,
     subject: PrivateGateSubjectV1,
     workflowId: number,
-  ): Promise<PortResultV1<PrivateGateRequestV1>>;
+  ): Promise<PortResultV1<PrivateGatePlanV1>>;
   stage(
     enrollment: PrivateGateEnrollmentV1,
-    request: PrivateGateRequestV1,
+    plan: PrivateGatePlanV1,
     beforeWrite: PrivateGateWriteGuardV1,
   ): Promise<PortResultV1<void>>;
 }
@@ -194,6 +205,7 @@ export interface PrivateGateRemoteV1 {
   dispatch(
     request: PrivateGateRequestV1,
     beforeWrite: PrivateGateWriteGuardV1,
+    defaultTip: PrivateGateDefaultTipV1,
   ): Promise<PortResultV1<number>>;
   listRuns(
     request: PrivateGateRequestV1,

@@ -3,7 +3,12 @@ import {
   createBackupCiGit,
 } from "../../ops/backup-ci-materialize.ts";
 import { BACKUP_CI_WORKFLOW_PATH_RE } from "../../ops/backup-ci-workflow-map.ts";
-import { isGitSha, isSha256Hex, isWorkItemId } from "../contracts/brands.ts";
+import {
+  type GitSha,
+  isGitSha,
+  isSha256Hex,
+  isWorkItemId,
+} from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
 import { isProvenPrivateRepositoryV1 } from "../contracts/hosted-controller-deployment.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
@@ -12,9 +17,9 @@ import {
   type PrivateGateEnrollmentV1,
   type PrivateGateGitV1,
   privateGateKey,
+  type PrivateGatePlanV1,
   privateGateRef,
   type PrivateGateRepositoryV1,
-  type PrivateGateRequestV1,
   type PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
 import { normalizePathPrefix } from "../repair/loop-records.ts";
@@ -96,37 +101,38 @@ function matchesCiPath(path: string, ciPrefixes: readonly string[]): boolean {
   );
 }
 
-async function defaultTriggersSafe(
+async function qualifiedDefaultCommit(
   git: PrivateGateGitObjects,
   enrollment: PrivateGateEnrollmentV1,
   token: string,
   defaultBranch: string,
-): Promise<boolean> {
+): Promise<GitSha | null> {
   if (
     defaultBranch.startsWith(STAGE_NAMESPACE) ||
     !await git.validBranch(defaultBranch) ||
     !await git.readRefs(githubRemote(enrollment.gate), token, [
       `refs/heads/${defaultBranch}:${DEFAULT_REF}`,
     ])
-  ) return false;
+  ) return null;
   const commit = await git.ref(DEFAULT_REF);
-  const workflows = commit === null ? null : await git.workflows(commit);
+  if (commit === null) return null;
+  const workflows = await git.workflows(commit);
   return workflows !== null &&
-    privateGateDefaultTriggersV1(
-      workflows,
-      enrollment.workflowPath,
-      STAGE_NAMESPACE,
-      defaultBranch,
-    );
+      privateGateDefaultTriggersV1(
+        workflows,
+        enrollment.workflowPath,
+        STAGE_NAMESPACE,
+        defaultBranch,
+      )
+    ? commit
+    : null;
 }
 
-interface Prepared {
-  request: PrivateGateRequestV1;
+interface Prepared extends PrivateGatePlanV1 {
   source: PrivateGateGitObjects;
   gate: PrivateGateGitObjects;
   outbound: PrivateGateGitObjects;
   gateToken: string;
-  defaultBranch: string;
 }
 
 /**
@@ -199,9 +205,13 @@ export function createPrivateGateGitV1(
       if (!await source.initialize() || !await gate.initialize()) {
         return portError("unavailable", "gate_git_unavailable");
       }
-      if (
-        !await defaultTriggersSafe(gate, enrollment, gateToken, defaultBranch)
-      ) {
+      const defaultCommit = await qualifiedDefaultCommit(
+        gate,
+        enrollment,
+        gateToken,
+        defaultBranch,
+      );
+      if (defaultCommit === null) {
         return portError("unavailable", "gate_default_workflows_unproven");
       }
       if (
@@ -291,7 +301,7 @@ export function createPrivateGateGitV1(
         gate,
         outbound,
         gateToken,
-        defaultBranch,
+        defaultTip: { branch: defaultBranch, commit: defaultCommit },
       });
     } catch {
       return portError("unavailable", "gate_git_unavailable");
@@ -306,10 +316,11 @@ export function createPrivateGateGitV1(
         enrollment,
         subject,
         workflowId,
-        (plan) => Promise.resolve(portOk(plan.request)),
+        ({ request, defaultTip }) =>
+          Promise.resolve(portOk({ request, defaultTip })),
       );
     },
-    stage(enrollment, request, beforeWrite) {
+    stage(enrollment, { request, defaultTip }, beforeWrite) {
       return withPrepared(
         enrollment,
         request.binding,
@@ -320,9 +331,25 @@ export function createPrivateGateGitV1(
           ) {
             return portError("conflict", "gate_request_changed");
           }
+          if (
+            plan.defaultTip.branch !== defaultTip.branch ||
+            plan.defaultTip.commit !== defaultTip.commit
+          ) return portError("conflict", "gate_default_tip_changed");
           const { commit, binding: { tree } } = plan.request;
           const ref = `refs/heads/${plan.request.ref}`;
           const remote = githubRemote(enrollment.gate);
+          const defaultStillCurrent = async () =>
+            await authenticatedDefaultBranch(
+                options,
+                enrollment.gate,
+                "gate",
+                plan.gateToken,
+              ) === defaultTip.branch &&
+            await plan.gate.advertisedRef(
+                remote,
+                plan.gateToken,
+                `refs/heads/${defaultTip.branch}`,
+              ) === defaultTip.commit;
           const current = await plan.gate.advertisedRef(
             remote,
             plan.gateToken,
@@ -344,15 +371,9 @@ export function createPrivateGateGitV1(
             if (!await plan.source.exportTo(plan.outbound, commit, tree)) {
               return portError("unavailable", "gate_export_unavailable");
             }
-            if (
-              await authenticatedDefaultBranch(
-                options,
-                enrollment.gate,
-                "gate",
-                plan.gateToken,
-              ) !==
-                plan.defaultBranch
-            ) return portError("auth_failed", "gate_repository_unproven");
+            if (!await defaultStillCurrent()) {
+              return portError("conflict", "gate_default_tip_changed");
+            }
             const currentSubject = await beforeWrite();
             if (!currentSubject.ok) return currentSubject;
             try {
@@ -361,15 +382,9 @@ export function createPrivateGateGitV1(
               // The push may have succeeded before the transport disconnected.
             }
           }
-          if (
-            await authenticatedDefaultBranch(
-              options,
-              enrollment.gate,
-              "gate",
-              plan.gateToken,
-            ) !==
-              plan.defaultBranch
-          ) return portError("auth_failed", "gate_repository_unproven");
+          if (!await defaultStillCurrent()) {
+            return portError("conflict", "gate_default_tip_changed");
+          }
           if (
             !await plan.gate.readStaged(
               remote,

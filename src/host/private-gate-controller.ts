@@ -11,6 +11,7 @@ import type {
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
   PrivateGateGitV1,
+  PrivateGatePlanV1,
   PrivateGateReceiptV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
@@ -93,7 +94,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         ? { kind: "changed_ci" }
         : waiting(plan.error.detail);
     }
-    const request = plan.value;
+    const { request } = plan.value;
     if (
       !await isGateRequest(request) ||
       !matchesPlan(request, enrollment, subject, checked.value.workflowId)
@@ -146,7 +147,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     }
     if (runs.length === 0) {
       return mode === "advance"
-        ? await this.send(subject, saved)
+        ? await this.send(subject, saved, plan.value)
         : waiting("private gate run is absent");
     }
     if (saved.value.sends.length === 0) {
@@ -158,6 +159,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async send(
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
+    plan: PrivateGatePlanV1,
   ): Promise<PrivateGateDecisionV1> {
     const { enrollment, git, remote, pass, clock, validate } = this.deps;
     const { value, revision } = saved;
@@ -171,7 +173,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     if (!current.ok) return waiting(current.error.detail);
     const staged = await git.stage(
       enrollment,
-      value.request,
+      plan,
       () => validate(subject),
     );
     if (!staged.ok) return waiting(staged.error.detail);
@@ -201,7 +203,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");
-    });
+    }, plan.defaultTip);
     if (!dispatched.ok || !isGateNumber(dispatched.value)) {
       return waiting(
         dispatched.ok
