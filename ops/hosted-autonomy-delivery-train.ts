@@ -24,10 +24,10 @@
  *    exactly the tip the previous member left, tree exactly the train
  *    commit's tree after that member), so its review stays bound by its
  *    carried patch and no merge is ever unrecorded;
- * 5. when red, drops the newest member (its wait reason: the failed run id
- *    and check name) and retries once in the same pass; a second red
- *    dissolves the train. An unreadable or pending CI is not red: the train
- *    waits, at most `DELIVERY_TRAIN_CI_WAIT_MS`.
+ * 5. when red before any landing, drops the newest member (its wait reason:
+ *    the failed run id and check name) and retries once in the same pass.
+ *    A second red or a red after a landing dissolves the train. An unreadable
+ *    or pending result can wait at most `DELIVERY_TRAIN_CI_WAIT_MS`.
  *
  * While a repository's train is open nothing else of that repository is
  * merged by the per-record path (it would move the tip under the train). The
@@ -41,6 +41,7 @@ import { hostedPassDeadlineReached } from "./hosted-autonomy-scopes.ts";
 import {
   trainAdmissionRefusal,
   trainCiVerdict,
+  type TrainCiVerdictV1,
   trainMemberGate,
   trainShaped,
 } from "./hosted-autonomy-train-members.ts";
@@ -360,7 +361,10 @@ class RepositoryTrain extends TrainRun {
     return await this.awaitCi();
   }
 
-  async awaitCi(): Promise<Outcome> {
+  async awaitCi(resumed?: {
+    verdict: Exclude<TrainCiVerdictV1, { kind: "green" }>;
+    expectedTip: string;
+  }): Promise<Outcome> {
     if (this.late()) return "deferred";
     const train = this.train;
     const tip = await this.context.readTip(this.scope);
@@ -369,8 +373,11 @@ class RepositoryTrain extends TrainRun {
       this.act(`train:${train.operationId}:base_unreadable`);
       return "done";
     }
-    if (tip !== train.tip) return await this.end("dissolved:base_moved");
-    const verdict = await trainCiVerdict(this.surface, train.sha, train.tip);
+    if (tip !== (resumed?.expectedTip ?? train.tip)) {
+      return await this.end("dissolved:base_moved");
+    }
+    const verdict = resumed?.verdict ??
+      await trainCiVerdict(this.surface, train.sha, train.tip);
     if (this.late()) return "deferred";
     if (verdict.kind === "green") {
       this.act(`train:${train.operationId}:ci_green`);
@@ -382,7 +389,7 @@ class RepositoryTrain extends TrainRun {
       ) return "done";
       return await mergeTrain(this);
     }
-    if (verdict.kind === "red") return await this.red(verdict);
+    if (verdict.kind === "red") return await this.red(verdict, tip);
     const now = this.context.deps.clock.now();
     // Legacy records have no attempt proof: retain their original conservative
     // clock instead of manufacturing a current timestamp during an upgrade.
@@ -394,10 +401,10 @@ class RepositoryTrain extends TrainRun {
         "dissolved:ci_unavailable",
         [
           ...this.ledger.drops,
-          ...train.members.map((m) => ({
+          ...train.members.filter((m) => m.revision === null).map((m) => ({
             recordId: m.recordId,
             head: m.head,
-            tip: train.tip,
+            tip,
             runId: null,
             check: "ci_unavailable",
             at: now,
@@ -415,11 +422,13 @@ class RepositoryTrain extends TrainRun {
     return "done";
   }
 
-  /** Drop the newest member and retry once; a second red dissolves. */
+  /** Retry a shorter train once while every member is still unlanded. */
   async red(
     verdict: { runId: number | null; check: string | null },
+    tip: string,
   ): Promise<Outcome> {
     const train = this.train;
+    const remaining = train.members.filter((m) => m.revision === null);
     const now = this.context.deps.clock.now();
     const reason = `run=${verdict.runId ?? "unknown"}:check=${
       verdict.check ?? "unknown"
@@ -430,13 +439,16 @@ class RepositoryTrain extends TrainRun {
       return {
         recordId: m.recordId,
         head: m.head,
-        tip: train.tip,
+        tip,
         runId: verdict.runId,
         check: verdict.check,
         at: now,
       };
     };
-    if (train.attempt === 1 && train.members.length > 1) {
+    if (
+      train.attempt === 1 && remaining.length === train.members.length &&
+      remaining.length > 1
+    ) {
       const drops = [...this.ledger.drops, drop(train.members.at(-1)!)]
         .slice(-DELIVERY_TRAIN_MAX_DROPS);
       // The red train's ref ends with it; the retry gets its own ref.
@@ -448,11 +460,12 @@ class RepositoryTrain extends TrainRun {
       await this.sweep();
       return started;
     }
-    // No second bisect in the same pass: each member waits for a moved tip
-    // or a new head before it trains again.
+    // Once part of this train lands, the original composed prefix cannot
+    // serve as a retry on the new tip. Each remaining member waits for a
+    // moved tip or a new head before it trains again.
     return await this.end(
       "dissolved:ci_red",
-      [...this.ledger.drops, ...train.members.map(drop)]
+      [...this.ledger.drops, ...remaining.map(drop)]
         .slice(-DELIVERY_TRAIN_MAX_DROPS),
     );
   }
@@ -462,7 +475,10 @@ class RepositoryTrain extends TrainRun {
     if (train === null) return await this.build(group);
     if (train.phase === "publishing") return await this.publish();
     if (train.phase === "published") return await this.awaitCi();
-    return await mergeTrain(this);
+    return await mergeTrain(
+      this,
+      (verdict, expectedTip) => this.awaitCi({ verdict, expectedTip }),
+    );
   }
 }
 
