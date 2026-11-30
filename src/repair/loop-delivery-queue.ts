@@ -36,7 +36,9 @@ export const DELIVERY_QUEUE_DEFERRED_PREFIX = "delivery queue: ";
  * repository's delivery line and may refresh; otherwise the deferral.
  */
 export function deliveryQueueDeferral(
-  deps: RepairCycleDepsV1,
+  deps:
+    & Pick<RepairCycleDepsV1, "clock">
+    & Partial<Pick<RepairCycleDepsV1, "github">>,
   context: LoopContextV1,
   record: WorkRecordV1,
   tip: GitSha,
@@ -44,7 +46,7 @@ export function deliveryQueueDeferral(
   // An open delivery train of this repository (sentinel #330) lands its
   // members on one CI run: no member's head is refreshed under it, and no
   // other record refreshes onto a tip the train is about to move.
-  const train = deps.github.privateGate === undefined
+  const train = deps.github?.privateGate === undefined
     ? deliveryTrainHold(context.deliveryTrainHolds ?? [], record)
     : null;
   if (train !== null) {
