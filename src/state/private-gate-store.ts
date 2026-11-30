@@ -82,8 +82,29 @@ export class GitPrivateGateStore extends StateGitTransport
       if (prior.value.revision !== expectedRevision) {
         return portOk("conflict");
       }
-      if (!allowsTransition(prior.value.value, row)) {
+      const previous = prior.value.value;
+      if (!allowsTransition(previous, row)) {
         return portError("invalid", "invalid gate state transition");
+      }
+      if (
+        previous?.commentId != null && row.commentId !== previous.commentId &&
+        sameGateValue(previous.canonical, row.canonical)
+      ) {
+        const path = commentPath(row.request.binding);
+        if (path === null) return portError("invalid", "invalid gate comment");
+        const settled = await this.readEntry<PrivateGateCommentStateV1>(
+          op,
+          head.value,
+          path,
+          isCommentState,
+        );
+        if (!settled.ok) return settled;
+        const claim = settled.value.value;
+        if (
+          !claim?.settled || claim.key !== requestId ||
+          claim.commentId !== row.commentId ||
+          !sameGateValue(claim.run, row.canonical)
+        ) return portError("invalid", "gate comment replacement is unproven");
       }
       const repairEntry = `${repair}/${requestId}.json`;
       const indexed = await this.readEntry<PrivateGateStateV1>(
@@ -424,26 +445,36 @@ function isCommentState(value: unknown): value is PrivateGateCommentStateV1 {
   return row?.version === 1 && isSha256Hex(row.key) && isGateRun(row.run) &&
     nonempty(row.passId) && isGateTime(row.at) &&
     typeof row.settled === "boolean" &&
-    (isGateNumber(row.commentId) || (row.commentId === null && !row.settled));
+    (isGateNumber(row.commentId) || (row.commentId === null && !row.settled)) &&
+    (row.replaces === undefined ||
+      (isGateNumber(row.replaces) && row.replaces !== row.commentId));
 }
 
 function allowsCommentTransition(
   before: PrivateGateCommentStateV1 | null,
   after: PrivateGateCommentStateV1,
 ): boolean {
-  if (before === null) return !after.settled && after.commentId === null;
-  if (before.commentId !== null && after.commentId !== before.commentId) {
-    return false;
+  if (before === null) {
+    return !after.settled && after.commentId === null &&
+      after.replaces === undefined;
   }
   if (after.settled) {
     return !before.settled &&
+      (before.commentId === null || after.commentId === before.commentId) &&
       sameGateValue(
         { ...after, settled: false, commentId: before.commentId },
         before,
       );
   }
-  return after.commentId === before.commentId && after.at >= before.at &&
-    (before.settled || after.passId !== before.passId);
+  if (
+    after.at < before.at || (!before.settled && after.passId === before.passId)
+  ) {
+    return false;
+  }
+  return after.commentId === before.commentId
+    ? after.replaces === before.replaces
+    : before.commentId !== null && after.commentId === null &&
+      after.replaces === before.commentId;
 }
 
 async function repairPath(targetId: number, workId: string): Promise<string> {
@@ -642,9 +673,7 @@ function allowsTransition(
     ) {
       return false;
     }
-    if (before.commentId !== null && after.commentId !== before.commentId) {
-      return false;
-    }
+    if (before.commentId !== null && after.commentId === null) return false;
   }
   return true;
 }

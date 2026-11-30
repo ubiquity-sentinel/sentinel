@@ -185,6 +185,7 @@ class Fixture {
   };
 
   readonly remote: PrivateGateRemoteV1 = {
+    commentDeleted: () => Promise.resolve(portOk(false)),
     checkEnrollment: () => {
       this.enrollmentCalls++;
       return Promise.resolve(portOk({ workflowId: 5 }));

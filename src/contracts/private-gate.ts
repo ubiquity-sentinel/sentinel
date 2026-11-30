@@ -136,6 +136,8 @@ export interface PrivateGateCommentStateV1 {
   passId: string;
   at: number;
   commentId: number | null;
+  /** Known comment confirmed deleted before reserving a replacement. */
+  replaces?: number;
   settled: boolean;
 }
 
@@ -199,10 +201,15 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1,
     run: PrivateGateRunV1,
   ): Promise<PrivateGateDecisionV1>;
+  commentDeleted(
+    request: PrivateGateRequestV1,
+    id: number,
+  ): Promise<PortResultV1<boolean>>;
   publishComment(
     request: PrivateGateRequestV1,
     receipt: PrivateGateReceiptV1,
     knownId: number | null,
     beforeWrite: PrivateGateWriteGuardV1,
+    replaces?: number,
   ): Promise<PortResultV1<number>>;
 }

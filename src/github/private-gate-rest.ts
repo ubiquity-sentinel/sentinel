@@ -6,6 +6,7 @@ import type {
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
+  privateGateCommentDeleted,
   publishPrivateGateComment,
 } from "./private-gate-comment.ts";
 import {
@@ -148,7 +149,24 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async publishComment(request, receipt, knownId, beforeWrite) {
+    async commentDeleted(request, id) {
+      try {
+        await requirePrivateGateRequest(request);
+        const target = await open(request.binding.target);
+        return portOk(
+          await privateGateCommentDeleted(
+            target,
+            request,
+            id,
+            options.appAuthor,
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async publishComment(request, receipt, knownId, beforeWrite, replaces) {
       try {
         const { target, gate } = await openRequest(request);
         const id = await publishPrivateGateComment(
@@ -162,6 +180,7 @@ export function createPrivateGateRestV1(
             const ready = await beforeWrite();
             if (!ready.ok) gateFailure("pull_changed");
           },
+          replaces,
         );
         return portOk(id);
       } catch (error) {

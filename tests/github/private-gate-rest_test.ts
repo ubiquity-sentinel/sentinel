@@ -672,9 +672,12 @@ function commentWire(body: string, id = COMMENT_ID) {
   };
 }
 
-Deno.test("private gate uses exact REST proof across a Git journal restart", async () => {
+Deno.test("private gate uses exact REST proof across a Git journal restart and replaces a deleted comment", async (t) => {
   const exact = await request();
   let dispatches = 0;
+  let deleted = false;
+  const replacementId = COMMENT_ID + 1;
+  const replacementPath = `${TARGET_SCOPE}/issues/comments/${replacementId}`;
   let comment: ReturnType<typeof commentWire> | null = null;
   const { remote, calls } = fixture(exact, ({ url, method, body }) => {
     if (
@@ -693,9 +696,17 @@ Deno.test("private gate uses exact REST proof across a Git journal restart", asy
     if (url.pathname === COMMENT_LIST && method === "GET") {
       return json(comment ? [comment] : []);
     }
-    if (url.pathname === COMMENT && method === "GET") return json(comment);
+    if (url.pathname === COMMENT && method === "GET") {
+      return deleted ? json({ message: "Not Found" }, 404) : json(comment);
+    }
+    if (url.pathname === replacementPath && method === "GET") {
+      return json(comment);
+    }
     if (url.pathname === COMMENT_LIST && method === "POST") {
-      comment = commentWire(JSON.parse(body ?? "{}").body);
+      comment = commentWire(
+        JSON.parse(body ?? "{}").body,
+        deleted ? replacementId : COMMENT_ID,
+      );
       throw new Error("fixture loses the comment POST response");
     }
   });
@@ -767,6 +778,36 @@ Deno.test("private gate uses exact REST proof across a Git journal restart", asy
         url.pathname === COMMENT_LIST && method === "POST"
       ).length,
       1,
+    );
+    await t.step(
+      "confirms a deleted comment and recovers exactly one replacement after a lost POST reply",
+      async () => {
+        deleted = true;
+        comment = null;
+        const offset = calls.length;
+        assert.equal(
+          (await worker("replace-comment").evaluate(subject, "advance")).kind,
+          "waiting",
+        );
+        const recovery = await worker("recover-replacement").evaluate(
+          subject,
+          "advance",
+        );
+        assert.deepEqual(recovery, accepted);
+        const saved = await makeStore().read(exact.key);
+        assert(saved.ok && saved.value.value);
+        assert.equal(saved.value.value.commentId, replacementId);
+        const replacementCalls = calls.slice(offset);
+        const missing = replacementCalls.findIndex(({ url, method }) =>
+          url.pathname === COMMENT && method === "GET"
+        );
+        const posts = replacementCalls.filter(({ url, method }) =>
+          url.pathname === COMMENT_LIST && method === "POST"
+        );
+        assert(missing >= 0 && missing < replacementCalls.indexOf(posts[0]));
+        assert.equal(posts.length, 1);
+        assert.equal(dispatches, 1);
+      },
     );
   } finally {
     await Deno.remove(root, { recursive: true });

@@ -330,10 +330,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const read = await store.readComment(binding);
     if (!read.ok) return waiting(read.error.detail);
     let { revision, value: claim } = read.value;
+    const knownId = claim?.commentId ?? null;
+    let replaces = claim?.replaces;
+    if (knownId !== null) {
+      const deleted = await remote.commentDeleted(request, knownId);
+      if (!deleted.ok) return commentPending();
+      if (deleted.value) replaces = knownId;
+    }
+    const replacing = knownId !== null && replaces === knownId;
     const matches = claim !== null &&
       matchesComment(claim, request, receipt.run);
     let acquired = false;
-    if (!matches || !claim?.settled) {
+    if (replacing || !matches || !claim?.settled) {
       if (
         claim === null || claim.settled ||
         (claim.passId !== pass.id &&
@@ -347,7 +355,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           run: receipt.run,
           passId: pass.id,
           at,
-          commentId: claim?.commentId ?? null,
+          commentId: replacing ? null : knownId,
+          ...(replaces === undefined ? {} : { replaces }),
           settled: false,
         };
         const admitted = await store.writeComment(binding, revision, claim);
@@ -383,6 +392,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
             ? fresh
             : portError("unavailable", "private gate comment intent expired");
         },
+        active.commentId === null ? active.replaces : undefined,
       );
       if (!published.ok || !isGateNumber(published.value)) {
         return commentPending();
