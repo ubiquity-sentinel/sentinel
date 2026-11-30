@@ -605,7 +605,6 @@ export async function main(): Promise<void> {
         }
       },
       stepSummaryPath: runSummary?.stepSummaryPath,
-      targetToken: appToken,
       state,
       gateStore: {
         scratchDir: joinPath(sentinelDir, "private-gate-minutes"),

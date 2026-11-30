@@ -23,7 +23,6 @@ export async function emitHostedPrivateGateMinutes(input: {
   profile: HostedControllerProfileV1;
   env(name: string): string | undefined;
   stepSummaryPath: string | undefined;
-  targetToken: string;
   state: Pick<StateReadView, "readRepair" | "readRepairAt">;
   gateStore: Omit<GitStateStoreOptions, "role">;
 }): Promise<void> {
@@ -50,7 +49,9 @@ export async function emitHostedPrivateGateMinutes(input: {
   const gate = privateGateRead({
     tokenFor: ({ id }) => tokens?.[String(id)] ?? "",
   });
-  const target = privateGateRead({ tokenFor: () => input.targetToken });
+  const target = privateGateRead({
+    tokenFor: ({ id }) => tokens?.[String(id)] ?? "",
+  });
   await emitFinalizedPrivateGateMinutes({
     startHead: input.env(PRIVATE_GATE_START_HEAD_ENV),
     stepSummaryPath: input.stepSummaryPath,

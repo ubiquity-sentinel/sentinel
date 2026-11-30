@@ -249,7 +249,6 @@ Deno.test("malformed enrollment finalizer appends one fixed line with no eligibl
         assert.equal(name, PRIVATE_GATE_ENROLLMENT_VARIABLE);
         return "{unstructured fixture text";
       },
-      targetToken: "fixture-target-token",
       state: { readRepair: forbidden, readRepairAt: forbidden },
       gateStore: { scratchDir: "unused", remoteUrl: "unused" },
     });

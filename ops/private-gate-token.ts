@@ -1,5 +1,11 @@
 /** The protected workflow's same-job, private gate token handoff. */
-import { HOSTED_CONTROLLER_PROFILE } from "../src/contracts/hosted-controller-deployment.ts";
+import {
+  HOSTED_CONTROLLER_PROFILE,
+  type HostedControllerProfileV1,
+} from "../src/contracts/hosted-controller-deployment.ts";
+import type { PrivateGateEnrollmentV1 } from "../src/contracts/private-gate.ts";
+import type { JwtSignerV1 } from "../src/github/auth.ts";
+import type { HttpTransportV1 } from "../src/github/http.ts";
 import {
   readPrivateGateEnrollmentEnvV1,
   readPrivateGateEnrollmentV1,
@@ -10,7 +16,9 @@ import {
   type PrivateGateTokenModeV1,
 } from "../src/host/private-gate-token.ts";
 
-function trustedMintJob(mode: PrivateGateTokenModeV1): boolean {
+type WorkflowMode = Exclude<PrivateGateTokenModeV1, "landing">;
+
+function trustedMintJob(mode: WorkflowMode): boolean {
   const profile = HOSTED_CONTROLLER_PROFILE;
   const read = (name: string) => Deno.env.get(name);
   const ref = read("GITHUB_REF");
@@ -28,8 +36,49 @@ function trustedMintJob(mode: PrivateGateTokenModeV1): boolean {
     job !== undefined && jobs[mode].includes(job);
 }
 
+export async function preparePrivateGateWorkflowTokensV1(
+  profile: HostedControllerProfileV1,
+  enrolled: readonly PrivateGateEnrollmentV1[],
+  mode: WorkflowMode,
+  readKey: () => string | JwtSignerV1,
+  http?: HttpTransportV1,
+  now?: () => number,
+): Promise<{ tokens: Readonly<Record<string, string>>; unavailable: boolean }> {
+  const tokens: Record<string, string> = {};
+  let unavailable = false;
+  if (!profile.privateGate || enrolled.length === 0) {
+    return { tokens, unavailable };
+  }
+  const key = readKey();
+  for (const enrollment of enrolled) {
+    const token = await mintPrivateGateAppTokenV1(
+      profile,
+      enrollment,
+      key,
+      mode,
+      http,
+      now,
+    );
+    if (token === null) unavailable = true;
+    else tokens[enrollment.gate.id] = token;
+    if (mode === "read") {
+      const landing = await mintPrivateGateAppTokenV1(
+        profile,
+        enrollment,
+        key,
+        "landing",
+        http,
+        now,
+      );
+      if (landing === null) unavailable = true;
+      else tokens[enrollment.target.id] = landing;
+    }
+  }
+  return { tokens, unavailable };
+}
+
 async function mintPrivateGateWorkflowTokens(
-  mode: PrivateGateTokenModeV1,
+  mode: WorkflowMode,
 ): Promise<void> {
   const profile = HOSTED_CONTROLLER_PROFILE;
   if (!profile.privateGate) return;
@@ -46,18 +95,12 @@ async function mintPrivateGateWorkflowTokens(
   if (!key || !temp?.startsWith("/") || /[\r\n]/.test(temp) || !output) {
     throw new Error("gate token handoff unavailable");
   }
-  const tokens: Record<string, string> = {};
-  let unavailable = false;
-  for (const enrollment of eligible) {
-    const token = await mintPrivateGateAppTokenV1(
-      HOSTED_CONTROLLER_PROFILE,
-      enrollment,
-      key,
-      mode,
-    );
-    if (token === null) unavailable = true;
-    else tokens[enrollment.gate.id] = token;
-  }
+  const { tokens, unavailable } = await preparePrivateGateWorkflowTokensV1(
+    profile,
+    eligible,
+    mode,
+    () => key,
+  );
   if (unavailable) {
     console.warn("::warning::Private gate credentials unavailable");
   }
