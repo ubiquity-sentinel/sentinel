@@ -1,6 +1,6 @@
 import type { PrivateGateRepositoryV1 } from "../src/contracts/private-gate.ts";
 import { sameGateRepository } from "../src/github/private-gate-read.ts";
-import { completedJobNeverStarted } from "../src/github/never-started-job.ts";
+import { hasExecutedGateStep } from "../src/github/private-gate-verification.ts";
 
 export interface PrivateGateMinutesScopeV1 {
   pages(
@@ -61,36 +61,56 @@ export function privateGateMinutesRun(
   };
 }
 
+interface GateMonth {
+  start: number;
+  end: number;
+}
+
+function instant(value: unknown): number | null {
+  const at = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
+function inMonth(value: number, month: GateMonth): boolean {
+  return month.start <= value && value < month.end;
+}
+
 function privateGateJobMinutes(
   job: Record<string, unknown>,
-  id: number,
-  run: PrivateGateMinutesRunV1,
+  finished: boolean,
+  month?: GateMonth,
 ): PrivateGateRunMinutesV1 {
   if (typeof job.status !== "string") return unreadable();
-  // The legacy estimate excludes uncompleted jobs. Keep the measured subtotal,
-  // but do not present it as the complete cost of a still-executing repair.
-  if (job.status !== "completed") return { minutes: 0, complete: false };
-  if (typeof job.conclusion !== "string") return unreadable();
+  if (job.status !== "completed" && !finished) {
+    return { minutes: 0, complete: false };
+  }
   if (
-    job.conclusion === "skipped" ||
-    completedJobNeverStarted(job, id, run.head) === true ||
-    (job.conclusion === "cancelled" &&
-      (job.runner_id === null || job.runner_id === 0) &&
-      Array.isArray(job.steps) && job.steps.length === 0)
-  ) return { minutes: 0, complete: true };
-  gateMinutesId(job.runner_id);
-  const { labels, started_at: start, completed_at: end } = job;
+    job.conclusion === "skipped" || job.runner_id === null ||
+    job.runner_id === 0
+  ) {
+    const executionClaimed = Array.isArray(job.steps) &&
+      job.steps.some((raw) => {
+        const step = gateMinutesObject(raw);
+        return step.status === "completed" && step.conclusion !== "skipped" &&
+          (step.started_at != null || step.completed_at != null ||
+            step.conclusion === "success" || step.conclusion === "failure");
+      });
+    if (!executionClaimed) return { minutes: 0, complete: true };
+    if (!hasExecutedGateStep(job)) return unreadable();
+  } else gateMinutesId(job.runner_id);
+
+  const startedAt = instant(job.started_at);
+  if (startedAt === null) return unreadable();
+  if (month !== undefined && !inMonth(startedAt, month)) {
+    return { minutes: 0, complete: true };
+  }
+  const completedAt = instant(job.completed_at);
+  const labels = job.labels;
   if (
+    completedAt === null || completedAt < startedAt ||
     !Array.isArray(labels) ||
     labels.some((label) => typeof label !== "string") ||
-    labels.includes("self-hosted") ||
-    typeof start !== "string" || typeof end !== "string"
-  ) return unreadable();
-  const startedAt = Date.parse(start);
-  const completedAt = Date.parse(end);
-  if (
-    !Number.isFinite(startedAt) || !Number.isFinite(completedAt) ||
-    completedAt < startedAt
+    labels.includes("self-hosted")
   ) return unreadable();
 
   // The existing private estimate rounds each job before applying the hosted
@@ -109,30 +129,42 @@ function privateGateJobMinutes(
 export async function readPrivateGateRunMinutes(
   scope: PrivateGateMinutesScopeV1,
   run: PrivateGateMinutesRunV1,
+  monthly?: { month: GateMonth; includeReruns: boolean },
 ): Promise<PrivateGateRunMinutesV1> {
   let minutes = 0;
-  let complete = run.completed;
+  const attempts = monthly?.includeReruns === false ? 1 : run.attempt;
+  let complete = run.completed || attempts < run.attempt;
   const jobsSeen = new Set<number>();
-  // GitHub keeps manual re-runs under the original run id. The exact attempt
-  // endpoint preserves costs for the preceding attempts as well as the latest.
-  for (let attempt = 1; attempt <= run.attempt; attempt++) {
-    const jobs = await scope.pages(
-      `/actions/runs/${run.id}/attempts/${attempt}/jobs`,
-      "jobs",
-    );
-    complete &&= jobs.length > 0;
-    for (const raw of jobs) {
-      const job = gateMinutesObject(raw);
-      const id = gateMinutesId(job.id);
-      if (
-        job.run_id !== run.id || job.head_sha !== run.head ||
-        (job.run_attempt !== undefined && job.run_attempt !== attempt) ||
-        jobsSeen.has(id)
-      ) return unreadable();
-      jobsSeen.add(id);
-      const measured = privateGateJobMinutes(job, id, run);
-      minutes += measured.minutes;
-      complete &&= measured.complete;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const finished = run.completed || attempt < run.attempt;
+    try {
+      const jobs = await scope.pages(
+        `/actions/runs/${run.id}/attempts/${attempt}/jobs`,
+        "jobs",
+      );
+      let measuredMinutes = 0;
+      let measuredComplete = true;
+      for (const raw of jobs) {
+        const job = gateMinutesObject(raw);
+        const id = gateMinutesId(job.id);
+        if (
+          job.run_id !== run.id || job.head_sha !== run.head ||
+          (job.run_attempt !== undefined && job.run_attempt !== attempt) ||
+          jobsSeen.has(id)
+        ) unreadable();
+        jobsSeen.add(id);
+        const measured = privateGateJobMinutes(
+          job,
+          finished,
+          attempt === 1 ? monthly?.month : undefined,
+        );
+        measuredMinutes += measured.minutes;
+        measuredComplete &&= measured.complete;
+      }
+      minutes += measuredMinutes;
+      complete &&= measuredComplete;
+    } catch {
+      complete = false;
     }
   }
   if (!Number.isSafeInteger(minutes)) return unreadable();
@@ -145,26 +177,36 @@ export interface PrivateGateMonthMinutesV1 {
 }
 
 async function readRepositoryMonth(
-  month: string,
+  month: GateMonth,
   repository: PrivateGateRepositoryV1,
   open: OpenPrivateGateMinutesV1,
 ): Promise<PrivateGateRunMinutesV1> {
   const scope = await open(repository);
-  const rows = await scope.pages("/actions/runs", "workflow_runs", {
-    created: `>=${month}`,
-  });
+  // A run created before the month can first get a runner within it.
+  // Only completed runs already settled before the month can be skipped.
+  const rows = await scope.pages("/actions/runs", "workflow_runs");
   const runs = new Set<number>();
   let minutes = 0;
   let complete = true;
   for (const row of rows) {
     try {
-      const run = privateGateMinutesRun(row, repository);
+      const raw = gateMinutesObject(row);
+      const run = privateGateMinutesRun(raw, repository);
+      const updated = instant(raw.updated_at);
+      if (run.completed && updated !== null && updated < month.start) continue;
       if (runs.has(run.id)) {
         complete = false;
         continue;
       }
       runs.add(run.id);
-      const measured = await readPrivateGateRunMinutes(scope, run);
+      // Reruns retain their original creation-month accounting.
+      const created = instant(raw.created_at);
+      const includeReruns = created !== null && inMonth(created, month);
+      if (run.attempt > 1 && created === null) complete = false;
+      const measured = await readPrivateGateRunMinutes(scope, run, {
+        month,
+        includeReruns,
+      });
       minutes += measured.minutes;
       complete &&= measured.complete;
     } catch {
@@ -182,6 +224,10 @@ export async function readPrivateGateMonthMinutes(
   open: OpenPrivateGateMinutesV1,
 ): Promise<PrivateGateMonthMinutesV1> {
   if (!/^\d{4}-(0[1-9]|1[0-2])-01$/.test(month)) return unreadable();
+  const start = Date.parse(month + "T00:00:00Z");
+  const next = new Date(start);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  const window = { start, end: next.getTime() };
   const gates = new Map<number, string>();
   let minutes = 0;
   let unavailableRepositories = 0;
@@ -194,7 +240,7 @@ export async function readPrivateGateMonthMinutes(
     }
     gates.set(repository.id, name);
     try {
-      const observed = await readRepositoryMonth(month, repository, open);
+      const observed = await readRepositoryMonth(window, repository, open);
       minutes += observed.minutes;
       if (!observed.complete) unavailableRepositories++;
     } catch {
