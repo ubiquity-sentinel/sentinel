@@ -27,6 +27,14 @@ import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import { chargedReviews, reviewFirstRig } from "./review-first-rig.ts";
 import { check, ciFirstRig, taskRecord } from "./ci-first-rig.ts";
 import type { SuitedCheckV1 } from "./helpers.ts";
+import {
+  checkRunWire,
+  checksPageWire,
+  commitStatusWire,
+  httpRespond,
+  makePort,
+  statusesPageWire,
+} from "../github/helpers.ts";
 
 Deno.test("delivery waits for every expected CI job before calling merge", async () => {
   const visible = check("validate", SHA3, "success");
@@ -74,6 +82,128 @@ Deno.test("delivery waits for every expected CI job before calling merge", async
     await rig.ctx.cleanup();
   }
 });
+
+for (
+  const scenario of [
+    {
+      label: "a same-name status",
+      runs: ["build"],
+      statuses: ["package-test"],
+    },
+    {
+      label: "only status names overlapping the base suite",
+      runs: ["unrelated"],
+      statuses: ["build", "package-test"],
+    },
+  ]
+) {
+  Deno.test(`delivery cannot replace expected jobs with ${scenario.label}`, async () => {
+    const { rig, record, writes } = await ciFirstRig(
+      "delivery-status-coverage",
+      {
+        nextStep: "delivery",
+        reviewed: true,
+        reviewRounds: 1,
+        checks: {},
+      },
+    );
+    const jobs = ["build", "package-test"];
+    const bindChecks = (runs: string[]) => {
+      const prefix =
+        `/repos/${record.repository.owner}/${record.repository.name}/commits/`;
+      const { client, transport } = makePort({
+        repository: record.repository,
+        clock: rig.clock,
+        script: [
+          {
+            ...httpRespond(
+              "GET",
+              `${prefix}${SHA3}/check-runs?per_page=100&page=1`,
+              200,
+              checksPageWire(
+                runs.map((name) => checkRunWire({ name, head_sha: SHA3 })),
+              ),
+            ),
+            repeat: true,
+          },
+          {
+            ...httpRespond(
+              "GET",
+              `${prefix}${SHA3}/statuses?per_page=100&page=1`,
+              200,
+              statusesPageWire(
+                scenario.statuses.map((context) =>
+                  commitStatusWire({ context })
+                ),
+              ),
+            ),
+            repeat: true,
+          },
+          {
+            ...httpRespond(
+              "GET",
+              `${prefix}${SHA1}/check-runs?per_page=100&page=1`,
+              200,
+              checksPageWire(jobs.map((name) =>
+                checkRunWire({
+                  name,
+                  head_sha: SHA1,
+                  check_suite: { id: 41 },
+                })
+              )),
+            ),
+            repeat: true,
+          },
+        ],
+      });
+      rig.github.readChecks = client.readChecks.bind(client);
+      rig.github.readCheckSuites = client.readCheckSuites.bind(client);
+      return transport;
+    };
+    try {
+      const transport = bindChecks(scenario.runs);
+      const before = await rig.snapshot();
+      const first = await rig.entry();
+      assert.equal(first.status, "idle", JSON.stringify(first));
+      assert.equal(rig.github.candidatePullRequests.get(7)?.state, "open");
+      assert.equal(rig.github.calls.includes("merge"), false);
+      const waiting = taskRecord(await rig.snapshot());
+      assert.equal(waiting.nextStep, "delivery");
+      assert.equal(waiting.wait?.reason, "ci_pending");
+      assert.equal(waiting.intent, null);
+      assert.ok(
+        writes.every((snapshot) => taskRecord(snapshot).intent === null),
+      );
+      assert.ok(
+        transport.requests.some((request) =>
+          request.url.includes(`${SHA1}/check-runs`)
+        ),
+      );
+      assert.ok(
+        transport.requests.some((request) =>
+          request.url.includes(`${SHA3}/statuses`)
+        ),
+      );
+
+      bindChecks([...new Set([...scenario.runs, ...jobs])]);
+      rig.clock.advance(CHECK_POLL_MS);
+      const next = await rig.entry();
+      assert.equal(next.status, "idle", JSON.stringify(next));
+      assert.equal(
+        rig.github.calls.filter((call) => call === "merge").length,
+        1,
+      );
+      assert.equal(rig.github.candidatePullRequests.get(7)?.state, "merged");
+      const after = await rig.snapshot();
+      assert.deepEqual(taskRecord(after).target, record.target);
+      assert.deepEqual(after.reviews, before.reviews);
+      assert.deepEqual(after.reservations, before.reservations);
+      assert.equal(rig.github.reviewRequestIdentities.length, 0);
+    } finally {
+      await rig.ctx.cleanup();
+    }
+  });
+}
 
 Deno.test("pending CI observation rearms from the fresh clock and preserves wait history", async () => {
   const taskId = asWorkItemId("issue-ci-rearm");
