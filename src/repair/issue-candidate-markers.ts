@@ -32,6 +32,24 @@ export function pendingIssueCandidatePreservation(
   );
 }
 
+/** Prior-controller acknowledgment leaves this opaque marker and the exact proof. */
+export function hasPreservedIssueCandidateMarker(
+  record: WorkRecordV1,
+): boolean {
+  const preserved = record.target.candidateState?.preserved;
+  if (
+    !preserved || record.target.base !== preserved.base ||
+    record.target.head !== preserved.head ||
+    !preserved.operationKey.startsWith("impl:")
+  ) return false;
+  const reservation = preserved.operationKey.slice("impl:".length);
+  if (!isSha256Hex(reservation)) return false;
+  const ref = PENDING + [preserved.base, preserved.head, reservation].join("/");
+  return record.evidence.some((e) =>
+    e.kind === "review_receipt" && e.ref === ref
+  );
+}
+
 export function isIssueCandidateHeld(record: WorkRecordV1): boolean {
   return record.nextStep === "work" && record.wait?.until === null &&
     ((isIssueCandidateMode(record) && record.wait.reason === "manual") ||

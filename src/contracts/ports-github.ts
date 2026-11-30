@@ -86,6 +86,8 @@ export interface GitHubIssueListOptionsV1 {
 
 export interface GitHubPort {
   readonly publicationIdentity?: string;
+  /** Historical publisher for observation of an already numbered issue PR only. */
+  readonly priorIssuePublicationIdentity?: string;
   issueCandidateReview?: IssueCandidateReviewPortV1;
   /** Trusted issue-bound existing-PR capability; never available to model workers. */
   readonly existingPrTakeover?: ExistingPrTakeoverPort;

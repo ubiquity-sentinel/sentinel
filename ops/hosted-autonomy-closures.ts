@@ -187,6 +187,14 @@ export function planHostedRetirements(
       continue;
     }
     if (record.target.pr === null) {
+      // A lost publication response can hide a human landing. The issue lane
+      // must first observe the authenticated pull and its terminal state.
+      if (
+        record.source.kind === "issue" && record.target.head &&
+        record.target.branch &&
+        (record.intent?.kind === "push" ||
+          record.intent?.kind === "pull_request")
+      ) continue;
       // Existing behavior: only a non-blocked record that produced nothing is
       // parked; an already blocked record keeps its own blocker.
       if (record.nextStep === "blocked") continue;
