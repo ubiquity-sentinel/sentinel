@@ -112,13 +112,17 @@ export function privateGateTargetCheckState(
 export function privateGateRequiredChecksState(
   names: string[],
   checks: GitHubCheckV1[],
+  expectedJobs: readonly string[],
 ): RequiredChecksState {
   if (names.length === 0) return "pass";
   const latest = latestChecksByName(checks);
+  const covered = new Set(expectedJobs);
   const required = names.filter((name) => {
+    if (!covered.has(name)) return true;
     const check = latest.get(name);
+    if (check === undefined) return false;
     if (
-      check === undefined || check.status !== "completed" ||
+      check.status !== "completed" ||
       check.conclusion === null || isGreenConclusion(check.conclusion)
     ) return true;
     const neverStarted = check.neverStarted === true &&

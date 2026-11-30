@@ -436,6 +436,62 @@ Deno.test("a verified private gate cannot waive an unrelated required context", 
   }
 });
 
+Deno.test("a private gate substitutes never-started required checks only for its expected job names", async () => {
+  const { port, transport } = nativePort({
+    requiredChecks: ["validate", "security"],
+    liveRuns: [actionsCheck(501), actionsCheck(502, { name: "security" })],
+    actionsJobs: {
+      501: actionsJob(501, { runner_id: 0, steps: [] }),
+      502: actionsJob(502, { name: "security", runner_id: 0, steps: [] }),
+    },
+  });
+  const result = await port.mergePullRequest(
+    request,
+    undefined,
+    undefined,
+    proof,
+  );
+  assert.equal(blockedReason(result), "checks_failed");
+  assert.equal(putCount(transport), 0);
+});
+
+Deno.test("a covered required context can be absent but waits when its native job is pending", async (t) => {
+  for (
+    const [name, liveRuns] of [
+      ["no target job started", []],
+      ["native job queued", [actionsCheck(502, {
+        status: "queued",
+        conclusion: null,
+        started_at: null,
+        completed_at: null,
+      })]],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport } = nativePort({
+        requiredChecks: ["validate"],
+        liveRuns: [...liveRuns],
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      if (liveRuns.length === 0) {
+        assert.ok(
+          result.ok && result.value.outcome === "merged",
+          JSON.stringify(result),
+        );
+        assert.equal(putCount(transport), 1);
+      } else {
+        assert.equal(blockedReason(result), "checks_pending");
+        assert.equal(putCount(transport), 0);
+      }
+    });
+  }
+});
+
 Deno.test("the repair merge port still enforces target CI when runtime gate wiring is dropped", async (t) => {
   for (
     const [name, hint] of [["ordinary", undefined], [

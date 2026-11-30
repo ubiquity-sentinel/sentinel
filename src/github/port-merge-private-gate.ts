@@ -66,7 +66,7 @@ export async function verifyPrivateGateForNativeMerge(
   if (evaluated.kind !== "passed") {
     return evaluated.kind === "failed" ? "checks_failed" : "checks_pending";
   }
-  const { tree } = evaluated.receipt.request.binding;
+  const { tree, expectedJobs } = evaluated.receipt.request.binding;
   if (tree !== proof.tree) return "checks_pending";
   const authorization = proof.reference;
   if (
@@ -89,6 +89,7 @@ export async function verifyPrivateGateForNativeMerge(
   const required = privateGateRequiredChecksState(
     requiredCheckNames,
     checks.value.checks,
+    expectedJobs,
   );
   if (required !== "pass") {
     return required === "failed" ? "checks_failed" : "checks_pending";
