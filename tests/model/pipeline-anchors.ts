@@ -128,7 +128,14 @@ export const A = {
   poison: anchor(
     "p.poison",
     "src/repair/loop-merge.ts",
-    'return { kind: "state_error", detail: semanticDetail };',
+    `const semanticDetail = taskAcceptanceRefusal(completed, record, mergeTask);
+  if (semanticDetail !== null) {
+    return rowStateError(
+      semanticDetail,
+      "review_first_review_authorization",
+      record.id,
+    );
+  }`,
   ),
   vpsWait: anchor(
     "p.vpsWait",

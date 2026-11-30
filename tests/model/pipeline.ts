@@ -416,8 +416,8 @@ export function successors(
     case "delivery.review_pending_null":
       return edges;
     case "delivery.poison":
-      // executeMerge returns state_error on every run and writes nothing:
-      // absorbing for the record (the J3 check covers the cycle it aborts).
+      // The semantic refusal leaves the record held. The J3 fleet probe
+      // checks whether the pass can advance peers with and without a marker.
       return edges;
     case "work.fresh":
       add(at(state, "work.impl"), "matrix_grant", "sys", {

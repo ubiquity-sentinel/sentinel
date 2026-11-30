@@ -420,8 +420,9 @@ export async function runChecker(
     await rerunFairness(),
     await spentWindowFairness(),
     await deliveryLineFairness(),
-    await runtimePoison(true),
-    await runtimePoison(false),
+    await runtimePoison("edited"),
+    await runtimePoison("review_first"),
+    await runtimePoison("control"),
   ];
   for (const result of fairness) {
     if (result.starved.length === 0) continue;

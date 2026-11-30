@@ -11,8 +11,12 @@
  * historical positive explicitly supplies its old five-row limit, so its
  * starvation witness is preserved without limiting the current planner.
  */
+import assert from "node:assert/strict";
 import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
-import type { ReviewTaskStatementV1 } from "../../src/contracts/review-receipt.ts";
+import {
+  type ReviewTaskStatementV1,
+  TASK_ACCEPTANCE_DIGEST_DETAIL,
+} from "../../src/contracts/review-receipt.ts";
 import type { RepositoryIdentityV1 } from "../../src/contracts/shared.ts";
 import type { GitSha } from "../../src/contracts/brands.ts";
 import {
@@ -21,6 +25,7 @@ import {
 } from "../../ops/hosted-autonomy-closures.ts";
 import { hostedIssueKey } from "../../ops/hosted-autonomy-policy.ts";
 import { spentReadWindow } from "../../ops/hosted-autonomy-spent-delivery.ts";
+import { REVIEW_FIRST_MIGRATED_REF } from "../../src/repair/issue-candidate-markers.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
 import {
   DELIVERY_QUEUE_STALL_LIMIT,
@@ -554,28 +559,38 @@ export async function deliveryLineFairness(): Promise<FairnessV1> {
 
 // ---------------------------------------- J3: runtime per-repository abort
 /**
- * The REAL repair loop over one repository: issue 1 is reviewed clean and
- * waits at delivery; issues 2 and 3 are published and wait their turn. Then
- * the owner edits issue 1's text. `executeMerge` refuses the drifted task
- * acceptance with a `state_error` (no write), which ends the whole cycle;
- * issue 1 stays first in rank order (delivery bucket, oldest update), so no
- * later record of that repository ever gets a step. The control run without
- * the edit reviews issues 2 and 3.
+ * Run the real repair loop with an edited reviewed issue ahead of its peers.
+ * The drifted receipt cannot authorize a merge. An unmarked row aborts the
+ * pass, while a marked row defers and the peers can get their reviews.
+ * The unchanged task provides the positive control for merge admission.
  */
 export async function runtimePoison(
-  edit: boolean,
+  scenario: "edited" | "review_first" | "control",
 ): Promise<FairnessV1 & { outcomes: string[] }> {
+  const edit = scenario !== "control";
+  const marked = scenario === "review_first";
   const holdUntil = T0 + 3 * 16 * MINUTE;
   const rig = await queueRig(3, {
     reviewer: "ubiquity-sentinel[bot]",
     livePolicy: true,
     shape: (records) =>
-      records.map((record) =>
-        record.id === "issue-1" ? record : {
-          ...record,
-          wait: { reason: "backoff", since: T0, until: holdUntil },
+      records.map((record) => {
+        if (record.id !== "issue-1") {
+          return {
+            ...record,
+            wait: { reason: "backoff", since: T0, until: holdUntil },
+          };
         }
-      ),
+        return marked
+          ? {
+            ...record,
+            evidence: [...record.evidence, {
+              kind: "review_receipt",
+              ref: REVIEW_FIRST_MIGRATED_REF,
+            }],
+          }
+          : record;
+      }),
   });
   const read = rig.github.readIssue.bind(rig.github);
   let edited = false;
@@ -587,39 +602,74 @@ export async function runtimePoison(
     return portOk({ ...issue.value, body: "The owner edited this issue." });
   };
   const outcomes: string[] = [];
+  let editedSteps = 0;
   const run = async () => {
     const outcome = await runRepairCycle(rig.deps, {
       deadline: rig.clock.now() + 60 * MINUTE,
       // The hosted target cycles run without a step limit.
       stepLimit: Number.POSITIVE_INFINITY,
+      onStep: (id) => {
+        if (edited && id === "issue-1") editedSteps++;
+      },
     });
     rig.clock.advance(16 * MINUTE);
     outcomes.push(
       `${outcome.status}${"detail" in outcome ? `:${outcome.detail}` : ""}`,
     );
   };
+  const firstRow = async () =>
+    (await rig.snapshot()).work.find(({ id }) => id === "issue-1");
   // Issue 1 is reviewed and reaches delivery while 2 and 3 are held.
   for (let index = 0; index < 3; index++) await run();
+  const mergeAttempts = rig.github.refusedMerges.length;
+  const before = await firstRow();
+  assert.equal(before?.nextStep, "delivery");
   edited = edit;
   for (let index = 0; index < 6; index++) await run();
+  const afterWarmup = outcomes.slice(3);
+  assert.deepEqual(
+    afterWarmup.filter((outcome) => outcome.startsWith("state_error:")),
+    edit && !marked
+      ? afterWarmup.map(() => `state_error:${TASK_ACCEPTANCE_DIGEST_DETAIL}`)
+      : [],
+  );
+  assert.equal(
+    rig.github.refusedMerges.slice(mergeAttempts).includes(101),
+    !edit,
+  );
+  if (edit) {
+    assert.equal(editedSteps, afterWarmup.length);
+    assert.deepEqual(await firstRow(), before);
+  }
   const reviewed = new Set(rig.github.reviewed.map((row) => row.pr));
   const starved = [102, 103].filter((pr) => !reviewed.has(pr)).map((pr) =>
     `issue-${pr - 100}`
   );
   return {
-    id: `runtime:state-error-abort${edit ? "" : ":control"}`,
-    cap: anchor(
-      "f.cycleStateError",
-      "src/repair/loop-cycle.ts",
-      `    if (result.kind === "state_error") {
+    id: marked
+      ? "runtime:marked-row-deferral"
+      : `runtime:state-error-abort${edit ? "" : ":control"}`,
+    cap: marked
+      ? anchor(
+        "f.reviewFirstRowDeferral",
+        "src/repair/loop-cycle.ts",
+        `if (isolateReviewFirstFault(context, result, row, elapsedMs)) {
+      receiveWake(yield { kind: "progress" });
+      continue;
+    }`,
+      )
+      : anchor(
+        "f.cycleStateError",
+        "src/repair/loop-cycle.ts",
+        `    if (result.kind === "state_error") {
       return { status: "state_error", detail: result.detail };
     }`,
-    ),
+      ),
     fleet: 3,
     passes: outcomes.length,
     starved,
-    holders: edit ? ["issue-1"] : [],
-    detail: `cycle outcomes after the edit: ${outcomes.slice(3).join(" | ")}`,
+    holders: edit && !marked ? ["issue-1"] : [],
+    detail: `cycle outcomes after warmup: ${afterWarmup.join(" | ")}`,
     outcomes,
   };
 }
