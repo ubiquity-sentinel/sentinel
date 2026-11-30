@@ -262,7 +262,8 @@ export function createActionsTargetFlow(
               const cursor = candidateReviewAttempt(record);
               if (
                 slot.completions.has("issue-review:checkout-available") ||
-                (cursor && slot.completions.has("issue-review:" + cursor.key))
+                (cursor &&
+                  slot.completions.has("issue-review:" + cursor.attemptKey))
               ) slot.wake.add(record.id);
               continue;
             }

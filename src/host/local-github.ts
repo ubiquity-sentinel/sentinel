@@ -84,6 +84,11 @@ import type { BaseTaskReviewGitHubV1 } from "../repair/loop-base-satisfaction.ts
 // ---------------------------------------------------------------------------
 
 export interface LocalGitHubInputV1 {
+  readCandidateOwnerStatus?: (
+    running:
+      import("../contracts/issue-candidate-review.ts").IssueCandidateRunningV1,
+    deadline: number,
+  ) => Promise<PortResultV1<"live" | "ended">>;
   /** Active trusted controller revision, independent of the original work record. */
   controllerRevision?: GitSha;
   priorIssuePublicationIdentity?: string;
@@ -443,6 +448,16 @@ export function composeLocalGitHub(
       : { selfMergeEnabled: input.selfMergeEnabled }),
     ...(input.backupCi === undefined ? {} : { backupCi: input.backupCi }),
   });
+  const targetPort: GitHubPort = host.port;
+  targetPort.readUnfilteredIssue = (issueNumber) =>
+    client.readIssue(issueNumber);
+  targetPort.readCommitAncestry = async (ancestor, descendant, deadline) => {
+    const read = await client.readQueueAncestry(ancestor, descendant, deadline);
+    return read.status === "complete" && read.value.ancestor === ancestor &&
+        read.value.descendant === descendant
+      ? portOk(read.value.isAncestor)
+      : portError("unavailable", "commit ancestry could not be verified");
+  };
   if (ensureCandidateObjects !== undefined) {
     // Wrap the SAME executor instance the port holds (never a parallel one):
     // a resumed merge proves ancestry only after the exact objects exist.
@@ -631,6 +646,8 @@ export function composeLocalGitHub(
       baseBranch,
       state: input.state,
       ownerRunId: input.ownerExecution?.id ?? input.invocationId,
+      ownerExecution: input.ownerExecution,
+      readOwnerStatus: input.readCandidateOwnerStatus,
       snapshot: rawSnapshot,
       reviewer: rawReviewer,
       acquireReviewCheckout: checkoutOwnership.acquireCandidate,
@@ -669,12 +686,16 @@ export function composeLocalGitHub(
       submit: (request) => candidateReview.submit(request),
       nextCompletion: () => candidateReview.nextCompletion(),
       owns: (requestId) => candidateReview.owns(requestId),
+      ownerStatus: (running, deadline) =>
+        candidateReview.ownerStatus(running, deadline),
       recover: (request) => candidateReview.recover(request),
       publish: createIssueCandidateVerdictPublisher({
         ...shared,
         reviewService,
         baseBranch,
         trustedPrAuthor: input.login,
+        priorIssuePublicationIdentity: input.priorIssuePublicationIdentity,
+        readCommitAncestry: targetPort.readCommitAncestry,
         publisher: input.login,
         findingCap: DEFAULT_FINDING_CAP,
       }),

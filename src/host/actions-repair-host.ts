@@ -562,6 +562,8 @@ export async function runActionsRepairHost(
       backupCi,
       controllerRevision: controllerSha,
       priorIssuePublicationIdentity: ACTIONS_LOGIN,
+      readCandidateOwnerStatus: (running, until) =>
+        nativeSelf.readCandidateReviewOwnerStatus(running, until),
       invocationId: nativeReviewOwner ? execution.id : crypto.randomUUID(),
       ...(nativeReviewOwner
         ? { ownerExecution: execution, ownerCustody: custodyFor() }
