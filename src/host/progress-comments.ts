@@ -23,6 +23,7 @@ import {
   issueAuthorAdmitted,
 } from "../repair/issue-admission.ts";
 import { isGitSha } from "../contracts/brands.ts";
+import { BASE_REVIEW_HOLD_EXPIRED } from "../repair/base-satisfaction-marker.ts";
 import { isRedBaseHold } from "../repair/ci-first-policy.ts";
 import { BASE_RED_WAIT_CAUSE } from "../repair/loop-wait-cause.ts";
 import type { Clock, GitHubCooldownGateV1 } from "../contracts/ports.ts";
@@ -112,9 +113,13 @@ function mergedStage(pr: number): ProgressStageV1 {
 
 /**
  * The one stage-to-words table. Null for a record with nothing to report
- * yet (an issue queued but not started) or a non-issue record.
+ * yet (an issue queued but not started) or a non-issue record. When comparing
+ * snapshots, only an attempt above the previous count can announce a start.
  */
-export function progressStage(record: WorkRecordV1): ProgressStageV1 | null {
+export function progressStage(
+  record: WorkRecordV1,
+  previousAttempts = 0,
+): ProgressStageV1 | null {
   if (record.source.kind !== "issue") return null;
   const pr = record.target.pr;
   const rounds = record.counters.reviewRounds;
@@ -127,6 +132,12 @@ export function progressStage(record: WorkRecordV1): ProgressStageV1 | null {
     const message = record.blocker?.message ?? "no reason recorded";
     // A record retired because its issue closed says nothing on that issue.
     if (message.startsWith(SOURCE_CLOSED_PREFIX)) return null;
+    // Only the first timeout and the distinct exhausted park need a notice.
+    const failure = record.intent?.failure;
+    if (
+      message === BASE_REVIEW_HOLD_EXPIRED &&
+      failure?.kind === "base_review" && failure.attempts > 1
+    ) return null;
     // The protected candidate is complete but is never published or merged
     // by Sentinel (`loop-implementation-result.ts`): say who lands it. A
     // workflow change from a source Sentinel may not change CI for, and an
@@ -202,12 +213,15 @@ export function progressStage(record: WorkRecordV1): ProgressStageV1 | null {
   }
   // nextStep === "work"
   if (pr === null) {
-    if (record.intent?.kind !== "implementation") return null;
+    const attempts = record.counters.attempts;
+    if (
+      record.intent?.kind !== "implementation" ||
+      record.intent.failure?.kind === "base_review" ||
+      record.intent.requestId === null || attempts <= previousAttempts
+    ) return null;
     return {
-      key: `started:${record.counters.attempts}`,
-      words: `Sentinel started working on this issue (attempt ${
-        Math.max(1, record.counters.attempts)
-      }).`,
+      key: `started:${attempts}`,
+      words: `Sentinel started working on this issue (attempt ${attempts}).`,
     };
   }
   if (rounds > 0) {
@@ -245,12 +259,12 @@ export function progressChanges(
     ) continue;
     const issueNumber = record.related.issueNumber;
     if (issueNumber === null) continue;
-    const stage = progressStage(record);
+    const prior = previous.get(record.id);
+    const stage = progressStage(record, prior?.counters.attempts);
     if (
       stage === null || (stage.oncePerBase &&
         record.repository.installationId !== repository.installationId)
     ) continue;
-    const prior = previous.get(record.id);
     const priorStage = prior === undefined ? null : progressStage(prior);
     if (priorStage?.key === stage.key) continue;
     changes.push({

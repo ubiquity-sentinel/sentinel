@@ -15,7 +15,15 @@ import {
 } from "../../src/host/progress-comments.ts";
 import type { RepositoryConfigV1 } from "../../src/contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
-import { REPO, SHA1, SHA2, SHA3, T0, workRecord } from "../state/helpers.ts";
+import {
+  REPO,
+  reservation,
+  SHA1,
+  SHA2,
+  SHA3,
+  T0,
+  workRecord,
+} from "../state/helpers.ts";
 import { RED_BASE_RECHECK_MS } from "../../src/repair/ci-first-policy.ts";
 import { BASE_RED_WAIT_CAUSE } from "../../src/repair/loop-wait-cause.ts";
 import {
@@ -31,7 +39,36 @@ import {
   makeTargetHostRig,
   targetCycleInput,
 } from "./actions-target-fixture.ts";
-import { seededSnapshot } from "../repair/loop-rig.ts";
+import {
+  issueRecord,
+  makeMemoryRig,
+  RelationsFakeGithub,
+  seededSnapshot,
+} from "../repair/loop-rig.ts";
+import { activeIntent } from "./matrix-runtime-fixtures.ts";
+import { markBlocked } from "../../src/repair/transitions.ts";
+import {
+  BASE_REVIEW_HOLD_EXPIRED,
+  baseReviewTimeoutDetail,
+  holdNoChange,
+} from "../../src/repair/base-satisfaction-marker.ts";
+import {
+  ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE,
+  ATTEMPT_TRANSIENT_DECAY_MS,
+} from "../../src/repair/attempt-policy.ts";
+import { hostedIssueKey } from "../../ops/hosted-autonomy-policy.ts";
+import {
+  applyHostedRetirements,
+  planHostedRetirements,
+} from "../../ops/hosted-autonomy-closures.ts";
+import {
+  applyHostedRetries,
+  planHostedRetries,
+} from "../../ops/hosted-autonomy-retries.ts";
+import {
+  applyMatrixRuntimeReadmissions,
+  planMatrixRuntimeReadmissions,
+} from "../../ops/hosted-autonomy-matrix-runtime-readmission.ts";
 
 const CONFIG = { repository: REPO } as unknown as RepositoryConfigV1;
 const BRANCH = "sentinel/repair/issue-1";
@@ -156,6 +193,141 @@ Deno.test("progress: only a changed stage of this repository reports", () => {
   assert.equal(fresh[0].commentOn, 1, "no PR yet: the issue");
   const other = { ...REPO, name: "passport.ubq.fi" };
   assert.deepEqual(progressChanges([started], [opened], other), []);
+});
+
+const chargeId = "a".repeat(64);
+const admitted = activeIntent(37, chargeId, SHA1);
+const charge = reservation(chargeId, { taskId: admitted.id });
+
+function expireHold(held: WorkRecordV1) {
+  return markBlocked(
+    held,
+    "missing_evidence",
+    baseReviewTimeoutDetail(held),
+    held.wait!.until!,
+  );
+}
+
+function retryHold(expired: WorkRecordV1) {
+  return holdNoChange(
+    expired,
+    expired.blocker!.since + ATTEMPT_TRANSIENT_DECAY_MS,
+  );
+}
+
+Deno.test("progress re-arm: an expired hold retains its attempt and has no start stage", () => {
+  const held = holdNoChange(admitted, T0);
+  const expired = expireHold(held);
+  const resumed = retryHold(expired);
+  assert.equal(expired.blocker?.message, BASE_REVIEW_HOLD_EXPIRED);
+  assert.equal(resumed.counters.attempts, admitted.counters.attempts);
+  assert.deepEqual(progressChanges([expired], [resumed], REPO), []);
+  assert.equal(progressStage(held), null);
+  assert.equal(progressStage(resumed), null);
+});
+
+Deno.test("progress re-arm: retiring the resumed hold on its closed issue stays silent", () => {
+  const resumed = retryHold(expireHold(holdNoChange(admitted, T0)));
+  const snapshot = seededSnapshot([resumed]);
+  const plans = planHostedRetirements(
+    snapshot,
+    new Set([hostedIssueKey(REPO, 37)]),
+  );
+  assert.equal(plans.length, 1);
+  const retired = applyHostedRetirements(
+    snapshot,
+    SHA1,
+    plans,
+    resumed.updatedAt + 1,
+  );
+  assert.equal(
+    retired.work[0].blocker?.message,
+    "source issue is closed; the repair no longer exists",
+  );
+  assert.deepEqual(progressChanges(snapshot.work, retired.work, REPO), []);
+});
+
+Deno.test("progress re-arm: an open issue reports the first timeout and final exhaustion across three retries", () => {
+  let held = holdNoChange(admitted, T0);
+  const words: string[] = [];
+  for (let window = 1; window <= 4; window++) {
+    const expired = expireHold(held);
+    words.push(
+      ...progressChanges([held], [expired], REPO).map((change) =>
+        change.stage.words
+      ),
+    );
+    if (window < 4) {
+      held = retryHold(expired);
+      words.push(
+        ...progressChanges([expired], [held], REPO).map((change) =>
+          change.stage.words
+        ),
+      );
+    }
+  }
+  assert.deepEqual(words, [
+    "Parked: base review did not complete within its hold bound.",
+    "Parked: base review hold retries exhausted (3); owner action required.",
+  ]);
+});
+
+Deno.test("progress re-arm: historical matrix recovery resumes the original charge without a start comment", () => {
+  const message =
+    `authenticated historical matrix runtime mismatch; producer=1:1; runtime=${SHA1}; plan=${chargeId}; artifact=2; archive=sha256:${chargeId}; planner=3; result=${chargeId}; original admission retained`;
+  const snapshot = seededSnapshot(
+    [markBlocked(admitted, "other", message, T0)],
+    { reservations: [charge] },
+  );
+  const plans = planMatrixRuntimeReadmissions(snapshot);
+  assert.equal(plans.length, 1);
+  const resumed = applyMatrixRuntimeReadmissions(snapshot, SHA1, plans, T0 + 1);
+  assert.equal(resumed.work[0].nextStep, "work");
+  assert.deepEqual(resumed.work[0].intent, admitted.intent);
+  assert.deepEqual(progressChanges(snapshot.work, resumed.work, REPO), []);
+});
+
+Deno.test("progress re-arm: a source-read retry reports started only at the new charged attempt", async () => {
+  const snapshot = seededSnapshot([
+    markBlocked(admitted, "other", ATTEMPT_DETAIL_SOURCE_READ_UNAVAILABLE, T0),
+  ], {
+    reservations: [{ ...charge, outcome: "ambiguous", settledAt: T0 }],
+  });
+  const now = T0 + 5 * 60_000;
+  const plans = planHostedRetries(snapshot, now, SHA1);
+  assert.equal(plans.length, 1);
+  const resumed = applyHostedRetries(snapshot, SHA1, plans, now);
+  assert.equal(resumed.work[0].nextStep, "work");
+  assert.equal(resumed.work[0].intent, null);
+  assert.deepEqual(progressChanges(snapshot.work, resumed.work, REPO), []);
+
+  const github = new RelationsFakeGithub({ baseSha: SHA1 });
+  github.latest.set(
+    37,
+    issueRecord(37, { relations: { openBlockers: [], subIssueCount: 0 } }),
+  );
+  const rig = makeMemoryRig(github);
+  rig.clock.advance(now - T0);
+  rig.state.repair = resumed;
+  rig.state.repairHead = SHA2;
+  const starts: string[] = [];
+  const runModel = rig.model.runModel.bind(rig.model);
+  rig.model.runModel = async (request) => {
+    const running = await rig.snapshot();
+    const retry = running.reservations.find((row) =>
+      row.id === running.work[0].intent?.requestId
+    );
+    assert.equal(retry?.purpose, "retry");
+    assert.equal(retry?.attempt, 2);
+    starts.push(
+      ...progressChanges(resumed.work, running.work, REPO).map((change) =>
+        change.stage.key
+      ),
+    );
+    return runModel(request);
+  };
+  await rig.run();
+  assert.deepEqual(starts, ["started:2"]);
 });
 
 Deno.test("progress: only an attributed red hold explains the exact base on the PR", () => {
