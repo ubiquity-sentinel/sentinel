@@ -297,7 +297,8 @@ Deno.test("review checkout accounting: a reused reservation stays charged past t
         rig.clock.advance(runMs - OPERATION_MARGIN_MS - REVIEW_BOUND_MS + 1);
       }
       if (
-        settlementIntent === undefined && reviewCharges(next).some((row) =>
+        settlementIntent === undefined &&
+        reviewCharges(next).some((row) =>
           row.id === charge.id && row.outcome === "ambiguous"
         )
       ) {
