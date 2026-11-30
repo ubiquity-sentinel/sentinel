@@ -3,6 +3,7 @@ import type { GitSha } from "../../src/contracts/brands.ts";
 import {
   type Clock,
   type MergeRequestV1,
+  portError,
   portOk,
 } from "../../src/contracts/ports.ts";
 import {
@@ -486,6 +487,7 @@ function observedCandidateLane() {
     subject: PrivateGateSubjectV1;
     settlesAt: number;
     landed: boolean;
+    retired?: true;
   }[] = [];
   let maxInFlight = 0;
   const same = (left: PrivateGateSubjectV1, right: PrivateGateSubjectV1) =>
@@ -513,15 +515,27 @@ function observedCandidateLane() {
           });
           maxInFlight = Math.max(
             maxInFlight,
-            requests.filter((row) => !row.landed).length,
+            requests.filter((row) => !row.landed && row.retired !== true)
+              .length,
           );
           return { kind: "waiting", reason: "fixture run in progress" };
         },
         candidateOwner(baseRef) {
           const owner = requests.find((row) =>
-            row.subject.baseRef === baseRef && !row.landed
+            row.subject.baseRef === baseRef && !row.landed &&
+            row.retired !== true
           );
           return Promise.resolve(portOk(owner?.subject ?? null));
+        },
+        retireCandidate(subject) {
+          const prior = requests.find((row) => same(row.subject, subject));
+          if (!prior || clock.now() < prior.settlesAt) {
+            return Promise.resolve(
+              portError("unavailable", "fixture run has not settled"),
+            );
+          }
+          prior.retired = true;
+          return Promise.resolve(portOk(undefined));
         },
         recordLanding(landing, observation) {
           const landed = requests.find((row) =>
@@ -607,6 +621,115 @@ Deno.test("unreadable native evidence cannot win or advance a private candidate 
         lane.requests.map(({ subject }) => subject.issueNumber),
         [expected],
       );
+    });
+  }
+});
+
+Deno.test("a settled stale candidate releases its private gate lane without credit", async (t) => {
+  for (
+    const change of [
+      "closed pull",
+      "external push",
+      "owner wait",
+      "edited task",
+      "unreadable branch",
+    ] as const
+  ) {
+    await t.step(change, async () => {
+      const lane = observedCandidateLane();
+      const rig = await fixture({ candidateLane: lane.connect });
+      await rig.runtime();
+      assert.deepEqual(
+        lane.requests.map(({ subject }) => subject.issueNumber),
+        [LOW],
+      );
+      const lowPull = rig.github.pulls.get(pullNumber(LOW))!;
+      const original = lane.requests[0]!.subject;
+      if (change === "closed pull") {
+        const read = rig.github.readPullRequest.bind(rig.github);
+        rig.github.readPullRequest = async (number) => {
+          const current = await read(number);
+          return number === lowPull.number && current.ok &&
+              current.value !== null
+            ? portOk({ ...current.value, state: "closed" as const })
+            : current;
+        };
+      } else if (change === "external push" || change === "unreadable branch") {
+        rig.github.heads.set(lowPull.branch, sha(0x999));
+      } else if (change === "owner wait") {
+        const prior = await rig.state.readRepair();
+        assert.ok(prior.ok && prior.value.status === "found");
+        const { snapshot, head } = prior.value;
+        const now = rig.clock.now();
+        const next = await rig.state.writeRepair({
+          ...snapshot,
+          stateHead: head,
+          sequence: snapshot.sequence + 1,
+          work: snapshot.work.map((row) =>
+            row.related.issueNumber !== LOW ? row : {
+              ...row,
+              ownerLanding: { paths: [".github"], since: now },
+              wait: { reason: "manual", since: now, until: null },
+            }
+          ),
+        }, head);
+        assert.ok(
+          next.ok && next.value.status === "applied",
+          JSON.stringify(next),
+        );
+      } else {
+        const read = rig.github.readIssue.bind(rig.github);
+        rig.github.readIssue = async (issue) => {
+          const current = await read(issue);
+          return issue === LOW && current.ok && current.value !== null
+            ? portOk({ ...current.value, body: "The source task changed." })
+            : current;
+        };
+      }
+
+      // A stale subject can release its slot only once the prior paid run settles.
+      await rig.drive(1, { launcher: true });
+      assert.equal(lane.requests[0]!.retired, undefined);
+      assert.equal(lane.requests.length, 1);
+      rig.clock.advance(21 * MINUTE);
+      if (change === "unreadable branch") {
+        const read = rig.github.readRef.bind(rig.github);
+        rig.github.readRef = (ref) =>
+          ref === `refs/heads/${lowPull.branch}`
+            ? Promise.resolve(
+              portError("unavailable", "fixture branch unavailable"),
+            )
+            : read(ref);
+        await rig.drive(2, { launcher: true });
+        assert.equal(lane.requests[0]!.retired, undefined);
+        assert.equal(lane.requests.length, 1);
+        rig.github.readRef = read;
+      }
+      for (
+        let cycle = 0;
+        cycle < 12 && rig.github.merged.length === 0;
+        cycle++
+      ) {
+        await rig.drive(1, { launcher: true });
+      }
+      assert.deepEqual(rig.github.merged, [pullNumber(HIGH)]);
+      assert.deepEqual(
+        lane.requests.slice(0, 2).map(({ subject }) => subject.issueNumber),
+        [LOW, HIGH],
+      );
+      assert.equal(
+        lane.requests.filter(({ subject }) =>
+          subject.workId === original.workId &&
+          subject.base === original.base &&
+          subject.head === original.head &&
+          subject.taskDigest === original.taskDigest
+        ).length,
+        1,
+      );
+      assert.equal(lane.requests[0]!.retired, true);
+      assert.equal(lane.requests[0]!.landed, false);
+      assert.equal(lane.requests[1]!.landed, true);
+      assert.equal(lane.maxInFlight(), 1);
     });
   }
 });

@@ -426,6 +426,44 @@ async function privateGateCandidateReady(
     decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT;
 }
 
+/** Corroborate a superseded binding when its work record still names it. */
+async function privateGateCandidateMoved(
+  deps: RepairCycleDepsV1,
+  owner: PrivateGateSubjectV1,
+): Promise<boolean> {
+  const read = await deps.github.readPullRequest(owner.pullNumber);
+  const pull = read.ok ? read.value : null;
+  if (
+    pull === null || pull.number !== owner.pullNumber ||
+    pull.headRef !== owner.headRef ||
+    (deps.github.publicationIdentity !== undefined &&
+      pull.author !== deps.github.publicationIdentity)
+  ) return false;
+  if (pull.state !== "open" && pull.head === owner.head) return true;
+  const published = await deps.github.readRef(`refs/heads/${owner.headRef}`);
+  if (!published.ok || published.value?.sha !== pull.head) return false;
+  if (
+    pull.state !== "open" || pull.head !== owner.head ||
+    pull.baseRef !== owner.baseRef
+  ) {
+    return true;
+  }
+  const issueRead = await deps.github.readIssue(owner.issueNumber);
+  const issue = issueRead.ok ? issueRead.value : null;
+  if (issue === null || issue.number !== owner.issueNumber) return false;
+  if (issue.state === "closed") return true;
+  const text = {
+    issueNumber: issue.number,
+    title: issue.title,
+    body: issue.body,
+  };
+  const task = await checkReviewTaskStatement({
+    ...text,
+    digest: await reviewTaskStatementDigest(text),
+  });
+  return task.ok && task.statement.digest !== owner.taskDigest;
+}
+
 /** A durable incumbent retains its slot through a green result until it lands. */
 async function candidateGateHold(
   gate: PrivateGateDeliveryPortV1,
@@ -448,10 +486,20 @@ async function candidateGateHold(
       owner.workId === subject.workId ||
       (prior !== undefined &&
         (prior.nextStep === "done" || prior.nextStep === "blocked" ||
+          prior.ownerLanding !== undefined ||
           prior.target.pr !== owner.pullNumber ||
           prior.target.head !== owner.head ||
+          prior.target.branch !== owner.headRef ||
           prior.target.base !== owner.base));
-    if (!retired) return "another private candidate still owns this base";
+    if (
+      !retired &&
+      !await privateGateCandidateMoved(deps, owner).catch(() => false)
+    ) {
+      return "another private candidate still owns this base";
+    }
+    if (deps.clock.now() >= context.bounds.runDeadline) {
+      return "candidate request ownership is unavailable";
+    }
     const settled = await gate.retireCandidate?.(owner).catch(() => null);
     if (!settled?.ok) return "the previous private candidate has not settled";
   }
