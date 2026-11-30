@@ -15,7 +15,16 @@ import {
   privateGateTargetCheckState,
 } from "../src/repair/private-gate-target-checks.ts";
 import { reviewAuthorizesMerge } from "../src/repair/review-gate.ts";
-import { advanceToDelivery, setIntent } from "../src/repair/transitions.ts";
+import {
+  ownerMergeWait,
+  withOwnerLanding,
+} from "../src/repair/owner-landing.ts";
+import {
+  advanceToDelivery,
+  clearIntent,
+  setIntent,
+  setWait,
+} from "../src/repair/transitions.ts";
 import {
   HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR,
   HOSTED_AUTONOMY_TRUSTED_AUTHORS,
@@ -150,7 +159,21 @@ export function privateGateMergeIntent(
 type GateRead =
   | { kind: "refused"; reason: string }
   | { kind: "runtime"; reason: string }
+  | { kind: "owner"; reason: string; paths: readonly string[] }
   | { kind: "authorized" };
+
+export function privateGateOwnerHandoff(
+  record: HostedAutonomyRecordV1,
+  paths: readonly string[],
+  now: number,
+): HostedAutonomyRecordV1 {
+  const ready = withOwnerLanding(
+    advanceToDelivery(clearIntent(record, now), now),
+    paths,
+    now,
+  );
+  return setWait(ready, ownerMergeWait(ready, now), now);
+}
 
 /** Maintenance reads only. The runtime owns gate effects and executes the merge intent. */
 export async function authorizePrivateGateMerge(
@@ -195,16 +218,25 @@ export async function authorizePrivateGateMerge(
     if (verified.kind === "parked") {
       return { kind: "runtime", reason: "private_gate_attempts_exhausted" };
     }
-    const checks = await scope.surface?.privateGateChecks?.(subject.head);
-    if (checks === null || checks === undefined) {
-      return { kind: "refused", reason: "target_checks_unavailable" };
-    }
-    const target = privateGateTargetCheckState(record.repository, checks);
+    const checks = verified.kind === "changed_ci"
+      ? undefined
+      : await scope.surface?.privateGateChecks?.(subject.head);
     const beforeIntent = await readSubject(input);
     if (beforeIntent.kind === "refused") return beforeIntent;
     if (await context.readTip(scope) !== subject.base) {
       return { kind: "refused", reason: "base_moved" };
     }
+    if (verified.kind === "changed_ci") {
+      return {
+        kind: "owner",
+        reason: "private_gate_changed_ci",
+        paths: verified.paths,
+      };
+    }
+    if (checks === null || checks === undefined) {
+      return { kind: "refused", reason: "target_checks_unavailable" };
+    }
+    const target = privateGateTargetCheckState(record.repository, checks);
     if (target.kind !== "ready") {
       return {
         kind: "refused",
@@ -212,9 +244,6 @@ export async function authorizePrivateGateMerge(
           ? "target_checks_failed"
           : "target_checks_pending",
       };
-    }
-    if (verified.kind === "changed_ci") {
-      return { kind: "refused", reason: "private_gate_changed_ci" };
     }
     if (verified.kind === "waiting") {
       return {

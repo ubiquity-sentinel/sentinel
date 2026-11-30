@@ -1,7 +1,7 @@
 /** The protected controller stores gate evidence separately from V1 issue work. */
 import type { GitSha } from "./brands.ts";
 import { canonicalStringifySha256 } from "./canonical.ts";
-import type { PortResultV1 } from "./ports.ts";
+import type { PortErrorV1, PortResultV1 } from "./ports.ts";
 
 export interface PrivateGateRepositoryV1 {
   fullName: string;
@@ -118,7 +118,7 @@ export type PrivateGateDecisionV1 =
   | { kind: "failed"; receipt: PrivateGateReceiptV1 }
   | { kind: "waiting"; reason: string }
   | { kind: "parked"; reason: string }
-  | { kind: "changed_ci" };
+  | { kind: "changed_ci"; paths: readonly string[] };
 
 const PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS = [
   "run_cancelled",
@@ -235,13 +235,17 @@ export interface PrivateGatePlanV1 {
   defaultTip: PrivateGateDefaultTipV1;
 }
 
+export type PrivateGateGitResultV1<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: PortErrorV1 & { changedPaths?: readonly string[] } };
+
 export interface PrivateGateGitV1 {
   /** Read-only planning and identity/CI policy checks. */
   prepare(
     enrollment: PrivateGateEnrollmentV1,
     subject: PrivateGateSubjectV1,
     workflowId: number,
-  ): Promise<PortResultV1<PrivateGatePlanV1>>;
+  ): Promise<PrivateGateGitResultV1<PrivateGatePlanV1>>;
   stage(
     enrollment: PrivateGateEnrollmentV1,
     plan: PrivateGatePlanV1,

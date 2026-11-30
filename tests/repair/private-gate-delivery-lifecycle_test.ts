@@ -323,7 +323,7 @@ Deno.test("private gate preserves a red target job when another job and status u
     const result = await rig.entry();
     assert.equal(result.status, "idle", JSON.stringify(result));
     assert.equal(rig.github.calls.includes("merge"), false);
-    assert.equal(enrollment.calls.length, 0, "the real red already decides");
+    assert.deepEqual(enrollment.calls.map(({ mode }) => mode), ["verify"]);
     assert.match(
       taskRecord(await rig.snapshot()).blocker?.message ?? "",
       /validate/,
@@ -613,7 +613,7 @@ Deno.test("private gate qualifies the base before the changed-CI hold", async ()
   const enrollment = enroll(rig, (_subject, mode) => {
     assert.equal(mode, "verify", "CI changes must never stage");
     return qualified
-      ? { kind: "changed_ci" }
+      ? { kind: "changed_ci", paths: [".github/workflows/ci.yml"] }
       : { kind: "waiting", reason: "gate_workflow_blob_changed" };
   });
   try {
@@ -628,6 +628,9 @@ Deno.test("private gate qualifies the base before the changed-CI hold", async ()
       "verify",
       "verify",
     ]);
+    const parked = taskRecord(await rig.snapshot());
+    assert.deepEqual(parked.ownerLanding?.paths, [".github/workflows/ci.yml"]);
+    assert.equal(parked.wait?.reason, "manual");
     assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();

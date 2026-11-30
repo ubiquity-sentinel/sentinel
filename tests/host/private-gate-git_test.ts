@@ -482,11 +482,17 @@ Deno.test("private gate holds changed CI and workflow re-enrollment separately",
     { "src/malformed\nname": "unsafe path fails closed" },
   ];
   for (const candidateFiles of candidateCases) {
-    const changed = await rig({ candidateFiles });
+    const changed = await rig({
+      candidateFiles: {
+        "src/ordinary.ts": "ordinary change",
+        ...candidateFiles,
+      },
+    });
     try {
       const result = await changed.prepare();
       assert(!result.ok, JSON.stringify(result));
       assert.equal(result.error.detail, "gate_changed_ci");
+      assert.deepEqual(result.error.changedPaths, Object.keys(candidateFiles));
       assert.equal(changed.pushes(), 0);
     } finally {
       await changed.close();

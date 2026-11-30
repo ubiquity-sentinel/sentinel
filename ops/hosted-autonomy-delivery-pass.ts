@@ -89,6 +89,7 @@ import {
 import {
   authorizePrivateGateMerge,
   privateGateMergeIntent,
+  privateGateOwnerHandoff,
 } from "./hosted-autonomy-private-gate.ts";
 
 export async function runHostedDeliveryPass(
@@ -527,7 +528,8 @@ async function deliveryPass(
           actions.push(`delivery:${record.id}:${gate.reason}`);
         }
         if (
-          record.intent !== null || gate.kind === "refused" ||
+          (record.intent !== null && gate.kind !== "owner") ||
+          gate.kind === "refused" ||
           (gate.kind === "runtime" && !parked)
         ) continue;
         const now = deps.clock.now();
@@ -538,6 +540,8 @@ async function deliveryPass(
         try {
           ready = gate.kind === "authorized"
             ? privateGateMergeIntent(record, receipt, now)
+            : gate.kind === "owner"
+            ? privateGateOwnerHandoff(record, gate.paths, now)
             : advanceToDelivery(record, now);
         } catch {
           actions.push(`delivery:${record.id}:private_gate_intent_invalid`);
@@ -557,7 +561,9 @@ async function deliveryPass(
               row.id === record.id ? ready : row
             ),
           },
-          `delivery:${record.id}:private_gate_runtime_${handoff}`,
+          gate.kind === "owner"
+            ? `delivery:${record.id}:private_gate_owner_landing`
+            : `delivery:${record.id}:private_gate_runtime_${handoff}`,
           null,
         );
       }

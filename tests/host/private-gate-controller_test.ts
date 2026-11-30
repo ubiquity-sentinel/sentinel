@@ -163,7 +163,16 @@ class Fixture {
 
   readonly git: PrivateGateGitV1 = {
     prepare: async (enrollment, subject, workflowId) => {
-      if (this.changedCi) return portError("invalid", "gate_changed_ci");
+      if (this.changedCi) {
+        return {
+          ok: false,
+          error: {
+            kind: "invalid",
+            detail: "gate_changed_ci",
+            changedPaths: [".github/workflows/ci.yml"],
+          },
+        };
+      }
       const binding: PrivateGateBindingV1 = {
         ...subject,
         target: enrollment.target,
@@ -836,6 +845,7 @@ Deno.test("private gate makes no request for unqualified enrollment or changed C
   rig.changedCi = true;
   assert.deepEqual(await rig.pass("changed-ci").evaluate(SUBJECT, "advance"), {
     kind: "changed_ci",
+    paths: [".github/workflows/ci.yml"],
   });
   assert.equal(rig.writes, 0);
   assert.equal(rig.stageCalls, 0);

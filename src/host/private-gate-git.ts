@@ -15,6 +15,7 @@ import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
   type PrivateGateBindingV1,
   type PrivateGateEnrollmentV1,
+  type PrivateGateGitResultV1,
   type PrivateGateGitV1,
   privateGateKey,
   type PrivateGatePlanV1,
@@ -150,7 +151,7 @@ export function createPrivateGateGitV1(
     subject: PrivateGateSubjectV1,
     workflowId: number,
     use: (plan: Prepared) => Promise<PortResultV1<T>>,
-  ): Promise<PortResultV1<T>> => {
+  ): Promise<PrivateGateGitResultV1<T>> => {
     let root: string | undefined;
     try {
       if (
@@ -263,8 +264,14 @@ export function createPrivateGateGitV1(
       if (paths === null) {
         return portError("unavailable", "gate_ci_paths_unproven");
       }
-      if (paths.some((path) => matchesCiPath(path, prefixes))) {
-        return portError("invalid", "gate_changed_ci");
+      const changedPaths = paths.filter((path) =>
+        matchesCiPath(path, prefixes)
+      );
+      if (changedPaths.length > 0) {
+        return {
+          ok: false,
+          error: { kind: "invalid", detail: "gate_changed_ci", changedPaths },
+        };
       }
       const workflows = await source.workflows(preview);
       if (workflows === null) {

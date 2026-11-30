@@ -281,10 +281,6 @@ Deno.test("enrolled launcher rejects unverified and stale green receipts", async
             reason: "queued",
           })],
         [
-          "changed CI",
-          () => Promise.resolve<PrivateGateDecisionV1>({ kind: "changed_ci" }),
-        ],
-        [
           "wrong PR",
           (subject: PrivateGateSubjectV1) => passed(subject, { pullNumber: 1 }),
         ],
@@ -326,6 +322,28 @@ Deno.test("enrolled launcher rejects unverified and stale green receipts", async
         assert.equal((await fixture.readWork()).intent, null);
       });
     }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("enrolled launcher persists the owner handoff with the exact changed CI paths", async () => {
+  const fixture = await enrolledFixture("private-gate-owner-ci-handoff");
+  fixture.fixtures.verify = () =>
+    Promise.resolve({
+      kind: "changed_ci",
+      paths: ["scripts/ci/validate.sh"],
+    });
+  try {
+    const result = await fixture.run();
+    const record = await fixture.readWork();
+    assert.deepEqual(record.ownerLanding?.paths, ["scripts/ci/validate.sh"]);
+    assert.equal(record.nextStep, "delivery");
+    assert.equal(record.wait?.reason, "manual");
+    assert.equal(record.intent, null);
+    assert.match(result.actions.join("\n"), /private_gate_owner_landing/);
+    assert.equal(fixture.rig.merges, 0);
+    assert.equal(fixture.rig.writes, 1);
   } finally {
     await fixture.cleanup();
   }

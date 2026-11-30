@@ -101,10 +101,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       checked.value.workflowId,
     );
     if (!plan.ok) {
-      return plan.error.kind === "invalid" &&
-          plan.error.detail === "gate_changed_ci"
-        ? { kind: "changed_ci" }
-        : waiting(plan.error.detail);
+      const { kind, detail, changedPaths } = plan.error;
+      return kind === "invalid" && detail === "gate_changed_ci" &&
+          changedPaths !== undefined
+        ? { kind: "changed_ci", paths: changedPaths }
+        : waiting(detail);
     }
     const { request } = plan.value;
     if (

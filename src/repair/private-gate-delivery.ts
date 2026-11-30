@@ -199,7 +199,7 @@ export async function readPrivateGateSubject(
 
 type GateAdmission =
   | { kind: "step"; step: StepResultV1 }
-  | { kind: "changed_ci" }
+  | { kind: "changed_ci"; paths: readonly string[] }
   | {
     kind: "passed";
     proof: PrivateGateMergeProofV1;
@@ -294,7 +294,10 @@ export async function gateReviewedDelivery(
       record.repository,
     );
     if (plan.kind === "parked") return park(plan.reason);
-    return plan.kind === "waiting" ? wait(plan.reason) : { kind: "changed_ci" };
+    if (plan.kind === "changed_ci") return plan;
+    return wait(
+      plan.kind === "waiting" ? plan.reason : "CI change proof unavailable",
+    );
   }
   if (change === "unknown") return wait("candidate change set unavailable");
 
@@ -310,7 +313,22 @@ export async function gateReviewedDelivery(
     record.repository,
     result.value.checks,
   );
-  if (target.kind === "failed") {
+  if (deps.clock.now() >= context.bounds.runDeadline) {
+    return step({
+      kind: "margin",
+      detail: "private gate crossed the run deadline",
+    });
+  }
+  const decision = await evaluatePrivateGate(
+    gate,
+    live.subject,
+    target.kind === "failed" ? "verify" : "advance",
+    record.repository,
+  );
+  if (
+    target.kind === "failed" && decision.kind !== "changed_ci" &&
+    decision.kind !== "parked"
+  ) {
     return step(
       await routeFailedDeliveryChecks(
         deps,
@@ -322,18 +340,6 @@ export async function gateReviewedDelivery(
       ),
     );
   }
-  if (deps.clock.now() >= context.bounds.runDeadline) {
-    return step({
-      kind: "margin",
-      detail: "private gate crossed the run deadline",
-    });
-  }
-  const decision = await evaluatePrivateGate(
-    gate,
-    live.subject,
-    "advance",
-    record.repository,
-  );
   switch (decision.kind) {
     case "changed_ci":
       return decision;

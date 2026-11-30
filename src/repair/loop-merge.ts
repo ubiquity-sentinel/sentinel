@@ -26,6 +26,7 @@ import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { candidateBranch, mergeIntentKey, releaseRequestId } from "./keys.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import { parkForOwnerMerge } from "./loop-owner-landing.ts";
+import { withOwnerLanding } from "./owner-landing.ts";
 import { ensureBaseRefreshIntent } from "./loop-base-refresh.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
 import { gateDeliveryOnChecks } from "./loop-checks.ts";
@@ -262,6 +263,14 @@ export async function executeMerge(
     ? undefined
     : await gateReviewedDelivery(privateGate, deps, context, record, mergeTask);
   if (gate?.kind === "step") return gate.step;
+  if (gate?.kind === "changed_ci") {
+    return parkForOwnerMerge(
+      deps,
+      context,
+      withOwnerLanding(clearIntent(record, now), gate.paths, now),
+      now,
+    );
+  }
   if (gate?.kind !== "passed") {
     const ciGate = await gateDeliveryOnChecks(
       deps,
@@ -271,12 +280,6 @@ export async function executeMerge(
       "merge",
     );
     if (ciGate !== null) return ciGate;
-    if (gate?.kind === "changed_ci") {
-      return {
-        kind: "deferred",
-        detail: "private gate: CI change requires owner landing",
-      };
-    }
   }
   // A protected-path change is reviewed and tested, but only its owner
   // merges it: no merge intent, no merge call.

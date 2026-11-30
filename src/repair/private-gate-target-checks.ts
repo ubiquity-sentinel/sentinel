@@ -104,7 +104,11 @@ export async function evaluatePrivateGate(
 ): Promise<PrivateGateDecisionV1> {
   try {
     const decision = await gate.evaluate(subject, mode);
-    if (decision.kind === "changed_ci") return decision;
+    if (decision.kind === "changed_ci") {
+      return decision.paths.length > 0
+        ? decision
+        : { kind: "waiting", reason: "CI change proof has no paths" };
+    }
     if (
       (decision.kind === "waiting" || decision.kind === "parked") &&
       typeof decision.reason === "string"
