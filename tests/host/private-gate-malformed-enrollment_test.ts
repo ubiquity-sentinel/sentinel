@@ -76,7 +76,7 @@ Deno.test("an unusable private enrollment document holds every private target", 
   }
 });
 
-Deno.test("a named row without an explicit CI path list holds only its target", () => {
+Deno.test("a named row without an explicit CI path list holds valid peers and unlisted targets", () => {
   const common = {
     workflowPath: ".github/workflows/ci.yml",
     workflowBlob: "a".repeat(40),
@@ -99,13 +99,13 @@ Deno.test("a named row without an explicit CI path list holds only its target", 
       },
     ],
   });
-  const registry = readPrivateGateEnrollmentV1(profile, raw);
-  assert.equal(registry.lookup(first), "invalid");
-  const valid = registry.lookup(peer);
-  assert(valid !== null && valid !== "invalid");
-  assert.deepEqual(valid.ciPaths, []);
-  assert.deepEqual(registry.enrollments, [valid]);
-  assert.equal(registry.lookup({ ...peer, name: "unlisted" }), null);
+  const { host, registry } = gateHost(raw);
+  assert.equal(registry.documentFault, true);
+  assert.deepEqual(registry.enrollments, []);
+  for (const repository of [first, peer, { ...peer, name: "unlisted" }]) {
+    assert(host.claimsTarget(repository));
+    assert(host.forTarget(repository, "fixture-target-token"));
+  }
 });
 
 Deno.test("malformed enrollment blocks runtime recovery of an open merge intent", async () => {

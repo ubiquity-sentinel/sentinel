@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR as documentFault } from "../../src/contracts/private-gate-enrollment.ts";
+import { HOSTED_CONTROLLER_PROFILES } from "../../src/contracts/hosted-controller-deployment.ts";
+import { readEnrolledPrivateGateMinutes } from "../../ops/private-gate-minutes-main.ts";
 import { readPrivateActionsMinutes } from "../../ops/agent-jobs-minutes.ts";
 
 async function estimate(enrollment?: string, gateAnswer = "17 complete") {
@@ -142,10 +145,40 @@ esac
     assert.deepEqual(messages, [
       "gate monthly Actions minutes estimate is partial (measured subtotal=26)",
     ]);
+    const profile = HOSTED_CONTROLLER_PROFILES.find((item) =>
+      item.role === "private"
+    )!;
+    messages.length = 0;
+    const documentFaultUsage = await readPrivateActionsMinutes(
+      "example/controller",
+      "fixture-token",
+      Date.parse("2026-11-02T00:00:00Z"),
+      dir,
+      (month) =>
+        readEnrolledPrivateGateMinutes(
+          profile,
+          '{"version":1,"targets":[null]}',
+          () => assert.fail("malformed enrollment must not read an App key"),
+          month,
+        ),
+    );
+    assert(Number.isNaN(documentFaultUsage));
+    assert.deepEqual(messages, [
+      documentFault,
+      "gate monthly Actions minutes estimate is partial (measured subtotal=9)",
+    ]);
   } finally {
     console.warn = warn;
     if (originalPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", originalPath);
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("private scheduled pacing gives the fixed document fault before any supervisor can start", async () => {
+  const result = await estimate("fixture enrollment", documentFault);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "9\n");
+  assert.equal(result.stderr, documentFault + "\n");
+  assert.doesNotMatch(result.commands, /fixture enrollment|synthetic-key/);
 });

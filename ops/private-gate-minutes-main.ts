@@ -3,6 +3,7 @@ import {
   type HostedControllerProfileV1,
 } from "../src/contracts/hosted-controller-deployment.ts";
 import {
+  PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
   readPrivateGateEnrollmentEnvV1,
   readPrivateGateEnrollmentV1,
 } from "../src/contracts/private-gate-enrollment.ts";
@@ -16,6 +17,7 @@ export const PRIVATE_GATE_MONTH_MINUTES_PARTIAL =
 export interface EnrolledGateMinutes {
   minutes: number;
   partial: boolean;
+  documentFault?: true;
 }
 
 /** Keep the estimate and the App credential inside the protected pacing process. */
@@ -29,7 +31,11 @@ export async function readEnrolledPrivateGateMinutes(
   if (!profile.privateGate) {
     throw new Error("public controller refused private gate enrollment");
   }
-  const { enrollments, errors } = readPrivateGateEnrollmentV1(profile, raw);
+  const { enrollments, documentFault } = readPrivateGateEnrollmentV1(
+    profile,
+    raw,
+  );
+  if (documentFault) return { minutes: 0, partial: true, documentFault: true };
   const { open } = privateGateRead({
     tokenFor: async (gate) => {
       const enrollment = enrollments.find((entry) => entry.gate.id === gate.id);
@@ -54,7 +60,7 @@ export async function readEnrolledPrivateGateMinutes(
   );
   return {
     minutes: estimate.minutes,
-    partial: errors.length > 0 || estimate.unavailableRepositories > 0,
+    partial: estimate.unavailableRepositories > 0,
   };
 }
 
@@ -67,7 +73,9 @@ if (import.meta.main) {
       Deno.args[0] ?? "",
     );
     console.log(
-      `${estimate.minutes} ${estimate.partial ? "partial" : "complete"}`,
+      estimate.documentFault
+        ? PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR
+        : `${estimate.minutes} ${estimate.partial ? "partial" : "complete"}`,
     );
   } catch {
     console.error("gate monthly Actions minutes are unreadable");

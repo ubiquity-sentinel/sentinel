@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { parse } from "@std/yaml";
 
+import { PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR as documentFault } from "../../src/contracts/private-gate-enrollment.ts";
 type Obj = Record<string, unknown>;
 
 async function guardScript(): Promise<string> {
@@ -338,4 +339,14 @@ Deno.test("private daily guard holds when enrolled usage is partial and reports 
     partial.out,
     "no cycle: gate monthly Actions minutes estimate is partial (measured subtotal=117)\n",
   );
+});
+
+Deno.test("private daily guard reports a document fault on its single refusal line", async () => {
+  const held = await run({
+    SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
+    GATE_ESTIMATE: documentFault,
+  });
+  assert.equal(held.code, 0);
+  assert.deepEqual(held.dispatches, []);
+  assert.equal(held.out, `no cycle: ${documentFault}\n`);
 });

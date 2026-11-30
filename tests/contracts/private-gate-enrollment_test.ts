@@ -3,7 +3,10 @@ import {
   HOSTED_CONTROLLER_PROFILES,
   PUBLIC_CONTROLLER_PROFILE,
 } from "../../src/contracts/hosted-controller-deployment.ts";
-import { readPrivateGateEnrollmentV1 } from "../../src/contracts/private-gate-enrollment.ts";
+import {
+  PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
+  readPrivateGateEnrollmentV1,
+} from "../../src/contracts/private-gate-enrollment.ts";
 
 const privateProfile = HOSTED_CONTROLLER_PROFILES.find((item) =>
   item.role === "private"
@@ -85,9 +88,14 @@ Deno.test("private gate enrollment binds the coverage assertion to a workflow bl
   }
 });
 
-Deno.test("an invalid named enrollment cannot weaken its own gate or disable valid peers", () => {
+Deno.test("one invalid private enrollment row faults every target under either row order", () => {
+  const unrelated = { owner: "example", name: "unrelated" };
   for (
     const invalid of [
+      null,
+      { ...first, target: { id: first.target.id } },
+      { ...first, target: { ...first.target, fullName: "broken" } },
+      { ...first, ciPaths: undefined },
       { ...first, workflowBlob: "main" },
       { ...first, dispatchCoversPullRequest: undefined },
       { ...first, event: "push" },
@@ -102,32 +110,25 @@ Deno.test("an invalid named enrollment cannot weaken its own gate or disable val
       },
       { ...first, expectedJobs: ["validate", "validate"] },
       { ...first, ciPaths: ["../other"] },
+      { ...first, expectedJobs: [] },
+      { ...first, target: { ...first.target, id: peer.target.id } },
+      { ...first, gate: { ...first.gate, id: peer.gate.id } },
+      peer,
     ]
   ) {
-    const registry = readPrivateGateEnrollmentV1(
-      privateProfile,
-      raw(invalid, peer),
-    );
-    assert.equal(registry.lookup(target), "invalid");
-    assert.ok(registry.errors.length);
-    assert.deepEqual(registry.lookup(other), peer);
-    assert.deepEqual(registry.enrollments, [peer]);
+    for (const targets of [[invalid, peer], [peer, invalid]]) {
+      const registry = readPrivateGateEnrollmentV1(
+        privateProfile,
+        raw(...targets),
+      );
+      assert.equal(registry.documentFault, true);
+      assert.deepEqual(registry.errors, [
+        PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
+      ]);
+      for (const repository of [target, other, unrelated]) {
+        assert.equal(registry.lookup(repository), "invalid");
+      }
+      assert.deepEqual(registry.enrollments, []);
+    }
   }
-  for (
-    const duplicate of [
-      { ...peer, target: { ...peer.target, id: first.target.id } },
-      { ...peer, gate: { ...peer.gate, id: first.gate.id } },
-      { ...peer, gate: first.gate },
-    ]
-  ) {
-    const registry = readPrivateGateEnrollmentV1(
-      privateProfile,
-      raw(first, duplicate),
-    );
-    assert.equal(registry.lookup(target), "invalid");
-    assert.equal(registry.lookup(other), "invalid");
-  }
-  const malformed = readPrivateGateEnrollmentV1(privateProfile, "not json");
-  assert.ok(malformed.errors.length);
-  assert.deepEqual(malformed.enrollments, []);
 });

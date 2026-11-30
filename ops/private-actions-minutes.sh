@@ -45,6 +45,12 @@ if [[ -n "${SENTINEL_PRIVATE_GATE_ENROLLMENT:-}" ]]; then
     deno run --frozen --no-prompt --allow-net=api.github.com \
     --allow-env=GITHUB_REPOSITORY,SENTINEL_PRIVATE_GATE_ENROLLMENT,SENTINEL_SUPERVISOR_APP_PRIVATE_KEY \
     ops/private-gate-minutes-main.ts "$month" 2>/dev/null) || gate_usage=
+  document_fault="Invalid private gate enrollment document. Private target merges are on hold."
+  if [[ "$gate_usage" == "$document_fault" ]]; then
+    printf '%s\n' "$document_fault" >&2
+    printf '%s\n' "$used"
+    exit 1
+  fi
   if [[ "$gate_usage" =~ ^(0|[1-9][0-9]*)\ (complete|partial)$ ]]; then
     used=$((used + BASH_REMATCH[1]))
     gate_status=${BASH_REMATCH[2]}
