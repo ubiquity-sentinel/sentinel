@@ -810,7 +810,7 @@ function allowsTransition(
     after.attributionWorkId !== before.attributionWorkId ||
     (before.landing !== undefined &&
       !sameGateValue(before.landing, after.landing)) ||
-    (before.unproven !== undefined &&
+    (before.unproven !== undefined && after.receipt === null &&
       (!sameGateValue(after.unproven, before.unproven) ||
         !sameGateValue(after.canonical, before.canonical))) ||
     after.requestedAt !== before.requestedAt ||

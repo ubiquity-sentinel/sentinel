@@ -72,6 +72,7 @@ class Fixture {
   dispatchInterrupted = false;
   beforeDispatchWrite: (() => void) | null = null;
   beforeListingResult: (() => Promise<void>) | null = null;
+  beforeVerify: ((run: PrivateGateRunV1) => void) | null = null;
   runs = new Map<string, PrivateGateRunV1[]>();
   runsById = new Map<number, PrivateGateRunV1>();
   readRunIds: number[] = [];
@@ -278,6 +279,7 @@ class Fixture {
       );
     },
     verify: (request, run) => {
+      this.beforeVerify?.(run);
       this.verified.push(run);
       const unproven = this.unproven.get(run.id);
       if (unproven !== undefined) {
@@ -1085,5 +1087,114 @@ Deno.test("private gate closes an unobservable generation after exactly one reco
     assert("reason" in closed);
     assert.match(closed.reason, /dispatch was not observable/);
     rig.now += REVIEW_BOUND_MS;
+  }
+});
+
+Deno.test("private gate reconciles a late earlier generation before opening or accepting its successor", async (t) => {
+  for (
+    const when of [
+      "before opening",
+      "before accepting a saved pass",
+      "during successor verification",
+    ]
+  ) {
+    await t.step(when, async () => {
+      const rig = new Fixture();
+      rig.nextRun = RUN_2;
+      rig.dispatchInterrupted = true;
+      await rig.pass("lost-first").evaluate(SUBJECT, "advance");
+      const first = rig.request();
+      rig.unproven.set(RUN_2.id, "run_cancelled");
+      await rig.pass("cancelled").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(first.key).unproven?.reason, "run_cancelled");
+      rig.now += REVIEW_BOUND_MS;
+      rig.nextRun = { id: 23, attempt: 1, runNumber: 7 };
+      rig.dispatchInterrupted = false;
+
+      if (when !== "before opening") {
+        await rig.pass("successor").evaluate(SUBJECT, "advance");
+        rig.verdicts.set(rig.nextRun.id, "passed");
+        if (when === "before accepting a saved pass") {
+          assert.equal(
+            (await rig.pass("successor-green").evaluate(SUBJECT, "advance"))
+              .kind,
+            "passed",
+          );
+        }
+      }
+      const revealEarlierRun = () => {
+        rig.runs.get(first.ref)!.push(RUN_1);
+        rig.verdicts.set(RUN_1.id, "failed");
+      };
+      if (when === "during successor verification") {
+        rig.beforeVerify = (run) => {
+          if (run.id === rig.nextRun?.id) revealEarlierRun();
+        };
+      } else revealEarlierRun();
+
+      if (when === "before accepting a saved pass") {
+        assert.equal(
+          (await rig.pass("confirm-green").evaluate(SUBJECT, "verify")).kind,
+          "waiting",
+        );
+      }
+      const result = await rig.pass("reconcile-prior").evaluate(
+        SUBJECT,
+        "advance",
+      );
+      assert.equal(result.kind, "failed");
+      assert.equal(result.receipt.request.key, first.key);
+      assert.deepEqual(result.receipt.run, RUN_1);
+      assert.equal(rig.state(first.key).unproven, undefined);
+      assert.deepEqual(rig.state(first.key).duplicates, [RUN_2.id]);
+      assert.equal(rig.sends.length, when === "before opening" ? 1 : 2);
+    });
+  }
+});
+
+Deno.test("private gate base reuse cannot bypass a closed earlier generation that now has jobs", async (t) => {
+  for (const changedIdentity of [false, true]) {
+    await t.step(
+      changedIdentity ? "earlier run appears" : "same attempt gains proof",
+      async () => {
+        const rig = new Fixture();
+        rig.nextRun = RUN_2;
+        rig.dispatchInterrupted = true;
+        await rig.pass("lost-first").evaluate(SUBJECT, "advance");
+        const first = rig.request();
+        rig.unproven.set(RUN_2.id, "job_unproven");
+        await rig.pass("closed").evaluate(SUBJECT, "advance");
+        assert.equal(rig.state(first.key).unproven?.reason, "job_unproven");
+
+        rig.now += REVIEW_BOUND_MS;
+        rig.nextRun = { id: 23, attempt: 1, runNumber: 7 };
+        rig.dispatchInterrupted = false;
+        await rig.pass("successor").evaluate(SUBJECT, "advance");
+        rig.verdicts.set(rig.nextRun.id, "passed");
+        assert.equal(
+          (await rig.pass("successor-green").evaluate(SUBJECT, "advance")).kind,
+          "passed",
+        );
+
+        const firstCreated = changedIdentity ? RUN_1 : RUN_2;
+        if (changedIdentity) rig.runs.get(first.ref)!.push(RUN_1);
+        rig.unproven.delete(firstCreated.id);
+        rig.verdicts.set(firstCreated.id, "failed");
+
+        const testedBase = await rig.pass("base").evaluateBase(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(testedBase.kind, "failed");
+        assert.equal(rig.sends.length, 2);
+        const exact = await rig.pass("earlier-job-proof").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(exact.kind, "failed");
+        assert.deepEqual(exact.receipt.run, firstCreated);
+        assert.equal(rig.state(first.key).unproven, undefined);
+      },
+    );
   }
 });

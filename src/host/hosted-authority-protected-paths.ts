@@ -15,6 +15,7 @@ const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
   "src/github/private-gate-rest.ts",
   "src/github/private-gate-verification.ts",
   "src/host/private-gate-controller.ts",
+  "src/host/private-gate-generations.ts",
   "src/host/private-gate-git-objects.ts",
   "src/host/private-gate-git-workflows.ts",
   "src/host/private-gate-git.ts",

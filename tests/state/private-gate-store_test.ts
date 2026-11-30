@@ -683,3 +683,53 @@ Deno.test("private gate journal persists an unobservable dispatch and refuses a 
     await revision(makeStore(), closed);
   });
 });
+
+Deno.test("private gate journal replaces a closed verdict with an earlier proven canonical run", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const sent = {
+      ...initial,
+      sends: [{ passId: "lost", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), sent),
+      APPLIED,
+    );
+    const later = { id: 24, runNumber: 12, attempt: 1 };
+    const closed = {
+      ...sent,
+      canonical: later,
+      unproven: { reason: "run_cancelled", at: 30 },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, sent), closed),
+      APPLIED,
+    );
+    const earlier = { id: 25, runNumber: 11, attempt: 1 };
+    const received = {
+      ...sent,
+      canonical: earlier,
+      duplicates: [later.id],
+      receipt: {
+        version: 1,
+        request: initial.request,
+        run: earlier,
+        outcome: "failed",
+        jobs: [{
+          id: 55,
+          name: "validate",
+          runnerId: 7,
+          conclusion: "failure",
+        }],
+        url: privateGateRunUrl(initial.request, earlier),
+      },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, closed), received),
+      APPLIED,
+    );
+    await revision(makeStore(), received);
+  });
+});
