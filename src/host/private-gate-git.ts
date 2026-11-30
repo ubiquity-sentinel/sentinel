@@ -24,6 +24,7 @@ import {
   privateGateRequestForGeneration,
   type PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
+import { MaxItems, MaxText } from "../contracts/validation.ts";
 import { normalizePathPrefix } from "../repair/loop-records.ts";
 import {
   ciExecutablePath,
@@ -96,12 +97,29 @@ async function authenticatedDefaultBranch(
     : null;
 }
 
-function matchesCiPath(path: string, ciPrefixes: readonly string[]): boolean {
-  if (ciExecutablePath(path)) return true;
-  const normalized = normalizePathPrefix(path).toLowerCase();
-  return ciPrefixes.some((prefix) =>
-    normalized === prefix || normalized.startsWith(`${prefix}/`)
-  );
+function changedCiPrefixes(
+  paths: readonly string[],
+  configured: readonly string[],
+): string[] {
+  const matched = new Set<string>();
+  for (const path of paths) {
+    if (unsafeChangedPath(path)) return ["."];
+    const normalized = normalizePathPrefix(path).toLowerCase();
+    const prefix = ciExecutablePath(path)
+      ? ".github"
+      : configured.find((part) =>
+        normalized === part || normalized.startsWith(`${part}/`)
+      );
+    if (prefix === undefined) continue;
+    const bounded = prefix.length <= MaxText.path
+      ? prefix
+      : prefix.slice(0, Math.max(0, prefix.lastIndexOf("/", MaxText.path)));
+    if (!bounded || bounded.length > MaxText.path) return ["."];
+    matched.add(bounded);
+  }
+  if (matched.size <= MaxItems.protectedPaths) return [...matched].sort();
+  const roots = new Set([...matched].map((prefix) => prefix.split("/")[0]));
+  return roots.size <= MaxItems.protectedPaths ? [...roots].sort() : ["."];
 }
 
 async function qualifiedDefaultCommit(
@@ -174,7 +192,7 @@ export function createPrivateGateGitV1(
       ) return portError("invalid", "gate_binding_invalid");
       const prefixes = (enrollment.ciPaths ?? []).map((path) =>
         normalizePathPrefix(path).toLowerCase()
-      );
+      ).sort();
       const [targetToken, gateToken] = await Promise.all([
         options.targetToken(enrollment.target),
         options.gateToken(enrollment.gate),
@@ -279,9 +297,7 @@ export function createPrivateGateGitV1(
       if (paths === null) {
         return portError("unavailable", "gate_ci_paths_unproven");
       }
-      const changedPaths = paths.filter((path) =>
-        matchesCiPath(path, prefixes)
-      );
+      const changedPaths = changedCiPrefixes(paths, prefixes);
       if (changedPaths.length > 0) {
         return {
           ok: false,

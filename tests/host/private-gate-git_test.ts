@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { parseOwnerLandingV1 } from "../../src/contracts/owner-landing.ts";
+import { MaxItems } from "../../src/contracts/validation.ts";
 import {
   backupCiFetchAuthEnv,
   type BackupCiGitV1,
@@ -475,13 +477,13 @@ Deno.test("private gate rejects the wrong parent order and a base that moved aft
 });
 
 Deno.test("private gate holds changed CI and workflow re-enrollment separately", async () => {
-  const candidateCases: Record<string, string>[] = [
-    { [WORKFLOW_PATH]: WORKFLOW.replace("exit 57", "exit 0") },
-    { "scripts/ci/test.ts": "changed CI control" },
-    { ".GITHUB/new-control": "changed executable path" },
-    { "src/malformed\nname": "unsafe path fails closed" },
+  const candidateCases: [Record<string, string>, string][] = [
+    [{ [WORKFLOW_PATH]: WORKFLOW.replace("exit 57", "exit 0") }, ".github"],
+    [{ "scripts/ci/test.ts": "changed CI control" }, "scripts/ci"],
+    [{ ".GITHUB/new-control": "changed executable path" }, ".github"],
+    [{ "src/malformed\nname": "unsafe path fails closed" }, "."],
   ];
-  for (const candidateFiles of candidateCases) {
+  for (const [candidateFiles, expectedPrefix] of candidateCases) {
     const changed = await rig({
       candidateFiles: {
         "src/ordinary.ts": "ordinary change",
@@ -492,7 +494,7 @@ Deno.test("private gate holds changed CI and workflow re-enrollment separately",
       const result = await changed.prepare();
       assert(!result.ok, JSON.stringify(result));
       assert.equal(result.error.detail, "gate_changed_ci");
-      assert.deepEqual(result.error.changedPaths, Object.keys(candidateFiles));
+      assert.deepEqual(result.error.changedPaths, [expectedPrefix]);
       assert.equal(changed.pushes(), 0);
     } finally {
       await changed.close();
@@ -637,6 +639,34 @@ Deno.test("private gate observes a default tip that moves during the final stagi
     );
     assert(!result.ok);
     assert.equal(result.error.detail, "gate_default_tip_changed");
+    assert.equal(fixture.pushes(), 0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate holds a large CI change using the bounded matching path prefixes", async () => {
+  const candidateFiles = Object.fromEntries(
+    Array.from({ length: MaxItems.protectedPaths + 1 }, (_, index) => [
+      `scripts/ci/check-${index}.ts`,
+      "export const example = true;\n",
+    ]),
+  );
+  const fixture = await rig({
+    candidateFiles: {
+      ...candidateFiles,
+      ".GITHUB/ci-control.ts": "ordinary CI change",
+    },
+  });
+  try {
+    const result = await fixture.prepare();
+    assert(!result.ok);
+    assert.equal(result.error.detail, "gate_changed_ci");
+    const saved = parseOwnerLandingV1({
+      paths: result.error.changedPaths,
+      since: 1,
+    }, "$.ownerLanding");
+    assert.deepEqual(saved.paths, [".github", "scripts/ci"]);
     assert.equal(fixture.pushes(), 0);
   } finally {
     await fixture.close();
