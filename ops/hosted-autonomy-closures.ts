@@ -130,10 +130,9 @@ export function planHostedClosures(
 
 /**
  * True for the retirement park itself (`applyHostedRetirements`): blocked on
- * `HOSTED_AUTONOMY_RETIRED` with no operation in flight, the exact shape
- * `planHostedRetirements` never plans again (its inline check is the pinned
- * 01f482529 fix block, `tests/model/positives.ts`). Terminal: no retry,
- * re-admission or delivery rule takes it.
+ * `HOSTED_AUTONOMY_RETIRED`, including an unproved refund intent retained as
+ * evidence rather than active work. `planHostedRetirements` never plans it
+ * again. Terminal: no retry, re-admission or delivery rule takes it.
  */
 export function isHostedRetired(
   record: Pick<
@@ -141,7 +140,7 @@ export function isHostedRetired(
     "nextStep" | "intent" | "blocker"
   >,
 ): boolean {
-  return record.nextStep === "blocked" && record.intent === null &&
+  return record.nextStep === "blocked" &&
     record.blocker?.kind === "other" &&
     record.blocker.message === HOSTED_AUTONOMY_RETIRED;
 }
@@ -174,7 +173,10 @@ export function planHostedRetirements(
 ): HostedClosurePlanV1[] {
   const plans: HostedClosurePlanV1[] = [];
   for (const record of snapshot.work) {
-    if (record.nextStep === "done" || queueRecordProtected(record, custody)) {
+    if (
+      record.nextStep === "done" || isHostedRetired(record) ||
+      queueRecordProtected(record, custody)
+    ) {
       continue;
     }
     if (
