@@ -71,7 +71,7 @@ Deno.test("hosted target flow: native candidate completion wakes publication whi
   };
 
   try {
-    assert.ok(candidatePort.issueCandidateReview?.submit);
+    assert.ok(candidatePort.issueCandidateReview?.acquireCheckout);
     assert.ok(candidatePort.issueCandidateReview.nextCompletion);
     assert.ok(candidatePort.onReviewCompletion);
     await advanceToWait();
