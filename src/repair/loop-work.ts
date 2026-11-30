@@ -1,8 +1,14 @@
+import {
+  deferCandidateEvidenceFault,
+  issueCandidateHoldRefusal,
+  reconcileIssueCandidateHold,
+} from "./loop-candidate-hold.ts";
 import { observeCandidatePull } from "./loop-candidate-review-publication.ts";
 import { advanceCandidateReview } from "./loop-candidate-review.ts";
 import {
   candidateCorrectionAnchor,
   holdIssueCandidate,
+  isIssueCandidateHeld,
   isIssueCandidateMode,
   issueReviewFirstEnabled,
 } from "./issue-candidate-markers.ts";
@@ -159,14 +165,23 @@ export async function executeWorkStep(
   // Old records which already have a preserved, unpublished head enter the
   // same hold before a push, including a candidate produced across an upgrade.
   if (isIssueCandidateMode(record)) {
+    if (!isIssueCandidateHeld(record)) {
+      return reconcileIssueCandidateHold(deps, context, record);
+    }
+    const refusal = await issueCandidateHoldRefusal(record);
+    if (refusal !== null) return { kind: "deferred", detail: refusal };
     if (record.intent === null && candidateCorrectionAnchor(record) !== null) {
       if (record.target.pr !== null) {
         const pull = await observeCandidatePull(deps, context, record, config);
         if ("kind" in pull) return pull;
       }
-      return executeImplementationStep(deps, context, record, config);
+      return deferCandidateEvidenceFault(
+        await executeImplementationStep(deps, context, record, config),
+      );
     }
-    return advanceCandidateReview(deps, context, record, config);
+    return deferCandidateEvidenceFault(
+      await advanceCandidateReview(deps, context, record, config),
+    );
   }
   if (
     issueReviewFirstEnabled(deps) &&

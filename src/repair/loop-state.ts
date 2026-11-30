@@ -1,8 +1,4 @@
-import {
-  candidateHoldReason,
-  isIssueCandidateMode,
-  pendingIssueCandidatePreservation,
-} from "./issue-candidate-markers.ts";
+import { preserveIssueCandidateHold } from "./issue-candidate-retry.ts";
 /** Repair loop internals: state. */
 import type { GitSha } from "../contracts/brands.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
@@ -281,21 +277,7 @@ async function persistTransitionOnce(
   for (let i = 0; i < draft.work.length; i++) {
     const work = draft.work[i]!;
     if (work === base.work[i]) continue;
-    if (
-      work.nextStep !== "work" ||
-      (!isIssueCandidateMode(work) &&
-        !pendingIssueCandidatePreservation(work)) ||
-      (work.wait?.reason === candidateHoldReason(work) &&
-        work.wait?.until === null)
-    ) continue;
-    draft.work[i] = {
-      ...work,
-      wait: {
-        reason: candidateHoldReason(work),
-        since: work.wait?.since ?? work.updatedAt,
-        until: null,
-      },
-    };
+    draft.work[i] = preserveIssueCandidateHold(work);
   }
   // Settled step stamps of this pass ride along in this write (issue #326):
   // only on records the mutation left untouched and whose content is still
