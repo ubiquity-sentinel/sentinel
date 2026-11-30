@@ -19,7 +19,11 @@ import {
   parseDeploymentRefusalLineV1,
 } from "../contracts/hosted-controller-deployment.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import type { StepResultV1 } from "./loop-types.ts";
+import {
+  REVIEW_FIRST_DEFERRAL_REASONS,
+  type ReviewFirstDeferralReasonV1,
+  type StepResultV1,
+} from "./loop-types.ts";
 import { CI_VALIDATION_DEFERRED_PREFIX } from "./ci-readiness.ts";
 import { DELIVERY_QUEUE_DEFERRED_PREFIX } from "./loop-delivery-queue.ts";
 import {
@@ -95,6 +99,7 @@ export const STEP_LINE_REASONS: readonly string[] = [
   "delivery_line",
   /** Held by another record's validation (`ciRefreshAhead`). */
   "ci_line",
+  ...REVIEW_FIRST_DEFERRAL_REASONS,
 ];
 
 /** The closed reason code of one deferral detail, or null for anything else. */
@@ -173,12 +178,13 @@ export function createStepLog(
   elapsedMs: number,
   /** The step's own detail; only a recognized reason code is printed. */
   detail?: string,
+  reviewFirstReason?: ReviewFirstDeferralReasonV1,
 ) => void {
   let printed = 0;
-  return (record, outcome, elapsedMs, detail) => {
+  return (record, outcome, elapsedMs, detail, reviewFirstReason) => {
     if (printed >= limit) return;
     try {
-      const reason = stepLineReason(detail);
+      const reason = reviewFirstReason ?? stepLineReason(detail);
       const line = parseStepLine({
         kind: STEP_LINE_KIND,
         recordId: record.id,

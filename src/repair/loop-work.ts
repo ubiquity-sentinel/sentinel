@@ -1,5 +1,5 @@
+import { rowStateError } from "./loop-types.ts";
 import {
-  deferCandidateEvidenceFault,
   issueCandidateHoldRefusal,
   reconcileIssueCandidateHold,
 } from "./loop-candidate-hold.ts";
@@ -178,13 +178,9 @@ export async function executeWorkStep(
         const pull = await observeCandidatePull(deps, context, record, config);
         if ("kind" in pull) return pull;
       }
-      return deferCandidateEvidenceFault(
-        await executeImplementationStep(deps, context, record, config),
-      );
+      return executeImplementationStep(deps, context, record, config);
     }
-    return deferCandidateEvidenceFault(
-      await advanceCandidateReview(deps, context, record, config),
-    );
+    return advanceCandidateReview(deps, context, record, config);
   }
   if (
     issueReviewFirstEnabled(deps) &&
@@ -361,8 +357,8 @@ export async function executeWorkStep(
   if (validated.kind === "blocked") {
     return persistWork(deps, context, validated.record);
   }
-  if (validated.kind === "state_error") {
-    return { kind: "state_error", detail: validated.detail };
+  if (validated.kind === "state_error" || validated.kind === "deferred") {
+    return validated;
   }
   if (validated.kind === "retry") {
     return executeImplementationStep(deps, context, record, config);
@@ -445,10 +441,11 @@ export async function executeDeliveryStep(
   const queueGuard = await guardQueueOperation(deps, context, record, "resume");
   if (queueGuard !== null) return queueGuard;
   if (record.target.pr === null || record.target.head === null) {
-    return {
-      kind: "state_error",
-      detail: "delivery without PR/head identity",
-    };
+    return rowStateError(
+      "delivery without PR/head identity",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
 
   if (record.intent !== null) {

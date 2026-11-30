@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
   issueCandidateAttemptKey,
@@ -211,10 +212,10 @@ export async function readCandidateAttemptPhase<
   try {
     row = parseIssueCandidateReviewRowV1(read.value);
   } catch {
-    return {
-      kind: "state_error",
-      detail: "candidate review journal is invalid",
-    };
+    return rowStateError(
+      "candidate review journal is invalid",
+      "review_first_invalid_evidence",
+    );
   }
   if (
     row.phase !== phase || row.requestId !== `issue-review:${attemptKey}` ||
@@ -223,10 +224,10 @@ export async function readCandidateAttemptPhase<
     canonicalStringify(row.binding.repository) !==
       canonicalStringify(repository)
   ) {
-    return {
-      kind: "state_error",
-      detail: "candidate review journal identity mismatch",
-    };
+    return rowStateError(
+      "candidate review journal identity mismatch",
+      "review_first_invalid_evidence",
+    );
   }
   return row as Extract<IssueCandidateReviewRowV1, { phase: P }>;
 }

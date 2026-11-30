@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Repair loop internals: a pull request merged outside Sentinel's own path. */
 import type { GitSha } from "../contracts/brands.ts";
 import { allReservationsV1 } from "../contracts/state-snapshots.ts";
@@ -194,10 +195,11 @@ export async function completeHumanMerge(
   ) {
     // A saved review intent names an admission the ledger does not carry: the
     // charge is unaccounted, so completing the record would lose it.
-    return {
-      kind: "state_error",
-      detail: "review admission identity unavailable",
-    };
+    return rowStateError(
+      "review admission identity unavailable",
+      "review_first_accounting",
+      record.id,
+    );
   }
   if (admission !== null) {
     const settled = await settleReviewCharge(
@@ -219,10 +221,11 @@ export async function completeHumanMerge(
   }
   const current = fresh.snapshot.work.find((row) => row.id === record.id);
   if (current === undefined) {
-    return {
-      kind: "state_error",
-      detail: "work record vanished after human merge settlement",
-    };
+    return rowStateError(
+      "work record vanished after human merge settlement",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const pr = current.target.pr!;
   const head = current.target.head!;

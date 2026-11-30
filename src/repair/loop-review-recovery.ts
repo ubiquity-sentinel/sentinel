@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Repair loop internals: review recovery. */
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { settleReviewCharge } from "./loop-accounting.ts";
@@ -89,10 +90,11 @@ export async function recoverClosedReviewWait(
       (work) => work.id === record.id,
     );
     if (current === undefined) {
-      return {
-        kind: "state_error",
-        detail: "work record missing after review reconciliation",
-      };
+      return rowStateError(
+        "work record missing after review reconciliation",
+        "review_first_accounting",
+        record.id,
+      );
     }
     freshContext = afterSettlement;
     fresh = current;
@@ -123,7 +125,8 @@ export async function recoverBlockedMissingTaskReview(
       record.target.head === null ||
       record.counters.reviewRounds < 1 ||
       !legacyDependenciesDone(context.snapshot, record) ||
-      attempted.has(record.id)
+      (attempted.has(record.id) ||
+        context.reviewFirstDeferredRecords?.has(record.id))
     ) continue;
     attempted.add(record.id);
     const cooling = await checkGithubCooldown(
@@ -152,6 +155,7 @@ export async function recoverBlockedMissingTaskReview(
       observed.value.operationKey,
     );
     if (result.kind === "deferred") {
+      if (result.reason !== undefined) return result;
       deferred.add(record.id);
       continue;
     }
@@ -190,7 +194,8 @@ export async function recoverBlockedAlreadySatisfied(
       record.target.head === null || record.target.branch === null ||
       record.counters.reviewRounds < 1 ||
       !legacyDependenciesDone(context.snapshot, record) ||
-      attempted.has(record.id)
+      (attempted.has(record.id) ||
+        context.reviewFirstDeferredRecords?.has(record.id))
     ) continue;
     attempted.add(record.id);
     const cooling = await checkGithubCooldown(
@@ -223,6 +228,7 @@ export async function recoverBlockedAlreadySatisfied(
       observed.value.operationKey,
     );
     if (result.kind === "deferred") {
+      if (result.reason !== undefined) return result;
       deferred.add(record.id);
       continue;
     }

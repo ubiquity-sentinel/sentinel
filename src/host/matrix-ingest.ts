@@ -1,3 +1,4 @@
+import { reviewFirstTransitionFault } from "../repair/loop-candidate-hold.ts";
 /** Serialized idempotent matrix artifact ingestion. */
 import type { GitSha } from "../contracts/brands.ts";
 import { findReservationV1 } from "../contracts/state-snapshots.ts";
@@ -395,7 +396,7 @@ export async function ingestMatrixResults(
         cell.reservationId,
         ATTEMPT_DETAIL_INTERRUPTED_BOUND,
         { stage: "model", failureClass: "transient_infrastructure" },
-      );
+      ).catch(reviewFirstTransitionFault);
     } else if (result.status === "completed" && result.receipt !== null) {
       exhausted = sessionBoundExhausted(result.receipt, config);
       if (
@@ -464,7 +465,7 @@ export async function ingestMatrixResults(
         result.receipt,
         config,
         result.detail,
-      );
+      ).catch(reviewFirstTransitionFault);
     } else {
       const failureDetail = result.detail ??
         "matrix cell produced no trusted receipt";
@@ -478,7 +479,7 @@ export async function ingestMatrixResults(
           result.status === "completed" ? "failed" : result.status,
           failureDetail,
         ),
-      );
+      ).catch(reviewFirstTransitionFault);
     }
     if (step.kind === "state_error" || step.kind === "deferred") {
       entries.push({

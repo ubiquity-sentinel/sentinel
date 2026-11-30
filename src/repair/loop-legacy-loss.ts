@@ -44,7 +44,8 @@ export type LegacyLossPhaseV1 = "discover" | "restore";
 export type LegacyLossBridgeResultV1 =
   | { kind: "progress" }
   | { kind: "none" }
-  | { kind: "state_error"; detail: string };
+  | import("./loop-types.ts").StepStateErrorV1
+  | import("./loop-types.ts").ReviewFirstDeferralV1;
 
 /** Exact self scope-0 identity: `ubiquity-sentinel/sentinel` under the no-App scope. */
 export function isSelfScopeZero(repository: RepositoryIdentityV1): boolean {
@@ -253,7 +254,9 @@ export async function bridgeLegacyLoss(
     // wall-clock work and every CAS must stay inside the same bound.
     if (deps.clock.now() >= context.bounds.runDeadline) return { kind: "none" };
     const record = context.snapshot.work.find((work) => work.id === id);
-    if (record === undefined) continue;
+    if (record === undefined || context.reviewFirstDeferredRecords?.has(id)) {
+      continue;
+    }
     const phase = legacyLossPhase(deps, context.snapshot, record, now);
     if (phase === null) continue;
     const key = `${id}:${phase}`;
@@ -307,8 +310,11 @@ export async function bridgeLegacyLoss(
         attempted.add(`${id}:discover`);
         return { kind: "progress" };
       }
-      if (resumed.kind === "state_error") {
-        return { kind: "state_error", detail: resumed.detail };
+      if (
+        resumed.kind === "state_error" ||
+        (resumed.kind === "deferred" && resumed.reason !== undefined)
+      ) {
+        return resumed;
       }
       deferred.add(id);
       continue;
@@ -333,8 +339,11 @@ export async function bridgeLegacyLoss(
       )
       : await restoreLegacyLoss(deps, context, record, proof.value);
     if (persisted.kind === "progress") return { kind: "progress" };
-    if (persisted.kind === "state_error") {
-      return { kind: "state_error", detail: persisted.detail };
+    if (
+      persisted.kind === "state_error" ||
+      (persisted.kind === "deferred" && persisted.reason !== undefined)
+    ) {
+      return persisted;
     }
     deferred.add(id);
   }

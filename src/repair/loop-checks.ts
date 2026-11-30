@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Repair loop internals: checks. */
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
@@ -222,7 +223,11 @@ export async function gateDeliveryOnChecks(
 ): Promise<StepResultV1 | null> {
   const head = record.target.head;
   if (head === null) {
-    return { kind: "state_error", detail: "delivery without PR/head identity" };
+    return rowStateError(
+      "delivery without PR/head identity",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
   // CI observation is a GitHub read: gate before the external call, like the
   // surrounding operations. A cooldown deferral mutates nothing.

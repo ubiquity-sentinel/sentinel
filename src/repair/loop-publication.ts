@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { reconcileCandidateAlreadyOnBase } from "./issue-candidate-base-inclusion.ts";
 import { recordPushGuard } from "./push-guard.ts";
 import { PUSH_GUARD_REFUSALS } from "../github/push-content-guard.ts";
@@ -76,7 +77,11 @@ export async function executePublishStep(
   const now = deps.clock.now();
   const head = record.target.head;
   if (head === null) {
-    return { kind: "state_error", detail: "publish without candidate head" };
+    return rowStateError(
+      "publish without candidate head",
+      "review_first_missing_pull_identity",
+      record.id,
+    );
   }
   // Publication is a GitHub read/write: gate before any remote effect (the
   // concrete adapter rechecks each remote call; a cooling installation never
@@ -532,10 +537,11 @@ export async function reconcilePublishIntent(
   }
   if (intent.kind === "pull_request") {
     if (intent.branch === null) {
-      return {
-        kind: "state_error",
-        detail: "PR intent without branch identity",
-      };
+      return rowStateError(
+        "PR intent without branch identity",
+        "review_first_invalid_operation",
+        record.id,
+      );
     }
     const pr = await deps.github.findPullRequestByHeadRef(intent.branch);
     const observedGuard = await guardQueueOperation(
@@ -675,7 +681,11 @@ export async function reconcilePublishIntent(
     const prNumber = intent.pr;
     const head = intent.expectedHead;
     if (prNumber === null || head === null) {
-      return { kind: "state_error", detail: "review intent identity missing" };
+      return rowStateError(
+        "review intent identity missing",
+        "review_first_missing_pull_identity",
+        record.id,
+      );
     }
     // Recovery observes the exact remote review state. The admission charge
     // is preserved as ambiguous (submission may have happened); it is never
@@ -697,10 +707,11 @@ export async function reconcilePublishIntent(
       (work) => work.id === record.id,
     );
     if (current === undefined) {
-      return {
-        kind: "state_error",
-        detail: "work record missing after review reconciliation",
-      };
+      return rowStateError(
+        "work record missing after review reconciliation",
+        "review_first_accounting",
+        record.id,
+      );
     }
     // The exact PR this review intent names is observed BEFORE the identity is
     // resurrected. A closed-unmerged own PR can never produce a verdict, so the
@@ -741,7 +752,11 @@ export async function reconcilePublishIntent(
     if (persisted.kind !== "progress") return persisted;
     return observeReview(deps, afterSettlement, withPr);
   }
-  return { kind: "state_error", detail: "unsupported publish intent" };
+  return rowStateError(
+    "unsupported publish intent",
+    "review_first_invalid_operation",
+    record.id,
+  );
 }
 
 /**
@@ -757,7 +772,10 @@ export async function reconcileOrphanPublication(
   attempted: Set<string>,
 ): Promise<StepResultV1 | null> {
   for (const record of context.snapshot.work) {
-    if (record.nextStep !== "work") continue;
+    if (
+      record.nextStep !== "work" ||
+      context.reviewFirstDeferredRecords?.has(record.id)
+    ) continue;
     if (record.target.pr !== null) continue;
     if (
       isIssueCandidateMode(record) ||

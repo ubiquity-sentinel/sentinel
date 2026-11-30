@@ -1,5 +1,6 @@
 /** V1 work readers ignore opaque evidence references and honor indefinite manual waits. */
 import { type GitSha, isGitSha, isSha256Hex } from "../contracts/brands.ts";
+import { MaxItems } from "../contracts/validation.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 
 const PREFIX = "artifact:issue-review-first/v1/";
@@ -12,6 +13,23 @@ const V2 = "artifact:issue-review-first/v2/";
 const MODE_V2 = V2 + "candidate";
 const ATTEMPT_V2 = V2 + "attempt/";
 const CORRECTION_V2 = V2 + "correction/";
+
+/** All review-first phases leave opaque references that the V1 reader preserves. */
+export function hasReviewFirstMarker(
+  record: Pick<WorkRecordV1, "evidence">,
+): boolean {
+  return record.evidence.some(({ kind, ref }) =>
+    kind === "review_receipt" && (ref.startsWith(PREFIX) || ref.startsWith(V2))
+  );
+}
+
+/** Check the actual proposed evidence after the marker writers have deduplicated it. */
+export function issueCandidateEvidenceOverCapacity(
+  record: Pick<WorkRecordV1, "evidence">,
+): boolean {
+  return record.evidence.length > MaxItems.evidenceRefs &&
+    hasReviewFirstMarker(record);
+}
 
 function hasV2Mode(record: WorkRecordV1): boolean {
   return record.evidence.some((e) =>

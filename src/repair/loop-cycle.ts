@@ -1,4 +1,8 @@
 import {
+  deferCandidateRowFault,
+  reviewFirstTransitionFault,
+} from "./loop-candidate-hold.ts";
+import {
   candidateChargeNeedsReconciliation,
   reconcilePendingCandidateCharge,
 } from "./candidate-review-attempt-recovery.ts";
@@ -137,9 +141,11 @@ async function* advanceSerialPass(
   // bounds are deferred so that lower-ranked deterministic work still runs;
   // the run ends in the existing typed "margin" outcome when nothing remains.
   const deferred = new Set<string>();
+  const reviewFirstDeferred = new Set<string>();
   const awakened = new Set<string>();
   const receiveWake = (ids: readonly string[] | undefined) => {
     for (const id of ids ?? []) {
+      if (reviewFirstDeferred.has(id)) continue;
       deferred.delete(id);
       awakened.add(id);
     }
@@ -173,12 +179,45 @@ async function* advanceSerialPass(
   let intakePolled = false;
   // One bounded advisory `sentinel_step` line per selected step (C5.2).
   const logStep = createStepLog();
+  const isolateReviewFirstFault = (
+    context: LoopContextV1,
+    result: StepResultV1 | { kind: "none" } | null,
+    selected?: WorkRecordV1,
+    elapsedMs = 0,
+  ): boolean => {
+    if (result?.kind !== "state_error" && result?.kind !== "deferred") {
+      return false;
+    }
+    const id = result.recordId ?? selected?.id;
+    if (id === undefined) return false;
+    const record = selected?.id === id
+      ? selected
+      : context.snapshot.work.find((row) => row.id === id);
+    if (record === undefined) return false;
+    const isolated = deferCandidateRowFault(record, result);
+    if (isolated.kind !== "deferred" || isolated.reason === undefined) {
+      return false;
+    }
+    deferred.add(id);
+    if (selected !== undefined && selected.id !== id) deferred.add(selected.id);
+    reviewFirstDeferred.add(id);
+    gate.pending.delete(id);
+    logStep(record, "deferred", elapsedMs, isolated.detail, isolated.reason);
+    return true;
+  };
   // One advisory summary per run for the records the serial pass declines to
   // step because their only action is the planner's admission (issue #297).
   let matrixSkipLogged = false;
 
   registerPostDrain?.(
-    createPostDrainContinuation(deps, bounds, stepLimit, tracking),
+    createPostDrainContinuation(
+      deps,
+      bounds,
+      stepLimit,
+      tracking,
+      reviewFirstDeferred,
+      isolateReviewFirstFault,
+    ),
   );
 
   for (;;) {
@@ -207,6 +246,7 @@ async function* advanceSerialPass(
       ...loaded,
       bounds,
       pendingStepInputs: gate.pending,
+      reviewFirstDeferredRecords: reviewFirstDeferred,
     };
     tracking.lastSnapshot = context.snapshot;
 
@@ -269,6 +309,7 @@ async function* advanceSerialPass(
     if (!bootstrap && deps.state.issueCandidateReviews) {
       const pending = context.snapshot.work.find((row) =>
         !reconciledCharges.has(row.id) &&
+        !reviewFirstDeferred.has(row.id) &&
         !options.excludeRecords?.has(row.id) &&
         deps.configs.some((c) =>
           c.repository.owner === row.repository.owner &&
@@ -283,7 +324,11 @@ async function* advanceSerialPass(
           deps,
           context,
           pending,
-        );
+        ).catch(reviewFirstTransitionFault);
+        if (isolateReviewFirstFault(context, result, pending)) continue;
+        if (result?.kind === "state_error") {
+          return { status: "state_error", detail: result.detail };
+        }
         if (result?.kind === "progress") {
           didWork = true;
           tracking.steps++;
@@ -297,7 +342,8 @@ async function* advanceSerialPass(
       context,
       takeoverAttempted,
       takeoverRefused,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, takeover)) continue;
     if (takeover?.kind === "state_error") {
       return { status: "state_error", detail: takeover.detail };
     }
@@ -315,6 +361,7 @@ async function* advanceSerialPass(
     ) {
       const row = context.snapshot.work.find((r) =>
         needsReviewFirstMigration(r) &&
+        !reviewFirstDeferred.has(r.id) &&
         !migrationAttempted.has(r.id) && !options.excludeRecords?.has(r.id) &&
         deps.configs.some((c) =>
           c.repository.owner === r.repository.owner &&
@@ -324,7 +371,9 @@ async function* advanceSerialPass(
       );
       if (row) {
         migrationAttempted.add(row.id);
-        const migrated = await migrateReviewFirstRecord(deps, context, row);
+        const migrated = await migrateReviewFirstRecord(deps, context, row)
+          .catch(reviewFirstTransitionFault);
+        if (isolateReviewFirstFault(context, migrated, row)) continue;
         if (migrated?.kind === "state_error" || migrated?.kind === "margin") {
           return { status: migrated.kind, detail: migrated.detail };
         }
@@ -344,7 +393,8 @@ async function* advanceSerialPass(
       deps,
       context,
       baseReviewAttempted,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, baseReview)) continue;
     if (baseReview?.kind === "state_error") {
       return { status: "state_error", detail: baseReview.detail };
     }
@@ -366,7 +416,8 @@ async function* advanceSerialPass(
       context,
       legacyLossAttempted,
       deferred,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, bridged)) continue;
     if (bridged.kind === "state_error") {
       return { status: "state_error", detail: bridged.detail };
     }
@@ -385,7 +436,8 @@ async function* advanceSerialPass(
       deps,
       context,
       orphanAttempted,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, orphan)) continue;
     if (orphan !== null) {
       if (orphan.kind === "state_error") {
         return { status: "state_error", detail: orphan.detail };
@@ -411,7 +463,8 @@ async function* advanceSerialPass(
       deps,
       context,
       reviewDrainAttempted,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, drained)) continue;
     if (drained !== null) {
       if (drained.kind === "state_error") {
         return { status: "state_error", detail: drained.detail };
@@ -432,7 +485,8 @@ async function* advanceSerialPass(
       context,
       missingTaskReviewAttempted,
       deferred,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, missingTaskReview)) continue;
     if (missingTaskReview?.kind === "state_error") {
       return { status: "state_error", detail: missingTaskReview.detail };
     }
@@ -448,7 +502,8 @@ async function* advanceSerialPass(
       context,
       alreadySatisfiedAttempted,
       deferred,
-    );
+    ).catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, alreadySatisfied)) continue;
     if (alreadySatisfied?.kind === "state_error") {
       return { status: "state_error", detail: alreadySatisfied.detail };
     }
@@ -461,7 +516,9 @@ async function* advanceSerialPass(
 
     // A release deferred while the release path is disabled resumes once the
     // release ref records its request; otherwise it costs nothing (JAM B12).
-    const resumed = await resumeDeferredRelease(deps, context, releaseResume);
+    const resumed = await resumeDeferredRelease(deps, context, releaseResume)
+      .catch(reviewFirstTransitionFault);
+    if (isolateReviewFirstFault(context, resumed)) continue;
     if (resumed?.kind === "state_error") {
       return { status: "state_error", detail: resumed.detail };
     }
@@ -508,6 +565,7 @@ async function* advanceSerialPass(
       await gate.prime(
         context.snapshot.work.filter((record) =>
           rank.ordered.includes(record.id) && !matrixOnly.has(record.id) &&
+          !reviewFirstDeferred.has(record.id) &&
           options.excludeRecords?.has(record.id) !== true
         ),
       );
@@ -629,12 +687,20 @@ async function* advanceSerialPass(
     context.executionBaseline = selected;
     // Monotonic wall time: the injected run clock is never read for the log.
     const stepStartedAt = performance.now();
-    const result = await executeStep(deps, context, selected);
+    const row = selected;
+    const result = await executeStep(deps, context, row).catch(
+      reviewFirstTransitionFault,
+    );
     context.executionBaseline = null;
+    const elapsedMs = Math.round(performance.now() - stepStartedAt);
+    if (isolateReviewFirstFault(context, result, row, elapsedMs)) {
+      receiveWake(yield { kind: "progress" });
+      continue;
+    }
     logStep(
       selected,
       result.kind,
-      Math.round(performance.now() - stepStartedAt),
+      elapsedMs,
       result.kind === "deferred" ? result.detail : undefined,
     );
     await gate.settle(context, selected.id, result, selected);
@@ -683,7 +749,9 @@ export async function releaseReviewQuotaWait(
   attempted: Set<string>,
 ): Promise<StepResultV1 | null> {
   for (const id of rankReviewDrain(context.snapshot)) {
-    if (attempted.has(id)) continue;
+    if (attempted.has(id) || context.reviewFirstDeferredRecords?.has(id)) {
+      continue;
+    }
     attempted.add(id);
     const record = context.snapshot.work.find((work) => work.id === id);
     if (record === undefined) continue;

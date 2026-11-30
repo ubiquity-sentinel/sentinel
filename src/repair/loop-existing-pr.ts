@@ -295,6 +295,7 @@ async function releaseExistingPrHolds(
   const ids = new Set(
     context.snapshot.work.filter((record) =>
       configFor(deps, record.repository) !== null &&
+      !context.reviewFirstDeferredRecords?.has(record.id) &&
       releasableExistingPrHold(record) &&
       (githubFor === undefined ? deps.github : githubFor(record))
           .existingPrTakeover?.coordinationActivated !== true
@@ -331,6 +332,7 @@ export async function reconcileExistingPrs(
     // Retained state can include unavailable targets or an old installation.
     // Do not resolve their ports or change their custody outside this scope.
     if (
+      context.reviewFirstDeferredRecords?.has(record.id) ||
       configFor(deps, record.repository) === null ||
       record.source.kind !== "issue" || record.nextStep === "done" ||
       attempted.has(record.id) ||

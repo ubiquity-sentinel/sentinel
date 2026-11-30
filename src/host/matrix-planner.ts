@@ -1,3 +1,7 @@
+import {
+  deferCandidateRowFault,
+  reviewFirstTransitionFault,
+} from "../repair/loop-candidate-hold.ts";
 import { isIssueCandidateMode } from "../repair/issue-candidate-markers.ts";
 import { reconcileExistingPrs } from "../repair/loop-existing-pr.ts";
 /** Trusted serialized planning, decomposition and admission diagnostics. */
@@ -518,6 +522,7 @@ export async function planMatrixWave(
   const attemptedIds = new Set<string>();
   const takeoverAttempted = new Set<string>();
   const publicationAttempted = new Set<string>();
+  const reviewFirstDeferred = new Set<string>();
   const takeoverRefused = new Set<string>();
   const cells: MatrixCellPlanV1[] = [];
   const manifest = (entries: MatrixCellPlanV1[]): MatrixPlanV1 => ({
@@ -551,6 +556,29 @@ export async function planMatrixWave(
         reason,
       });
     }
+  };
+  const isolateReviewFirstFault = (
+    context: LoopContextV1,
+    result: StepResultV1,
+    selected?: WorkRecordV1,
+  ): boolean => {
+    if (result.kind !== "state_error" && result.kind !== "deferred") {
+      return false;
+    }
+    const id = result.recordId ?? selected?.id;
+    const record = selected?.id === id
+      ? selected
+      : context.snapshot.work.find((row) => row.id === id);
+    if (record === undefined) return false;
+    const isolated = deferCandidateRowFault(record, result);
+    if (isolated.kind !== "deferred" || isolated.reason === undefined) {
+      return false;
+    }
+    reviewFirstDeferred.add(record.id);
+    attemptedIds.add(record.id);
+    if (selected !== undefined) attemptedIds.add(selected.id);
+    noteDeferred(record, isolated.reason);
+    return true;
   };
   // Diagnostic: captured from the last planner iteration for zero-cell runs.
   let lastDiagnostic: MatrixPlanDiagnosticV1 | null = null;
@@ -586,8 +614,12 @@ export async function planMatrixWave(
       stoppedByDeadline = true;
       break;
     }
-    const context = await loadRepairContext(deps, bounds);
-    if (context === null) break;
+    const loaded = await loadRepairContext(deps, bounds);
+    if (loaded === null) break;
+    const context = {
+      ...loaded,
+      reviewFirstDeferredRecords: reviewFirstDeferred,
+    };
     const now = deps.clock.now();
     if (now >= bounds.modelCutoff || now >= bounds.runDeadline) {
       stoppedByDeadline = true;
@@ -602,8 +634,9 @@ export async function planMatrixWave(
       options.githubForRepository === undefined
         ? undefined
         : (record) => options.githubForRepository!(record.repository),
-    );
+    ).catch(reviewFirstTransitionFault);
     if (takeover !== null) {
+      if (isolateReviewFirstFault(context, takeover)) continue;
       if (takeover.kind === "state_error" || takeover.kind === "margin") break;
       if (takeover.kind === "deferred") {
         const refusedId = [...takeoverRefused].find((id) =>
@@ -623,7 +656,7 @@ export async function planMatrixWave(
     let publication: StepResultV1 | null = null;
     let publicationRecord: WorkRecordV1 | undefined;
     for (const id of ranked.ordered) {
-      if (publicationAttempted.has(id)) continue;
+      if (publicationAttempted.has(id) || reviewFirstDeferred.has(id)) continue;
       const row = context.snapshot.work.find((work) => work.id === id);
       if (
         row?.nextStep !== "work" ||
@@ -637,10 +670,13 @@ export async function planMatrixWave(
           : { ...deps, github: options.githubForRepository(row.repository) },
         context,
         row,
-      );
+      ).catch(reviewFirstTransitionFault);
       if (publication !== null) break;
     }
     if (publication !== null) {
+      if (isolateReviewFirstFault(context, publication, publicationRecord)) {
+        continue;
+      }
       if (publication.kind === "state_error" || publication.kind === "margin") {
         break;
       }
@@ -826,8 +862,9 @@ export async function planMatrixWave(
       // CI failure before anything is charged) instead of a fresh start from
       // the base, which would overwrite the unverified head.
       { existingHeadContinuation: true },
-    );
+    ).catch(reviewFirstTransitionFault);
     if (outcome.kind !== "prepared") {
+      if (isolateReviewFirstFault(context, outcome, record)) continue;
       const waitReason = context.snapshot.work.find((entry) =>
         entry.id === record.id
       )?.wait?.reason;

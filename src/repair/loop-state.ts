@@ -6,7 +6,19 @@ import {
   parseRepairStateSnapshotV1,
   type RepairStateSnapshotV1,
 } from "../contracts/state-snapshots.ts";
-import type { WorkRecordV1 } from "../contracts/work-record.ts";
+import { RecordParseError, tryParse } from "../contracts/validation.ts";
+import {
+  parseWorkRecordV1,
+  type WorkRecordV1,
+} from "../contracts/work-record.ts";
+import {
+  hasReviewFirstMarker,
+  issueCandidateEvidenceOverCapacity,
+} from "./issue-candidate-markers.ts";
+import {
+  candidateEvidenceCapacityDeferral,
+  rowStateError,
+} from "./loop-types.ts";
 import { configFor } from "./loop-records.ts";
 import type {
   LoopContextV1,
@@ -280,7 +292,11 @@ async function persistTransitionOnce(
   for (let i = 0; i < draft.work.length; i++) {
     const work = draft.work[i]!;
     if (work === base.work[i]) continue;
-    draft.work[i] = preserveIssueCandidateHold(work);
+    const held = preserveIssueCandidateHold(work);
+    if (issueCandidateEvidenceOverCapacity(held)) {
+      return candidateEvidenceCapacityDeferral(held);
+    }
+    draft.work[i] = held;
   }
   // Settled step stamps of this pass ride along in this write (issue #326):
   // only on records the mutation left untouched and whose content is still
@@ -305,7 +321,25 @@ async function persistTransitionOnce(
   let parsed: RepairStateSnapshotV1;
   try {
     parsed = parseRepairStateSnapshotV1(draft);
-  } catch {
+  } catch (error) {
+    if (error instanceof RecordParseError) {
+      const originals = new Map(base.work.map((row) => [row.id, row]));
+      for (const row of draft.work) {
+        const original = originals.get(row.id);
+        if (
+          row === original ||
+          (!hasReviewFirstMarker(row) &&
+            (original === undefined || !hasReviewFirstMarker(original)))
+        ) continue;
+        if (!tryParse(parseWorkRecordV1, row).ok) {
+          return rowStateError(
+            "invalid persisted transition",
+            "review_first_invalid_work_transition",
+            row.id,
+          );
+        }
+      }
+    }
     return { kind: "state_error", detail: "invalid persisted transition" };
   }
   // A live external proof can change while preparing or retrying the CAS.
@@ -434,6 +468,9 @@ export function persistWork(
   proofHead?: GitSha,
   beforeWrite?: () => Promise<StepResultV1 | null>,
 ): Promise<StepResultV1> {
+  if (issueCandidateEvidenceOverCapacity(next)) {
+    return Promise.resolve(candidateEvidenceCapacityDeferral(next));
+  }
   // Per-record no-progress budget (run fairness): ONE execution of the
   // selected record either advanced its durable shape or only re-armed state.
   // The comparison is always against the execution baseline — never against an

@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import {
   canonicalStringify,
   canonicalStringifySha256,
@@ -159,10 +160,11 @@ export async function candidatePublicationProof(
   record: WorkRecordV1,
 ): Promise<PublicationProof | StepResultV1> {
   if (!isIssueCandidateHeld(record)) {
-    return {
-      kind: "state_error",
-      detail: "candidate publication rollback hold missing",
-    };
+    return rowStateError(
+      "candidate publication rollback hold missing",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const input = await readCandidateReviewInput(deps, context, record);
   if ("kind" in input) return input;
@@ -217,10 +219,11 @@ export async function candidatePublicationProof(
     reservation.purpose !== "review_request" ||
     (reservation.outcome !== "submitted" && reservation.outcome !== "ambiguous")
   ) {
-    return {
-      kind: "state_error",
-      detail: "candidate publication review charge is unproved",
-    };
+    return rowStateError(
+      "candidate publication review charge is unproved",
+      "review_first_accounting",
+      record.id,
+    );
   }
   if (deps.clock.now() >= context.bounds.runDeadline) {
     return {
@@ -418,19 +421,21 @@ export async function continueCandidatePublication(
     !Number.isSafeInteger(reviewId) || reviewId < 1 ||
     (bound !== null && bound.reviewId !== reviewId)
   ) {
-    return {
-      kind: "state_error",
-      detail: "candidate review COMMENT identity mismatch",
-    };
+    return rowStateError(
+      "candidate review COMMENT identity mismatch",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   let receipt: ReviewReceiptV1;
   try {
     receipt = parseReviewReceiptV1(published.value.receipt);
   } catch {
-    return {
-      kind: "state_error",
-      detail: "candidate review pull request receipt is invalid",
-    };
+    return rowStateError(
+      "candidate review pull request receipt is invalid",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   if (
     !receiptMatchesReady(
@@ -444,10 +449,11 @@ export async function continueCandidatePublication(
       bound,
     )
   ) {
-    return {
-      kind: "state_error",
-      detail: "candidate review pull request receipt binding mismatch",
-    };
+    return rowStateError(
+      "candidate review pull request receipt binding mismatch",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   if (bound === null) {
     const row: IssueCandidateBoundV1 = {
@@ -501,10 +507,11 @@ export async function continueCandidatePublication(
     review.id === receipt.id
   );
   if (prior && canonicalStringify(prior) !== canonicalStringify(receipt)) {
-    return {
-      kind: "state_error",
-      detail: "candidate review pull request receipt already differs",
-    };
+    return rowStateError(
+      "candidate review pull request receipt already differs",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   const now = deps.clock.now();
   const delivered = advanceToDelivery(

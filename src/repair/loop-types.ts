@@ -268,6 +268,8 @@ export interface LoopContextV1 {
    * describe; absent outside the serial pass (planner, ingester).
    */
   pendingStepInputs?: Map<string, PendingStepInputsV1>;
+  /** Rows deferred for the entire pass after a review-first fault. */
+  readonly reviewFirstDeferredRecords?: ReadonlySet<string>;
   /**
    * The launcher's open delivery trains read when the context was loaded
    * (sentinel #330); absent or empty holds nothing.
@@ -283,6 +285,70 @@ export interface RunBoundsV1 {
   modelCutoff: number;
 }
 
+/** Closed advisory codes; no port or contract message is logged as a reason. */
+export const REVIEW_FIRST_ROW_FAULT_REASONS = [
+  "review_first_missing_pull_identity",
+  "review_first_invalid_operation",
+  "review_first_invalid_evidence",
+  "review_first_review_authorization",
+  "review_first_accounting",
+  "review_first_invalid_work_transition",
+] as const;
+
+type ReviewFirstRowFaultReasonV1 =
+  typeof REVIEW_FIRST_ROW_FAULT_REASONS[number];
+
+export const REVIEW_FIRST_DEFERRAL_REASONS = [
+  "review_first_evidence_capacity",
+  ...REVIEW_FIRST_ROW_FAULT_REASONS,
+] as const;
+
+export type ReviewFirstDeferralReasonV1 =
+  typeof REVIEW_FIRST_DEFERRAL_REASONS[number];
+
+export type StepStateErrorV1 =
+  & { kind: "state_error"; detail: string }
+  & (
+    | { readonly scope?: undefined; readonly recordId?: never }
+    | {
+      readonly scope: "row";
+      readonly reason: ReviewFirstRowFaultReasonV1;
+      readonly recordId?: string;
+    }
+  );
+
+export interface ReviewFirstDeferralV1 {
+  kind: "deferred";
+  detail: string;
+  reason: ReviewFirstDeferralReasonV1;
+  recordId: string;
+}
+
+/** Attribute a deterministic fault to the work row that owned the operation. */
+export function rowStateError(
+  detail: string,
+  reason: ReviewFirstRowFaultReasonV1,
+  recordId?: string,
+): StepStateErrorV1 {
+  // Ordinary callers keep the same result shape. The origin is pass-local.
+  return Object.defineProperties({ kind: "state_error" as const, detail }, {
+    scope: { value: "row" },
+    reason: { value: reason },
+    recordId: { value: recordId },
+  });
+}
+
+export function candidateEvidenceCapacityDeferral(
+  record: Pick<WorkRecordV1, "id">,
+): ReviewFirstDeferralV1 {
+  return {
+    kind: "deferred",
+    detail: "review-first markers exceed V1 evidence capacity",
+    reason: "review_first_evidence_capacity",
+    recordId: record.id,
+  };
+}
+
 export type StepResultV1 =
   // Non-enumerable and in-memory only: a persisted hold is loop progress,
   // but does not establish consumption of a producer result or receipt.
@@ -294,8 +360,9 @@ export type StepResultV1 =
   }
   | { kind: "idle" }
   | { kind: "margin"; detail: string }
-  | { kind: "state_error"; detail: string }
-  | { kind: "deferred"; detail: string };
+  | StepStateErrorV1
+  | ReviewFirstDeferralV1
+  | { kind: "deferred"; detail: string; reason?: never; recordId?: never };
 
 /**
  * One fully prepared, durably admitted implementation start: the exact

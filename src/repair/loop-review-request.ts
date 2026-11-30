@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { AUTHOR_NOT_ADMITTED_PARK } from "./issue-admission.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: review request. */
@@ -88,10 +89,11 @@ async function deferUnsubmittedReview(
   }
   const cleanup = await reconcileRefundedReviewIntent(deps, fresh, current);
   if (cleanup === null) {
-    return {
-      kind: "state_error",
-      detail: "review refund settlement unconfirmed",
-    };
+    return rowStateError(
+      "review refund settlement unconfirmed",
+      "review_first_accounting",
+      record.id,
+    );
   }
   return cleanup.kind === "progress" ? { kind: "deferred", detail } : cleanup;
 }
@@ -400,10 +402,11 @@ export async function requestReviewFor(
   }
   const current = fresh.snapshot.work.find((work) => work.id === record.id);
   if (current === undefined) {
-    return {
-      kind: "state_error",
-      detail: "work record vanished after review admission",
-    };
+    return rowStateError(
+      "work record vanished after review admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const admittedGuard = await guardQueueOperation(
     deps,

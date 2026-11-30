@@ -58,7 +58,7 @@ export async function retryAlreadySatisfiedClosure(
     context.bounds,
   );
   if (cooling.kind !== "ok") {
-    return { kind: cooling.kind, detail: cooling.detail };
+    return cooling;
   }
   const receipt = context.snapshot.reviews.find((review) =>
     review.requestId === intent.requestId &&

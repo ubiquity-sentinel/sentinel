@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 /** Trusted pre-ranking exact-base task review and issue-only closure. */
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
@@ -86,7 +87,9 @@ export async function resumeBaseSatisfaction(
   const port = (deps.github as BaseTaskReviewGitHubV1).baseTaskReview;
   if (port === undefined) return null;
   const record = context.snapshot.work.find((row) =>
-    !attempted.has(row.id) && configFor(deps, row.repository) !== null &&
+    !attempted.has(row.id) &&
+    !context.reviewFirstDeferredRecords?.has(row.id) &&
+    configFor(deps, row.repository) !== null &&
     baseReviewDue(row, deps.clock.now()) &&
     baseReviewOrigin(row, context.snapshot) !== null
   );
@@ -125,6 +128,9 @@ export async function resumeBaseSatisfaction(
         admission,
         "ambiguous",
       );
+      if (settled.kind === "state_error" && settled.scope === "row") {
+        return rowStateError(settled.detail, settled.reason, record.id);
+      }
       if (settled.kind !== "progress") return settled;
       return { kind: "progress" };
     }
@@ -306,10 +312,11 @@ export async function resumeBaseSatisfaction(
   if (
     !observed || canonicalStringify(observed) !== canonicalStringify(record)
   ) {
-    return {
-      kind: "state_error",
-      detail: "base review record moved after admission",
-    };
+    return rowStateError(
+      "base review record moved after admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const now = deps.clock.now();
   const held: WorkRecordV1 = {
@@ -389,10 +396,11 @@ export async function resumeBaseSatisfaction(
     binding.issueNumber !== record.related.issueNumber ||
     binding.taskDigest !== inspected.value.digest
   ) {
-    return {
-      kind: "state_error",
-      detail: "base review result binding unavailable",
-    };
+    return rowStateError(
+      "base review result binding unavailable",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   const withProof: WorkRecordV1 = {
     ...held,

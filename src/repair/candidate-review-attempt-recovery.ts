@@ -65,6 +65,15 @@ export function candidateChargeNeedsReconciliation(
   return pendingCharge(snapshot, record) !== null;
 }
 
+/** Late settlement has always been best-effort for shared state failures. */
+function pendingChargeResult(result: StepResultV1 | null): StepResultV1 | null {
+  return result?.kind === "progress" ||
+      (result?.kind === "state_error" && result.scope === "row") ||
+      (result?.kind === "deferred" && result.reason !== undefined)
+    ? result
+    : null;
+}
+
 /** A late durable result remains accountable after work is closed or landed. */
 export async function reconcilePendingCandidateCharge(
   deps: RepairCycleDepsV1,
@@ -98,7 +107,7 @@ export async function reconcilePendingCandidateCharge(
       attempt,
       outcome,
     );
-    return result?.kind === "progress" ? result : null;
+    return pendingChargeResult(result);
   };
   const settleReady = async (ready: IssueCandidateReadyV1) =>
     await nativeCandidateCompletion(ready)
@@ -107,12 +116,18 @@ export async function reconcilePendingCandidateCharge(
 
   const ready = await read("ready");
   if (ready !== null) {
-    return ready.kind === "issue_candidate_review" ? settleReady(ready) : null;
+    return ready.kind === "issue_candidate_review"
+      ? settleReady(ready)
+      : ready.kind === "state_error"
+      ? ready
+      : null;
   }
   const dead = await read("dead");
   if (dead !== null) {
     return dead.kind === "issue_candidate_review"
       ? settle(dead, "ambiguous")
+      : dead.kind === "state_error"
+      ? dead
       : null;
   }
   const port = deps.github.issueCandidateReview;
@@ -122,6 +137,7 @@ export async function reconcilePendingCandidateCharge(
     return null;
   }
   const running = await read("running");
+  if (running?.kind === "state_error") return running;
   if (
     running !== null &&
     (running.kind !== "issue_candidate_review" || !ownsCharge(running))
@@ -130,6 +146,7 @@ export async function reconcilePendingCandidateCharge(
     // Closed work will never revisit its native review step. Recover only
     // the reservation it already owns, without opening another attempt.
     const attempt = running ?? await read("intent");
+    if (attempt?.kind === "state_error") return attempt;
     if (attempt?.kind !== "issue_candidate_review" || !ownsCharge(attempt)) {
       return null;
     }
@@ -143,8 +160,9 @@ export async function reconcilePendingCandidateCharge(
     if (observed.kind === "issue_candidate_review") {
       return settleReady(observed);
     }
-    if (observed.kind !== "progress") return null;
+    if (observed.kind !== "progress") return pendingChargeResult(observed);
     const sealed = await read("dead");
+    if (sealed?.kind === "state_error") return sealed;
     return sealed?.kind === "issue_candidate_review"
       ? await settle(sealed, "ambiguous") ?? observed
       : observed;
@@ -156,6 +174,8 @@ export async function reconcilePendingCandidateCharge(
   const retained = await read("ready");
   return retained?.kind === "issue_candidate_review"
     ? settleReady(retained)
+    : retained?.kind === "state_error"
+    ? retained
     : null;
 }
 

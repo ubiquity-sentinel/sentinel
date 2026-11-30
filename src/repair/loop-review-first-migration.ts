@@ -238,7 +238,7 @@ export async function migrateReviewFirstRecord(
     context.bounds,
   );
   if (cooling.kind !== "ok") {
-    return { kind: cooling.kind, detail: cooling.detail };
+    return cooling;
   }
 
   const lookup = expectedPr === null

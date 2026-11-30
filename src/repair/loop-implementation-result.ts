@@ -30,6 +30,7 @@ import {
   candidateCorrectionAnchor,
   holdIssueCandidate,
   isIssueCandidateHeld,
+  issueCandidateEvidenceOverCapacity,
   issueReviewFirstEnabled,
 } from "./issue-candidate-markers.ts";
 import {
@@ -38,6 +39,7 @@ import {
   implementationIntentKey,
 } from "./keys.ts";
 import { settleAndBlock } from "./loop-accounting.ts";
+import { candidateEvidenceCapacityDeferral } from "./loop-types.ts";
 import { MATRIX_PREDECESSOR_DEFERRED } from "./loop-bounds.ts";
 import {
   handleConflictResolutionReceipt,
@@ -348,28 +350,6 @@ export async function handleModelReceipt(
     priorPublished.kind === "unavailable" &&
     (deps.externalImplementations === true || reviewFirst)
   ) return MATRIX_PREDECESSOR_DEFERRED;
-  // A verified bad candidate stays charged (submitted) but never publishes.
-  const settled = await deps.budget.settleModelStart({
-    id: reservationId,
-    outcome: "submitted",
-    proofRef: null,
-  });
-  if (settled.status !== "settled" && settled.status !== "idempotent") {
-    return { kind: "state_error", detail: "budget settlement failed" };
-  }
-  // The settlement write advanced the state; the exact new head must be
-  // observed before the candidate transition is persisted (never a stale CAS).
-  const afterSettlement = await loadSnapshot(deps, context.bounds);
-  if (afterSettlement === null) {
-    return { kind: "state_error", detail: "repair state unavailable" };
-  }
-  const settledGuard = await guardQueueOperation(
-    deps,
-    afterSettlement,
-    record,
-    "resume",
-  );
-  if (settledGuard !== null) return settledGuard;
   const operationKey = implementationIntentKey(reservationId);
   const preservationRef = await candidatePreservationRef(
     record.repository,
@@ -419,6 +399,49 @@ export async function handleModelReceipt(
     touch.kind === "owner" ? touch.paths : [],
     now,
   );
+  const prepared =
+    !protectedHit && withCandidate.target.candidateState !== undefined
+      ? setIntent(withCandidate, preservationIntent, now)
+      : withCandidate;
+  const next = !protectedHit && reviewFirst
+    ? holdIssueCandidate(prepared, now)
+    : prepared;
+  // A one-slot preservation marker must be able to become the complete hold
+  // after its acknowledgement. Check the actual post-deduplication evidence.
+  if (
+    !protectedHit && reviewFirst && (
+      issueCandidateEvidenceOverCapacity(next) ||
+      (next.intent?.kind === "candidate_preservation" &&
+        issueCandidateEvidenceOverCapacity(holdIssueCandidate({
+          ...next,
+          intent: null,
+        }, now)))
+    )
+  ) {
+    return candidateEvidenceCapacityDeferral(record);
+  }
+  // A verified bad candidate stays charged (submitted) but never publishes.
+  const settled = await deps.budget.settleModelStart({
+    id: reservationId,
+    outcome: "submitted",
+    proofRef: null,
+  });
+  if (settled.status !== "settled" && settled.status !== "idempotent") {
+    return { kind: "state_error", detail: "budget settlement failed" };
+  }
+  // The settlement write advanced the state; the exact new head must be
+  // observed before the candidate transition is persisted (never a stale CAS).
+  const afterSettlement = await loadSnapshot(deps, context.bounds);
+  if (afterSettlement === null) {
+    return { kind: "state_error", detail: "repair state unavailable" };
+  }
+  const settledGuard = await guardQueueOperation(
+    deps,
+    afterSettlement,
+    record,
+    "resume",
+  );
+  if (settledGuard !== null) return settledGuard;
   if (protectedHit) {
     // An unpublished park carries no owner-landing flag, so the owner's
     // `sentinel:retry` exit still recognizes its fresh shape.
@@ -448,12 +471,7 @@ export async function handleModelReceipt(
     producedHead: head,
   });
   return persistTransition(deps, afterSettlement, (draft) => {
-    const next = withCandidate.target.candidateState === undefined
-      ? withCandidate
-      : setIntent(withCandidate, preservationIntent, now);
-    replaceWorkMutation(reviewFirst ? holdIssueCandidate(next, now) : next)(
-      draft,
-    );
+    replaceWorkMutation(next)(draft);
     successMemory(draft);
   });
 }

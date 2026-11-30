@@ -138,7 +138,7 @@ export async function recoverClosedExistingHead(
     context.bounds,
   );
   if (cooling.kind !== "ok") {
-    return { kind: cooling.kind, detail: cooling.detail };
+    return cooling;
   }
   const guard = await guardQueueOperation(deps, context, record, "publication");
   if (guard !== null) return guard;

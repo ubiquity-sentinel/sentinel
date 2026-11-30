@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import {
   afterIssueCandidatePreservation,
   isIssueCandidateHeld,
@@ -113,10 +114,11 @@ export async function executeCandidatePreservation(
     intent.key !== implementationIntentKey(intent.requestId) ||
     intent.pr !== null || intent.resultId !== null
   ) {
-    return {
-      kind: "state_error",
-      detail: "candidate preservation intent identity mismatch",
-    };
+    return rowStateError(
+      "candidate preservation intent identity mismatch",
+      "review_first_invalid_operation",
+      record.id,
+    );
   }
   const cooling = await checkGithubCooldown(
     deps,

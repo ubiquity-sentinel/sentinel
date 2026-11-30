@@ -126,7 +126,10 @@ export async function resumeDeferredRelease(
   run: ReleaseResumeRunV1,
 ): Promise<StepResultV1 | null> {
   for (const record of context.snapshot.work) {
-    if (!isReleaseDeferredWait(record) || run.attempted.has(record.id)) {
+    if (
+      !isReleaseDeferredWait(record) || run.attempted.has(record.id) ||
+      context.reviewFirstDeferredRecords?.has(record.id)
+    ) {
       continue;
     }
     if (run.release === undefined) {

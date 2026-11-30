@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { AUTHOR_NOT_ADMITTED_PARK } from "./issue-admission.ts";
 import { causedWait } from "./loop-wait-cause.ts";
 import {
@@ -803,10 +804,11 @@ export async function prepareImplementationStart(
   }
   const current = fresh.snapshot.work.find((work) => work.id === record.id);
   if (current === undefined) {
-    return {
-      kind: "state_error",
-      detail: "work record vanished after admission",
-    };
+    return rowStateError(
+      "work record vanished after admission",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const admittedAt = durable.reservation.createdAt;
   const admittedWork = {
@@ -821,10 +823,11 @@ export async function prepareImplementationStart(
     },
   };
   if (canonicalStringify(current) !== canonicalStringify(admittedWork)) {
-    return {
-      kind: "state_error",
-      detail: "implementation admission intent is unavailable",
-    };
+    return rowStateError(
+      "implementation admission intent is unavailable",
+      "review_first_accounting",
+      record.id,
+    );
   }
 
   const admittedGuard = await guardQueueOperation(

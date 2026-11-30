@@ -1,3 +1,4 @@
+import { rowStateError } from "./loop-types.ts";
 import { deriveReservationId } from "../budget/budget-rolling.ts";
 import { canonicalStringifySha256 } from "../contracts/canonical.ts";
 import type {
@@ -110,10 +111,11 @@ async function finishCandidateReview(
   ready: IssueCandidateReadyV1,
 ): Promise<StepResultV1> {
   if (!await nativeCandidateCompletion(ready)) {
-    return {
-      kind: "state_error",
-      detail: "candidate native review completion is invalid",
-    };
+    return rowStateError(
+      "candidate native review completion is invalid",
+      "review_first_invalid_evidence",
+      record.id,
+    );
   }
   const settled = await settleCandidateAttempt(
     deps,
@@ -131,10 +133,11 @@ async function finishCandidateReview(
   if (disposition.kind === "correct") {
     const findings = candidateCorrectionFindings(ready);
     if (findings.length === 0) {
-      return {
-        kind: "state_error",
-        detail: "candidate review correction has no findings",
-      };
+      return rowStateError(
+        "candidate review correction has no findings",
+        "review_first_invalid_evidence",
+        record.id,
+      );
     }
     const feedbackDigest = await canonicalStringifySha256(findings);
     const anchor = candidateCorrectionAnchor(counted);
@@ -241,9 +244,11 @@ async function prepareReviewIntent(
     );
   }
   if (existing !== null) {
-    return existing.round === cursor.round
-      ? existing
-      : { kind: "state_error", detail: "candidate review ordinal mismatch" };
+    return existing.round === cursor.round ? existing : rowStateError(
+      "candidate review ordinal mismatch",
+      "review_first_accounting",
+      record.id,
+    );
   }
   const draft: IssueCandidateIntentV1 = {
     version: "v2",

@@ -2,8 +2,10 @@ import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   candidateCorrectionAnchor,
   candidateReviewAttempt,
+  hasReviewFirstMarker,
   isIssueCandidateHeld,
   isIssueCandidateMode,
+  issueCandidateEvidenceOverCapacity,
   pendingIssueCandidatePreservation,
 } from "./issue-candidate-markers.ts";
 import { preserveIssueCandidateHold } from "./issue-candidate-retry.ts";
@@ -14,6 +16,11 @@ import {
   pushIntentKey,
 } from "./keys.ts";
 import { persistWork } from "./loop-state.ts";
+import {
+  candidateEvidenceCapacityDeferral,
+  rowStateError,
+} from "./loop-types.ts";
+import { ReviewFirstTransitionParseError } from "./transitions.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
@@ -128,27 +135,34 @@ export async function reconcileIssueCandidateHold(
   );
 }
 
-const CANDIDATE_EVIDENCE_FAULTS = new Set([
-  "candidate native review completion is invalid",
-  "candidate publication review charge is unproved",
-  "candidate review COMMENT identity mismatch",
-  "candidate review correction has no findings",
-  "candidate review existing pull request binding mismatch",
-  "candidate review journal identity mismatch",
-  "candidate review journal is invalid",
-  "candidate review ordinal mismatch",
-  "candidate review pull request receipt already differs",
-  "candidate review pull request receipt binding mismatch",
-  "candidate review pull request receipt is invalid",
-  "candidate review reservation mismatch",
-]);
-
-/** Only faults in an individual candidate's evidence can yield to another row. */
-export function deferCandidateEvidenceFault(
+/** A proven fault in an individual review-first row yields to other work. */
+export function deferCandidateRowFault(
+  record: WorkRecordV1,
   result: StepResultV1,
 ): StepResultV1 {
-  return result.kind === "state_error" &&
-      CANDIDATE_EVIDENCE_FAULTS.has(result.detail)
-    ? { kind: "deferred", detail: result.detail }
-    : result;
+  if (
+    result.kind !== "state_error" || result.scope !== "row" ||
+    !hasReviewFirstMarker(record)
+  ) return result;
+  return {
+    kind: "deferred",
+    detail: result.detail,
+    reason: result.reason,
+    recordId: record.id,
+  };
+}
+
+/** Distinguish a locally rejected work transition from state-store errors. */
+export function reviewFirstTransitionFault(error: unknown): StepResultV1 {
+  if (!(error instanceof ReviewFirstTransitionParseError)) throw error;
+  const { record } = error;
+  return issueCandidateEvidenceOverCapacity(record)
+    ? candidateEvidenceCapacityDeferral(record)
+    : rowStateError(
+      `invalid persisted work transition (${
+        error.issues[0]?.code ?? "unknown"
+      })`,
+      "review_first_invalid_work_transition",
+      record.id,
+    );
 }
