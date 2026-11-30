@@ -1216,3 +1216,30 @@ Deno.test("private gate base reuse cannot bypass a closed earlier generation tha
     );
   }
 });
+
+Deno.test("private gate base reuse waits on unreadable candidate jobs before paying for attribution", async () => {
+  const rig = new Fixture();
+  rig.verdicts.set(RUN_1.id, "passed");
+  await rig.pass("candidate").evaluate(SUBJECT, "advance");
+  assert.equal(
+    (await rig.pass("candidate-proved").evaluate(SUBJECT, "advance")).kind,
+    "passed",
+  );
+  const candidate = rig.request();
+  rig.verdicts.delete(RUN_1.id);
+  assert.deepEqual(
+    await rig.pass("jobs-unreadable").evaluateBase(SUBJECT, "advance"),
+    {
+      kind: "waiting",
+      reason: "fixture run is pending",
+    },
+  );
+  assert.deepEqual(rig.sends, [candidate.ref]);
+
+  rig.verdicts.set(RUN_1.id, "passed");
+  assert.deepEqual(
+    await rig.pass("jobs-healthy").evaluateBase(SUBJECT, "advance"),
+    { kind: "passed" },
+  );
+  assert.deepEqual(rig.sends, [candidate.ref]);
+});

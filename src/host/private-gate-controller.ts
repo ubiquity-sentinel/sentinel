@@ -178,13 +178,15 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       // visible or by a new attempt. A separate base request can establish the
       // verdict when the saved run no longer owns it.
       const current = await readPrivateGateRuns(this.deps.remote, state);
-      if (!current.ok || !sameGateValue(current.value.canonical, canonical)) {
+      if (!current.ok) return current;
+      if (!sameGateValue(current.value.canonical, canonical)) {
         return portOk(null);
       }
       const observed = await remote.verify(state.request, canonical);
-      if (observed.kind !== "passed" && observed.kind !== "failed") {
-        return portOk(null);
+      if (observed.kind === "waiting") {
+        return portError("unavailable", observed.reason);
       }
+      if (observed.kind === "unproven") return portOk(null);
       if (
         !sameGateValue(
           terminalReceipt(observed, state.request, canonical),
