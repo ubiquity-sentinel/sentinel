@@ -1026,3 +1026,64 @@ Deno.test("private gate reconciles a late earlier base run before using a saved 
     });
   }
 });
+
+Deno.test("private gate closes an unobservable generation after exactly one recovery POST", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  for (
+    let generation = 0;
+    generation < REPEAT_FAILURE_PARK_THRESHOLD;
+    generation++
+  ) {
+    const first = await rig.pass(`first-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(first.kind, "waiting");
+    const stalled = rig.state();
+    assert.equal(stalled.request.generation ?? 0, generation);
+    rig.now += REVIEW_BOUND_MS - 1;
+    assert.equal(
+      (await rig.pass(`early-${generation}`).evaluate(SUBJECT, "advance")).kind,
+      "waiting",
+    );
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      1,
+    );
+    rig.now++;
+    await rig.pass(`recover-${generation}`).evaluate(SUBJECT, "advance");
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      2,
+    );
+    rig.now += REVIEW_BOUND_MS;
+    rig.incompleteList = true;
+    const unknown = await rig.pass(`unknown-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(unknown.kind, "waiting");
+    assert.equal(rig.state(stalled.request.key).unproven, undefined);
+    rig.incompleteList = false;
+    const closed = await rig.pass(`close-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      2,
+    );
+    assert.deepEqual(rig.state(stalled.request.key).unproven, {
+      at: rig.now,
+      reason: "dispatch_unobservable",
+    });
+    assert.equal(
+      closed.kind,
+      generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ? "parked" : "waiting",
+    );
+    assert("reason" in closed);
+    assert.match(closed.reason, /dispatch was not observable/);
+    rig.now += REVIEW_BOUND_MS;
+  }
+});

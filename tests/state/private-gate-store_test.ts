@@ -13,6 +13,7 @@ import {
   GitPrivateGateStore,
   PRIVATE_GATE_STATE_REF,
 } from "../../src/state/private-gate-store.ts";
+import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 import { DenoGitRunner, type GitRunnerV1 } from "../../src/state/state-git.ts";
 import { appliedHead, repairSnapshot } from "./git-state-fixtures.ts";
 import {
@@ -633,5 +634,52 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
     ], env);
     assert(history.ok);
     assert.deepEqual(JSON.parse(history.stdout), received);
+  });
+});
+
+Deno.test("private gate journal persists an unobservable dispatch and refuses a third send", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const sent = {
+      ...initial,
+      sends: [{ passId: "first", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), sent),
+      APPLIED,
+    );
+    const retry = {
+      ...sent,
+      sends: [...sent.sends, {
+        passId: "recovery",
+        at: 20 + REVIEW_BOUND_MS,
+        runId: null,
+      }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, sent), retry),
+      APPLIED,
+    );
+    const retryRevision = await revision(store, retry);
+    const finishedAt = 20 + 2 * REVIEW_BOUND_MS;
+    assert.equal(
+      (await store.write(retryRevision, {
+        ...retry,
+        sends: [...retry.sends, {
+          passId: "third",
+          at: finishedAt,
+          runId: null,
+        }],
+      })).ok,
+      false,
+    );
+    const closed = {
+      ...retry,
+      unproven: { reason: "dispatch_unobservable", at: finishedAt },
+    } as const;
+    assert.deepEqual(await store.write(retryRevision, closed), APPLIED);
+    await revision(makeStore(), closed);
   });
 });

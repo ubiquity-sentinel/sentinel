@@ -26,6 +26,7 @@ import type {
 } from "../contracts/private-gate.ts";
 import {
   isPrivateGateAdoptableTerminalReason,
+  PRIVATE_GATE_SENDS_PER_GENERATION,
   privateGateRequestForGeneration,
 } from "../contracts/private-gate.ts";
 import { REPEAT_FAILURE_PARK_THRESHOLD } from "../repair/attempt-policy.ts";
@@ -412,6 +413,20 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ) ||
       (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS)
     ) return waiting("private gate dispatch is settling");
+    if (value.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION) {
+      const at = clock.now();
+      if (!isGateTime(at) || at < pass.startedAt) {
+        return waiting("private gate clock precedes this pass");
+      }
+      const reason = "dispatch_unobservable";
+      const closed = await this.save(revision, {
+        ...value,
+        unproven: { at, reason },
+      });
+      return closed.ok
+        ? unprovenDecision(closed.value.value, reason)
+        : waiting(closed.error.detail);
+    }
 
     const current = await validate(subject);
     if (!current.ok) return waiting(current.error.detail);
@@ -916,7 +931,9 @@ function unprovenDecision(
   value: GateState,
   reason: string,
 ): GateDecision {
-  const detail = `private gate finished without a verdict: ${reason}`;
+  const detail = reason === "dispatch_unobservable"
+    ? "private gate dispatch was not observable"
+    : `private gate finished without a verdict: ${reason}`;
   return (value.request.generation ?? 0) + 1 >= REPEAT_FAILURE_PARK_THRESHOLD
     ? { kind: "parked", reason: detail }
     : waiting(detail);

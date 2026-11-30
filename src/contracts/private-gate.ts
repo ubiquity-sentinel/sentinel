@@ -164,6 +164,7 @@ export const PRIVATE_GATE_UNPROVEN_REASONS = [
   ...PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS,
   "run_unproven",
   "job_unproven",
+  "dispatch_unobservable",
 ] as const;
 
 export type PrivateGateUnprovenReasonV1 =
@@ -215,6 +216,8 @@ export interface PrivateGateDeliveryPortV1 {
   /** Records a landing after its immutable parents and tree were observed. */
   recordLanding?(landing: PrivateGateLandingV1): Promise<PortResultV1<void>>;
 }
+
+export const PRIVATE_GATE_SENDS_PER_GENERATION = 2;
 
 export interface PrivateGateSendV1 {
   passId: string;

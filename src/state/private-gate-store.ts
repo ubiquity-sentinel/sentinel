@@ -11,6 +11,7 @@ import {
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
   isPrivateGateAdoptableTerminalReason,
+  PRIVATE_GATE_SENDS_PER_GENERATION,
   PRIVATE_GATE_UNPROVEN_REASONS,
   type PrivateGateBaseBindingV1,
   type PrivateGateCommentAddressV1,
@@ -737,6 +738,7 @@ async function isStoredState(
       : row.attributionWorkId !== undefined
   ) return false;
   let previous = row.requestedAt;
+  let acknowledged = false;
   const passIds = new Set<string>();
   for (const value of row.sends) {
     const send = record(value);
@@ -746,6 +748,7 @@ async function isStoredState(
       (send.runId !== null && !isGateNumber(send.runId))
     ) return false;
     previous = send.at;
+    acknowledged ||= send.runId !== null;
     passIds.add(send.passId);
   }
   const canonical = row.canonical;
@@ -754,15 +757,21 @@ async function isStoredState(
     new Set(row.duplicates).size !== row.duplicates.length
   ) return false;
   if (canonical === null) {
+    const settled = record(row.unproven);
     return row.duplicates.length === 0 && row.receipt === null &&
       row.commentId === null && row.adopted === undefined &&
-      row.unproven === undefined && row.landing === undefined;
+      row.landing === undefined &&
+      (row.unproven === undefined ||
+        (settled?.reason === "dispatch_unobservable" &&
+          isGateTime(settled.at) && settled.at >= previous &&
+          row.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION &&
+          !acknowledged));
   }
   if (row.unproven !== undefined) {
     const settled = record(row.unproven);
     return row.receipt === null && row.commentId === null &&
       row.landing === undefined && settled !== null && isGateTime(settled.at) &&
-      settled.at >= previous &&
+      settled.at >= previous && settled.reason !== "dispatch_unobservable" &&
       PRIVATE_GATE_UNPROVEN_REASONS.some((reason) =>
         reason === settled.reason
       ) &&
@@ -808,7 +817,8 @@ function allowsTransition(
     after.sends.length < before.sends.length ||
     after.sends.length > before.sends.length + 1 ||
     (after.sends.length > before.sends.length &&
-      (before.canonical !== null ||
+      (after.sends.length > PRIVATE_GATE_SENDS_PER_GENERATION ||
+        before.canonical !== null ||
         before.sends.some((send) => send.runId !== null)))
   ) return false;
   for (const [index, old] of before.sends.entries()) {
