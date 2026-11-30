@@ -61,17 +61,20 @@ async function deferUnsubmittedReview(
   context: LoopContextV1,
   record: WorkRecordV1,
   reservationId: string,
+  freshAdmission: boolean,
   proofRef: string,
   detail: string,
 ): Promise<StepResultV1> {
-  const refunded = await settleReviewCharge(
+  // Pre-start proof covers this invocation. A reused reservation may have
+  // started earlier, so retain its charge and intent for journal observation.
+  const settled = await settleReviewCharge(
     deps,
     context,
     reservationId,
-    "confirmed_not_submitted",
-    proofRef,
+    freshAdmission ? "confirmed_not_submitted" : "ambiguous",
+    freshAdmission ? proofRef : null,
   );
-  if (refunded.kind !== "progress") return refunded;
+  if (settled.kind !== "progress" || !freshAdmission) return settled;
   const fresh = await loadSnapshot(deps, context.bounds);
   if (fresh === null) {
     return { kind: "state_error", detail: "repair state unavailable" };
@@ -385,9 +388,10 @@ export async function requestReviewFor(
       ),
     );
   }
-  // A duplicate may have started earlier. Its saved intent enables
-  // observation, and only a fresh admission reaches any start or refund.
+  // A duplicate resumes the same operation. The transport reconciles its
+  // remote journal before preparation. Only a fresh admission can be refunded.
   const reservationId = reservation.reservation.id;
+  const freshAdmission = reservation.status === "admitted";
 
   // The admission write moved the state head; reload before persisting intent.
   const fresh = await loadSnapshot(deps, context.bounds);
@@ -436,17 +440,12 @@ export async function requestReviewFor(
     "resume",
   );
   if (intendedGuard !== null) return intendedGuard;
-  if (reservation.status === "duplicate") {
-    return settleReviewCharge(deps, fresh, reservationId, "ambiguous");
-  }
 
   // Recheck the shared gate immediately before the requestReview call: the
   // reservation and intent writes were awaited wall-clock work. A cooldown
-  // discovered now is a known-not-submitted denial: the admission is refunded
-  // with the existing confirmed_not_submitted settlement (sanitized cooldown
-  // proof ref), the unsent intent is cleared, and the prepared round gives the
-  // next run a fresh reservation identity so it resumes without a duplicate
-  // start.
+  // discovered now proves this invocation did not start. A fresh admission
+  // can be refunded and its intent cleared. A reused admission retains its
+  // intent so recovery can reconcile any earlier start.
   const beforeSubmit = await checkGithubCooldown(
     deps,
     record.repository,
@@ -465,6 +464,7 @@ export async function requestReviewFor(
       context,
       withIntent,
       reservationId,
+      freshAdmission,
       deadlineCrossed
         ? runBoundsProofRef(reservationId)
         : cooldownProofRef(reservationId),
@@ -478,10 +478,8 @@ export async function requestReviewFor(
   // awaited wall-clock work, so the review's latest admissible start instant
   // (bounded by the ORIGINAL model cutoff and the loop deadline minus the full
   // review bound and finalization margin) OR the total run deadline may have
-  // been crossed with the grant. A review start that is provably never
-  // submitted is refunded with confirmed_not_submitted, its unsent intent is
-  // cleared, and the round counter it already prepared gives the next run a
-  // fresh reservation identity so it resumes without a duplicate start.
+  // been crossed with the grant. This proves non-submission for a fresh
+  // admission and leaves a reused admission available for reconciliation.
   if (
     deps.clock.now() >= latestStartAt ||
     deps.clock.now() >= context.bounds.runDeadline
@@ -491,6 +489,7 @@ export async function requestReviewFor(
       context,
       withIntent,
       reservationId,
+      freshAdmission,
       runBoundsProofRef(reservationId),
       "review request crossed the run bounds after admission",
     );
@@ -528,6 +527,7 @@ export async function requestReviewFor(
         context,
         withIntent,
         reservationId,
+        freshAdmission,
         reviewCheckoutBusyProofRef(reservationId),
         submitted.error.detail,
       );

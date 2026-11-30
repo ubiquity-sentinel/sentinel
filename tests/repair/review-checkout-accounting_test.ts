@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { applyHostedRetirements } from "../../ops/hosted-autonomy-closures.ts";
 import { applyRetiredPullClosures } from "../../ops/hosted-autonomy-retired-pulls.ts";
+import { deriveReservationId } from "../../src/budget/budget-rolling.ts";
 import {
   portError,
   portOk,
@@ -13,6 +14,11 @@ import { GitHubCodexReviewTransport } from "../../src/github/codex-review-transp
 import type { HttpTransportV1 } from "../../src/github/http.ts";
 import { shareCandidateReviewCheckout } from "../../src/host/issue-review-checkout.ts";
 import { holdNoChange } from "../../src/repair/base-satisfaction-marker.ts";
+import {
+  OPERATION_MARGIN_MS,
+  REVIEW_BOUND_MS,
+  REVIEW_POLL_MS,
+} from "../../src/repair/loop-bounds.ts";
 import { implementationIntent } from "../../src/repair/loop-implementation.ts";
 import {
   REPO,
@@ -221,18 +227,21 @@ for (const preLease of [false, true]) {
             "state_error",
             JSON.stringify(afterRelease),
           );
+          rig.clock.advance(REVIEW_POLL_MS);
+          await rig.run();
         }
         assert.equal(
           busy.requests(),
-          0,
-          "duplicates only observe the earlier review",
+          1,
+          "the transport reconciles the earlier operation once",
         );
         assert.equal(busy.session.turnStarts(), 0);
         assert.equal(store.creates, 1);
+        assert.equal(store.submits, 1);
         const recovered = await rig.snapshot();
         const charges = reviewCharges(recovered);
         assert.deepEqual(charges.map(({ id }) => id), [charge.id]);
-        assert.equal(charges[0].outcome, "ambiguous");
+        assert.equal(charges[0].outcome, preLease ? "submitted" : "ambiguous");
         assert.equal(recovered.reviews.length, 1);
         assert.equal(recovered.reviews[0].outcome, "completed");
         assert.equal(recovered.reviews[0].pullRequest.head, SHA3);
@@ -246,6 +255,72 @@ for (const preLease of [false, true]) {
     }
   });
 }
+
+Deno.test("review checkout accounting: a reused reservation stays charged past the submission cutoff", async () => {
+  const { rig, record } = await ciFirstRig("review-checkout-reused-cutoff", {
+    checks: {},
+  });
+  try {
+    const identity = {
+      repository: record.repository,
+      taskId: record.id,
+      head: SHA3,
+      attempt: 1,
+      purpose: "review_request" as const,
+    };
+    const charge = reservation(await deriveReservationId(identity), {
+      ...identity,
+      createdAt: rig.clock.now(),
+    });
+    const saved = await rig.store.readRepair();
+    assert.ok(saved.ok && saved.value.status === "found");
+    const { snapshot, head } = saved.value;
+    const written = await rig.store.writeRepair({
+      ...snapshot,
+      stateHead: head,
+      sequence: snapshot.sequence + 1,
+      updatedAt: rig.clock.now(),
+      reservations: [...snapshot.reservations, charge],
+    }, head);
+    assert.ok(written.ok && written.value.status === "applied");
+
+    const runMs = 60 * 60_000;
+    const write = rig.store.writeRepair.bind(rig.store);
+    let advanced = false;
+    let settlementIntent: string | null | undefined;
+    rig.store.writeRepair = async (next, head) => {
+      const result = await write(next, head);
+      if (!result.ok || result.value.status !== "applied") return result;
+      const intent = taskRecord(next).intent;
+      if (!advanced && intent?.requestId === charge.id) {
+        advanced = true;
+        rig.clock.advance(runMs - OPERATION_MARGIN_MS - REVIEW_BOUND_MS + 1);
+      }
+      if (
+        settlementIntent === undefined && reviewCharges(next).some((row) =>
+          row.id === charge.id && row.outcome === "ambiguous"
+        )
+      ) {
+        settlementIntent = intent?.requestId ?? null;
+      }
+      return result;
+    };
+
+    const result = await rig.run(runMs);
+    assert.notEqual(result.status, "state_error", JSON.stringify(result));
+    assert.equal(advanced, true);
+    assert.ok(!rig.github.calls.includes("requestReview"));
+    const after = await rig.snapshot();
+    const [retained] = reviewCharges(after);
+    assert.equal(reviewCharges(after).length, 1);
+    assert.equal(retained.id, charge.id);
+    assert.equal(retained.outcome, "ambiguous");
+    assert.equal(retained.proofRef, null);
+    assert.equal(settlementIntent, charge.id);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
 
 Deno.test("review checkout accounting: cold repair completes a written refund and reaches a peer", async () => {
   const { rig, record } = await ciFirstRig("review-checkout-cold-refund", {
