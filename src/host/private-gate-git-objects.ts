@@ -1,3 +1,4 @@
+import type { GitRunResultV1 } from "../state/state-git.ts";
 import { pathToFileURL } from "node:url";
 import {
   BACKUP_CI_GIT_SAFETY,
@@ -50,12 +51,23 @@ export interface PrivateGateGitWorkflowV1 {
 
 /** Only scratch bare repositories and Git plumbing. Nothing is checked out. */
 export class PrivateGateGitObjects {
-  constructor(readonly dir: string, private readonly git: BackupCiGitV1) {}
+  constructor(
+    readonly dir: string,
+    private readonly git: BackupCiGitV1,
+    private readonly remainingMs?: () => number,
+  ) {}
 
   private run(
     args: string[],
     options: Omit<BackupCiGitOptionsV1, "cwd"> = {},
-  ) {
+  ): Promise<GitRunResultV1> {
+    const remaining = this.remainingMs?.();
+    if (remaining !== undefined && !(remaining > 0)) {
+      return Promise.resolve({ ok: false, code: -1, stdout: "", stderr: "" });
+    }
+    const timeoutMs = remaining === undefined
+      ? options.timeoutMs
+      : Math.min(options.timeoutMs ?? remaining, remaining);
     return this.git.runGit([
       "--no-replace-objects",
       ...BACKUP_CI_GIT_SAFETY,
@@ -66,7 +78,11 @@ export class PrivateGateGitObjects {
       "-c",
       "commit.gpgSign=false",
       ...args,
-    ], { cwd: this.dir, ...options });
+    ], {
+      cwd: this.dir,
+      ...options,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
   }
 
   async initialize(): Promise<boolean> {

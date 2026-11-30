@@ -133,15 +133,17 @@ export function createPrivateGateHostV1(
     if (!gateToken || gateToken === targetToken) {
       return held("private gate credential unavailable");
     }
+    const remainingMs = () => input.deadline - input.clock.now();
     store ??= new GitPrivateGateStore({
       scratchDir: `${input.scratch}/private-gate`,
       remoteUrl: `https://github.com/${input.profile.repository}.git`,
       runner: input.stateRunner,
+      remainingMs,
     });
     const targetScope = input.targetInstallationId ?? repository.installationId;
 
     const boundedHttp: HttpTransportV1 = (request) => {
-      const remaining = input.deadline - input.clock.now();
+      const remaining = remainingMs();
       if (remaining <= 0) throw new Error("private gate deadline elapsed");
       return input.http({
         ...request,
@@ -222,6 +224,7 @@ export function createPrivateGateHostV1(
               ),
             tempRoot: input.scratch,
             path: input.trustedPath,
+            remainingMs,
           }),
       );
     const validate = async (subject: PrivateGateSubjectV1) => {

@@ -286,6 +286,28 @@ Deno.test("private gate journal recovers a lost push response only from its exac
   });
 });
 
+Deno.test("private gate journal applies the remaining deadline to every Git subprocess", async () => {
+  await withJournal(async ({ runner, repo, root }) => {
+    let remaining = 750;
+    const timeout: (number | undefined)[] = [];
+    const store = new GitPrivateGateStore({
+      scratchDir: `${root}/bounded-gate`,
+      remoteUrl: repo.remoteUrl,
+      remainingMs: () => remaining,
+      runner: {
+        runGit(args, options) {
+          timeout.push(options.timeoutMs);
+          remaining = 0;
+          return runner.runGit(args, options);
+        },
+      },
+    });
+    const row = await rowFor();
+    assert.equal((await store.read(row.request.key)).ok, false);
+    assert.deepEqual(timeout, [750]);
+  });
+});
+
 Deno.test("private gate journal isolates corrupt rows and reads only the selected repair for accounting", async () => {
   await withJournal(async ({ makeStore, repo, env }) => {
     const store = makeStore();

@@ -22,6 +22,7 @@ import {
   type PrivateGateStoreV1,
 } from "../contracts/private-gate.ts";
 import {
+  DenoGitRunner,
   type GitStateStoreOptions,
   type OpContext,
   randomHex,
@@ -35,11 +36,39 @@ export const PRIVATE_GATE_STATE_REF = "refs/heads/sentinel-state/private-gate";
 
 type StoredRow = PrivateGateRevisionV1<PrivateGateStateV1>;
 
+export interface PrivateGateStoreOptions
+  extends Omit<GitStateStoreOptions, "role"> {
+  /** Remaining time of the trusted gate operation, read before each Git call. */
+  remainingMs?: () => number;
+}
+
 /** Only the requested file is decoded. A damaged peer cannot poison this row. */
 export class GitPrivateGateStore extends StateGitTransport
   implements PrivateGateStoreV1 {
-  constructor(options: Omit<GitStateStoreOptions, "role">) {
-    super({ ...options, role: "repair" });
+  constructor({ remainingMs, ...options }: PrivateGateStoreOptions) {
+    let runner = options.runner;
+    super({
+      ...options,
+      role: "repair",
+      runner: remainingMs === undefined ? runner : {
+        runGit(args, opts) {
+          const remaining = remainingMs();
+          if (!(remaining > 0)) {
+            return Promise.resolve({
+              ok: false,
+              code: -1,
+              stdout: "",
+              stderr: "",
+            });
+          }
+          runner ??= new DenoGitRunner(`${options.scratchDir}/state-git-home`);
+          return runner.runGit(args, {
+            ...opts,
+            timeoutMs: Math.min(opts.timeoutMs ?? remaining, remaining),
+          });
+        },
+      },
+    });
   }
 
   read(requestId: string): Promise<PortResultV1<StoredRow>> {

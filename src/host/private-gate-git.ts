@@ -54,6 +54,7 @@ export interface PrivateGateGitOptionsV1 {
   tempRoot?: string;
   path?: string;
   git?: BackupCiGitV1;
+  remainingMs?: () => number;
 }
 
 function positive(value: number): boolean {
@@ -199,9 +200,18 @@ export function createPrivateGateGitV1(
         prefix: "sentinel-private-gate-",
       });
       const git = options.git ?? createBackupCiGit(root, options.path);
-      const source = new PrivateGateGitObjects(`${root}/source`, git);
-      const gate = new PrivateGateGitObjects(`${root}/gate`, git);
-      const outbound = new PrivateGateGitObjects(`${root}/outbound`, git);
+      const { remainingMs } = options;
+      const source = new PrivateGateGitObjects(
+        `${root}/source`,
+        git,
+        remainingMs,
+      );
+      const gate = new PrivateGateGitObjects(`${root}/gate`, git, remainingMs);
+      const outbound = new PrivateGateGitObjects(
+        `${root}/outbound`,
+        git,
+        remainingMs,
+      );
       if (!await source.initialize() || !await gate.initialize()) {
         return portError("unavailable", "gate_git_unavailable");
       }

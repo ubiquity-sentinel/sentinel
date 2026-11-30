@@ -51,6 +51,7 @@ interface FixtureOptions {
   loseReply?: boolean;
   race?: boolean;
   moveDefaultDuringExport?: boolean;
+  remainingMs?: () => number;
 }
 
 async function rig(options: FixtureOptions = {}) {
@@ -117,6 +118,7 @@ async function rig(options: FixtureOptions = {}) {
       env?: Readonly<Record<string, string>>;
     }[] = [];
     const gitCalls: string[][] = [];
+    const gitTimeouts: (number | undefined)[] = [];
     const readbacks: string[] = [];
     const pushErrors: string[] = [];
     let pushes = 0;
@@ -124,6 +126,7 @@ async function rig(options: FixtureOptions = {}) {
     const fixtureGitPort: BackupCiGitV1 = {
       async runGit(args, opts) {
         gitCalls.push(args);
+        gitTimeouts.push(opts.timeoutMs);
         const remote = args.find((arg) =>
           arg === github(TARGET) || arg === github(GATE)
         );
@@ -182,6 +185,7 @@ async function rig(options: FixtureOptions = {}) {
     };
     const staging = createPrivateGateGitV1({
       git: fixtureGitPort,
+      remainingMs: options.remainingMs,
       tempRoot: target.root,
       targetToken: () => Promise.resolve(TARGET_TOKEN),
       gateToken: () => Promise.resolve(GATE_TOKEN),
@@ -232,6 +236,7 @@ async function rig(options: FixtureOptions = {}) {
       readbacks,
       remoteCalls,
       gitCalls,
+      gitTimeouts,
       pushErrors,
       pushes: () => pushes,
       prepare: () => staging.prepare(enrollment, subject, WORKFLOW_ID),
@@ -338,6 +343,32 @@ Deno.test("private gate's create-only lease never replaces an occupied ref", asy
     assert(!replay.ok);
     assert.equal(replay.error.detail, "gate_ref_conflict");
     assert.equal(fixture.pushes(), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate gives every staging and proof subprocess the live operation deadline", async () => {
+  let remaining = 5_000;
+  const fixture = await rig({ remainingMs: () => remaining-- });
+  try {
+    const prepared = await fixture.prepare();
+    assert(prepared.ok);
+    assert(fixture.gitTimeouts.length > 0);
+    assert.deepEqual(
+      fixture.gitTimeouts,
+      fixture.gitCalls.map((_, index) => 5_000 - index),
+    );
+    const commands = fixture.gitCalls.length;
+    remaining = 0;
+    const staged = await fixture.staging.stage(
+      fixture.enrollment,
+      prepared.value,
+      allowStage,
+    );
+    assert(!staged.ok);
+    assert.equal(fixture.gitCalls.length, commands);
+    assert.equal(fixture.pushes(), 0);
   } finally {
     await fixture.close();
   }
