@@ -111,7 +111,7 @@ export async function executePublishStep(
     record,
     config,
   );
-  if (accepted !== null) return accepted;
+  if ("kind" in accepted) return accepted;
 
   // A new-format record publishes only a durably preserved candidate: with no
   // descriptor and no pending preservation intent it stops safely instead of
@@ -296,13 +296,13 @@ export async function executePublishStep(
     withIntent,
     config,
   );
-  if (acceptedAtPush !== null) return acceptedAtPush;
+  if ("kind" in acceptedAtPush) return acceptedAtPush;
   const push = await deps.github.pushHead(
     `refs/heads/${branch}`,
     head,
     expectedRemoteHead,
     authority.value,
-    recordPushGuard(deps, record, record.target.base),
+    { ...recordPushGuard(deps, record, record.target.base), ...acceptedAtPush },
   );
   if (!push.ok) {
     if (queueEffectRefused(push.error)) {

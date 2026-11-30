@@ -7,6 +7,7 @@ import type {
   IssueCandidateReadyV1,
 } from "../contracts/issue-candidate-review.ts";
 import type { GitHubPullRequestV1 } from "../contracts/ports-github-requests.ts";
+import { portError, portOk } from "../contracts/ports.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import {
   parseReviewReceiptV1,
@@ -26,6 +27,7 @@ import {
   reviewRecordId,
 } from "../github/review-normalize.ts";
 import { findingMessage } from "../github/review-result-parser.ts";
+import type { PublicationEffectGuard } from "../github/port-publication.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import {
   clearIssueCandidateMode,
@@ -229,13 +231,13 @@ export async function candidatePublicationProof(
   return { input, ready };
 }
 
-/** Verify exact accepted evidence again at the branch push or PR create boundary. */
+/** Verify accepted evidence and pass its task guard to the publication adapter. */
 export async function guardCandidatePublication(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,
   config: RepositoryConfigV1,
-): Promise<StepResultV1 | null> {
+): Promise<StepResultV1 | PublicationEffectGuard> {
   if (!isIssueCandidateMode(record)) {
     // A legacy row may observe its already-open PR while it is being migrated.
     // Neither a missing V1 descriptor nor an unclaimed old intent authorizes
@@ -248,7 +250,7 @@ export async function guardCandidatePublication(
       ? candidateReviewDeferred(
         "issue publication requires a reviewed candidate in custody",
       )
-      : null;
+      : {};
   }
   const proof = await candidatePublicationProof(deps, context, record);
   if ("kind" in proof) return proof;
@@ -256,7 +258,18 @@ export async function guardCandidatePublication(
     const pull = await observeCandidatePull(deps, context, record, config);
     if ("kind" in pull) return pull;
   }
-  return guardCandidateVerdictTask(deps, context, record, proof.ready.binding);
+  const binding = proof.ready.binding;
+  const guardTask = () =>
+    guardCandidateVerdictTask(deps, context, record, binding);
+  const refusal = await guardTask();
+  if (refusal !== null) return refusal;
+  return {
+    beforePublicationEffect: async () =>
+      (await guardTask()) === null ? portOk(undefined) : portError(
+        "unavailable",
+        "candidate task publication authority unavailable",
+      ),
+  };
 }
 
 function receiptMatchesReady(

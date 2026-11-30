@@ -19,6 +19,11 @@ import { portError, portOk } from "../contracts/ports.ts";
 import { MaxText } from "../contracts/validation.ts";
 import { GitHubPortEvidence } from "./port-evidence.ts";
 
+/** Controller-owned veto used only in-process at the publication adapter. */
+export interface PublicationEffectGuard {
+  readonly beforePublicationEffect?: () => Promise<PortResultV1<void>>;
+}
+
 export abstract class GitHubPortPublication extends GitHubPortEvidence {
   // -------------------------------------------------------------------------
   // pushHead
@@ -113,9 +118,16 @@ export abstract class GitHubPortPublication extends GitHubPortEvidence {
       expectedRef,
     }, takeover);
     if (!custody.ok) return custody;
-    const pushed = await this.gatedRemoteCall(() =>
-      this.git.push(ref, sha, expectedRef)
-    );
+    const beforePublicationEffect =
+      (guard as (PushContentGuardV1 & PublicationEffectGuard) | undefined)
+        ?.beforePublicationEffect;
+    const pushed = await this.gatedRemoteCall(async () => {
+      if (beforePublicationEffect !== undefined) {
+        const allowed = await beforePublicationEffect();
+        if (!allowed.ok) return allowed;
+      }
+      return this.git.push(ref, sha, expectedRef);
+    });
     if (!pushed.ok) return pushed;
     switch (pushed.value.status) {
       case "applied":
@@ -149,8 +161,11 @@ export abstract class GitHubPortPublication extends GitHubPortEvidence {
   // -------------------------------------------------------------------------
 
   async createPullRequest(
-    request: PullRequestCreateV1,
+    input: PullRequestCreateV1,
   ): Promise<PortResultV1<PullRequestPublishV1>> {
+    const { beforePublicationEffect, ...request } = input as
+      & PullRequestCreateV1
+      & PublicationEffectGuard;
     if (
       request.headRef.length === 0 || request.headRef.length > MaxText.branch
     ) {
@@ -251,6 +266,10 @@ export abstract class GitHubPortPublication extends GitHubPortEvidence {
     if (!beforeCreate.ok) return beforeCreate;
     const finalCustody = await this.takeoverEffect({ kind: "create", request });
     if (!finalCustody.ok) return finalCustody;
+    if (beforePublicationEffect !== undefined) {
+      const allowed = await beforePublicationEffect();
+      if (!allowed.ok) return allowed;
+    }
     const created = await this.client.createPull({
       title: request.title,
       headRef: request.headRef,

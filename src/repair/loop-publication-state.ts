@@ -72,7 +72,7 @@ export async function createPullRequestFor(
     record,
     config,
   );
-  if (accepted !== null) return accepted;
+  if ("kind" in accepted) return accepted;
   const existingPr = await routeExistingPr(deps, context, record);
   if (existingPr.status === "step") return existingPr.step;
   if (existingPr.status === "custody_ready") {
@@ -167,7 +167,7 @@ export async function createPullRequestFor(
     withIntent,
     config,
   );
-  if (acceptedAtCreate !== null) return acceptedAtCreate;
+  if ("kind" in acceptedAtCreate) return acceptedAtCreate;
   const created = await deps.github.createPullRequest({
     title: title.slice(0, 200),
     headRef: branch,
@@ -175,6 +175,7 @@ export async function createPullRequestFor(
     body,
     expectedBase: record.target.base,
     expectedHeadRef: head,
+    ...acceptedAtCreate,
   });
   if (!created.ok) {
     if (queueEffectRefused(created.error)) {
