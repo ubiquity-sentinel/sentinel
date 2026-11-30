@@ -41,6 +41,7 @@ export interface BaseTaskReviewPortV1 {
   inspect(input: {
     record: WorkRecordV1;
     deadline: number;
+    base?: GitSha;
   }): Promise<PortResultV1<ReviewTaskStatementV1>>;
   run(input: {
     record: WorkRecordV1;

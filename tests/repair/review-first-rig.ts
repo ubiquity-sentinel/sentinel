@@ -83,7 +83,12 @@ const BRANCH = candidateBranch(TASK_ID);
 const REF = `refs/heads/${BRANCH}`;
 const APP_PATH = "src/app.ts";
 
-export type ReviewFirstVerdict = "accepted" | "p0" | "unfulfilled" | "missing";
+export type ReviewFirstVerdict =
+  | "accepted"
+  | "p0"
+  | "unfulfilled"
+  | "missing"
+  | "already_satisfied";
 
 function verdictFor(
   task: ReviewTaskStatementV1,
@@ -103,7 +108,11 @@ function verdictFor(
     taskAcceptance: verdict === "missing" ? null : {
       issueNumber: task.issueNumber,
       taskDigest: task.digest,
-      verdict: verdict === "unfulfilled" ? "not_fulfilled" : "fulfilled",
+      verdict: verdict === "unfulfilled"
+        ? "not_fulfilled"
+        : verdict === "already_satisfied"
+        ? "already_satisfied_at_base"
+        : "fulfilled",
       evidence: ["Read the committed application title."],
     },
   };
@@ -119,7 +128,9 @@ interface ReviewFirstOptions {
   startFromTask?: boolean;
   /** Old work may have a raw candidate SHA but no durable descriptor or PR. */
   legacyUnpreserved?: boolean;
-  waitForNativeCompletion?: Promise<void>;
+  waitForNativeCompletion?:
+    | Promise<void>
+    | ((startIndex: number) => Promise<void> | undefined);
 }
 
 export async function reviewFirstRig(
@@ -313,10 +324,13 @@ export async function reviewFirstRig(
               );
               scripted.emit("turn/completed", turnCompleted(scripted.turnId));
             };
-            if (completionGate === undefined) {
+            const gate = typeof completionGate === "function"
+              ? completionGate(starts.length - 1)
+              : completionGate;
+            if (gate === undefined) {
               complete();
             } else {
-              void completionGate.then(complete, () => {
+              void gate.then(complete, () => {
                 scripted.emit(
                   "turn/completed",
                   turnCompleted(scripted.turnId, "failed"),

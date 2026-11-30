@@ -141,7 +141,7 @@ interface PublicationProof {
   ready: IssueCandidateReadyV1;
 }
 
-async function candidatePublicationProof(
+export async function candidatePublicationProof(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,

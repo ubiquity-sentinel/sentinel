@@ -1,3 +1,4 @@
+import { reconcileCandidateAlreadyOnBase } from "./issue-candidate-base-inclusion.ts";
 import { recordPushGuard } from "./push-guard.ts";
 import { PUSH_GUARD_REFUSALS } from "../github/push-content-guard.ts";
 import { guardCiMinuteEffect } from "./loop-types.ts";
@@ -649,6 +650,13 @@ export async function reconcilePublishIntent(
       };
     }
     if (isIssueCandidateMode(record)) {
+      const included = await reconcileCandidateAlreadyOnBase(
+        deps,
+        context,
+        record,
+        config,
+      );
+      if (included !== null) return included;
       // The previous create did not apply. Clear that proved-absent effect so
       // the current task and review tuple can be evaluated before any retry.
       return persistWork(deps, context, clearIntent(record, now));
