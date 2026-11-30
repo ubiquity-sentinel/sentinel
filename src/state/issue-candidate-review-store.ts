@@ -1,20 +1,30 @@
 import { type GitSha, isGitSha } from "../contracts/brands.ts";
+import { canonicalStringify } from "../contracts/canonical.ts";
 import {
-  canonicalStringify,
-  canonicalStringifySha256,
-} from "../contracts/canonical.ts";
-import {
-  issueCandidateKey,
+  issueCandidateAttemptKey,
+  type IssueCandidateBoundV1,
   type IssueCandidatePhaseV1,
   type IssueCandidateReviewRowV1,
   type IssueCandidateReviewStoreV1,
   parseIssueCandidateReviewRowV1,
 } from "../contracts/issue-candidate-review.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
+import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import {
-  parseRepositoryIdentity,
-  type RepositoryIdentityV1,
-} from "../contracts/shared.ts";
+  addIssueCandidateJournalRow,
+  emptyIssueCandidateJournal,
+  ISSUE_CANDIDATE_ATTEMPT_KEY,
+  ISSUE_CANDIDATE_PHASES,
+  type IssueCandidateJournal,
+  type IssueCandidateJournalAddress,
+  issueCandidateJournalAddress,
+  issueCandidateJournalAddressMatches,
+  issueCandidateJournalLineageError,
+  issueCandidateJournalPath,
+  issueCandidateJournalRow,
+  issueCandidateJournalSuccessorError,
+  parseIssueCandidateJournal,
+} from "./issue-candidate-review-journal.ts";
 import { parseBlobBatch } from "./state-batch.ts";
 import {
   type GitStateStoreOptions,
@@ -24,85 +34,17 @@ import {
   StateGitTransport,
 } from "./state-git.ts";
 import { parseStateTreeListing } from "./state-repair-tier-layout.ts";
-import { sameRepository } from "./state-transition.ts";
 
 /** The old repair reader and writer operate on a different fixed ref. */
 export const ISSUE_CANDIDATE_REVIEW_REF =
   "refs/heads/sentinel-state/issue-candidate-review";
 
-const PHASES: readonly IssueCandidatePhaseV1[] = [
-  "intent",
-  "running",
-  "ready",
-  "bound",
-];
-const KEY = /^[a-f0-9]{64}$/;
-type Rows = Map<IssueCandidatePhaseV1, IssueCandidateReviewRowV1>;
 type Append = Awaited<ReturnType<IssueCandidateReviewStoreV1["append"]>>;
-
-interface Address {
-  repository: RepositoryIdentityV1;
-  key: string;
-  directory: string;
-}
-
-async function addressFor(
-  input: RepositoryIdentityV1,
-  key: string,
-): Promise<Address> {
-  const repository = parseRepositoryIdentity(input, "$.repository");
-  const repoKey = await canonicalStringifySha256(repository);
-  return { repository, key, directory: `v1/${repoKey}/${key}` };
-}
-
-async function lineageError(rows: Rows): Promise<string | null> {
-  if (rows.size === 0) return null;
-  const intent = rows.get("intent");
-  if (intent?.phase !== "intent") return "review intent is missing";
-  for (const row of rows.values()) {
-    if (
-      canonicalStringify(row.binding) !== canonicalStringify(intent.binding) ||
-      row.requestedAt !== intent.requestedAt || row.round !== intent.round ||
-      row.reservationId !== intent.reservationId ||
-      row.requestId !== intent.requestId
-    ) {
-      return "review journal identity changed";
-    }
-  }
-  const running = rows.get("running");
-  const ready = rows.get("ready");
-  if (ready?.phase === "ready") {
-    if (
-      running?.phase !== "running" ||
-      canonicalStringify(ready.execution) !== canonicalStringify({
-          ...running.execution,
-          turnId: ready.execution.turnId,
-          resultId: ready.execution.resultId,
-          actual: ready.execution.actual,
-        })
-    ) {
-      return "review execution differs from its running journal";
-    }
-    if (ready.resultDigest !== await canonicalStringifySha256(ready.result)) {
-      return "review result differs from its ready journal";
-    }
-  }
-  const bound = rows.get("bound");
-  if (
-    bound?.phase === "bound" &&
-    (ready?.phase !== "ready" || bound.boundAt < ready.completedAt ||
-      bound.readyDigest !== await canonicalStringifySha256(ready))
-  ) {
-    return "pull request binding differs from its ready journal";
-  }
-  return null;
-}
 
 /**
  * The trusted controller's versioned, append-only candidate review journal.
- * Each address holds one immutable row per phase. Only the winning running
- * append grants a start. A ready or bound row is still subject to the caller's
- * repair-state claim and live candidate/publication checks.
+ * Each attempt holds immutable phases and PR bindings. Only the winning
+ * running append grants a start. A dead attempt can have one successor.
  */
 export class GitIssueCandidateReviewStore extends StateGitTransport
   implements IssueCandidateReviewStoreV1 {
@@ -114,40 +56,64 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     repository: RepositoryIdentityV1,
     key: string,
     phase: IssueCandidatePhaseV1,
+    pullRequestNumber?: number,
   ): Promise<PortResultV1<IssueCandidateReviewRowV1 | null>> {
-    if (!KEY.test(key) || !PHASES.includes(phase)) {
+    if (
+      !ISSUE_CANDIDATE_PHASES.includes(phase) ||
+      (pullRequestNumber !== undefined &&
+        (phase !== "bound" || !Number.isSafeInteger(pullRequestNumber) ||
+          pullRequestNumber <= 0))
+    ) {
       return portError("invalid", "review journal address is malformed");
     }
-    let address: Address;
+    const read = await this.readJournal(repository, key);
+    return read.ok
+      ? portOk(
+        issueCandidateJournalRow(read.value, phase, pullRequestNumber) ?? null,
+      )
+      : read;
+  }
+
+  async readBindings(
+    repository: RepositoryIdentityV1,
+    key: string,
+  ): Promise<PortResultV1<IssueCandidateBoundV1[]>> {
+    const read = await this.readJournal(repository, key);
+    return read.ok ? portOk(read.value.bindings) : read;
+  }
+
+  private async readJournal(
+    repository: RepositoryIdentityV1,
+    key: string,
+  ): Promise<PortResultV1<IssueCandidateJournal>> {
+    if (!ISSUE_CANDIDATE_ATTEMPT_KEY.test(key)) {
+      return portError("invalid", "review journal address is malformed");
+    }
+    let address: IssueCandidateJournalAddress;
     try {
-      address = await addressFor(repository, key);
+      address = await issueCandidateJournalAddress(repository, key);
     } catch {
       return portError("invalid", "review journal repository is malformed");
     }
-    return await this.withOpDir<IssueCandidateReviewRowV1 | null>(
-      async (op) => {
-        const head = await this.open(op);
-        if (!head.ok) return head;
-        if (head.value === null) return portOk(null);
-        const read = await this.load(op, head.value, address);
-        return read.ok ? portOk(read.value.get(phase) ?? null) : read;
-      },
-    );
+    return await this.withOpDir(async (op) => {
+      const head = await this.open(op);
+      return head.ok ? this.load(op, head.value, address) : head;
+    });
   }
 
   async append(input: IssueCandidateReviewRowV1): Promise<Append> {
     let row: IssueCandidateReviewRowV1;
-    let address: Address;
+    let address: IssueCandidateJournalAddress;
     try {
       row = parseIssueCandidateReviewRowV1(input);
-      address = await addressFor(
+      address = await issueCandidateJournalAddress(
         row.binding.repository,
-        await issueCandidateKey(row.binding),
+        await issueCandidateAttemptKey(row),
       );
     } catch {
       return portError("invalid", "review journal row failed validation");
     }
-    if (row.requestId !== `issue-review:${address.key}`) {
+    if (!await issueCandidateJournalAddressMatches(address, row)) {
       return portError(
         "invalid",
         "review request id does not match its address",
@@ -156,26 +122,39 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     return await this.withOpDir(async (op) => {
       const head = await this.open(op);
       if (!head.ok) return head;
-      const prior = head.value === null
-        ? portOk<Rows>(new Map())
-        : await this.load(op, head.value, address);
+      const prior = await this.load(op, head.value, address);
       if (!prior.ok) {
         return prior.error.kind === "conflict" ? portOk("conflict") : prior;
       }
       const body = canonicalStringify(row);
-      const existing = prior.value.get(row.phase);
+      const pullRequestNumber = row.phase === "bound"
+        ? row.pullRequestNumber
+        : undefined;
+      const existing = issueCandidateJournalRow(
+        prior.value,
+        row.phase,
+        pullRequestNumber,
+      );
       if (existing !== undefined) {
         return portOk(
           canonicalStringify(existing) === body ? "duplicate" : "conflict",
         );
       }
-      prior.value.set(row.phase, row);
-      const invalid = await lineageError(prior.value);
+      addIssueCandidateJournalRow(prior.value, row);
+      const invalid = await issueCandidateJournalLineageError(prior.value);
       if (invalid !== null) return portError("invalid", invalid);
+      if (row.phase === "intent") {
+        const predecessor = await this.verifyPredecessor(
+          op,
+          head.value,
+          prior.value,
+        );
+        if (!predecessor.ok) return predecessor;
+      }
       const candidate = await this.commit(
         op,
         head.value,
-        `${address.directory}/${row.phase}.json`,
+        issueCandidateJournalPath(address, row),
         `${body}\n`,
       );
       if (!candidate.ok) return candidate;
@@ -197,7 +176,11 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
       // before deciding either idempotency or loss of the CAS.
       const updated = await this.load(op, after.value, address);
       if (!updated.ok) return portOk("ambiguous");
-      const observed = updated.value.get(row.phase);
+      const observed = issueCandidateJournalRow(
+        updated.value,
+        row.phase,
+        pullRequestNumber,
+      );
       if (
         observed === undefined || canonicalStringify(observed) !== body
       ) return portOk("conflict");
@@ -239,9 +222,10 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
 
   private async load(
     op: OpContext,
-    head: GitSha,
-    address: Address,
-  ): Promise<PortResultV1<Rows>> {
+    head: GitSha | null,
+    address: IssueCandidateJournalAddress,
+  ): Promise<PortResultV1<IssueCandidateJournal>> {
+    if (head === null) return portOk(emptyIssueCandidateJournal());
     const fetched = await this.git(op, [
       "fetch",
       "-q",
@@ -259,18 +243,51 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     if (actual.stdout.trim() !== head) {
       return portError("conflict", "review journal ref moved during fetch");
     }
+    const journal = await this.loadAt(op, head, address);
+    if (!journal.ok) return journal;
+    const predecessor = await this.verifyPredecessor(op, head, journal.value);
+    return predecessor.ok ? journal : predecessor;
+  }
+
+  private async verifyPredecessor(
+    op: OpContext,
+    head: GitSha | null,
+    journal: IssueCandidateJournal,
+  ): Promise<PortResultV1<null>> {
+    const intent = journal.phases.get("intent");
+    if (intent?.phase !== "intent" || intent.attempt?.previousKey == null) {
+      return portOk(null);
+    }
+    if (head === null) {
+      return portError("invalid", "previous review attempt is unavailable");
+    }
+    const address = await issueCandidateJournalAddress(
+      intent.binding.repository,
+      intent.attempt.previousKey,
+    );
+    const previous = await this.loadAt(op, head, address);
+    if (!previous.ok) return previous;
+    const invalid = issueCandidateJournalSuccessorError(intent, previous.value);
+    return invalid === null ? portOk(null) : portError("invalid", invalid);
+  }
+
+  private async loadAt(
+    op: OpContext,
+    head: GitSha,
+    address: IssueCandidateJournalAddress,
+  ): Promise<PortResultV1<IssueCandidateJournal>> {
     const tree = await this.git(op, [
       "ls-tree",
       "-r",
       head,
       "--",
-      address.directory,
+      address.legacy,
+      address.current,
     ]);
     if (!tree.ok) return this.gitFailure("unavailable", "ls-tree", tree);
     const entries = parseStateTreeListing(tree.stdout);
     if (!entries.ok) return entries;
-    const rows: Rows = new Map();
-    if (entries.value.length === 0) return portOk(rows);
+    if (entries.value.length === 0) return portOk(emptyIssueCandidateJournal());
 
     const ids = entries.value.map(({ sha }) => sha);
     const batch = await this.git(op, ["cat-file", "--batch"], undefined, {
@@ -282,32 +299,9 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
       return portError("invalid", "review journal blob frames are missing");
     }
     const blobs = parseBlobBatch(batch.stdoutBytes, ids);
-    if (!blobs.ok) return blobs;
-
-    try {
-      for (const [index, entry] of entries.value.entries()) {
-        const text = blobs.value[index];
-        const row = parseIssueCandidateReviewRowV1(JSON.parse(text));
-        if (
-          !sameRepository(address.repository, row.binding.repository) ||
-          address.key !== await issueCandidateKey(row.binding) ||
-          row.requestId !== `issue-review:${address.key}` ||
-          entry.path !== `${address.directory}/${row.phase}.json` ||
-          text !== `${canonicalStringify(row)}\n` ||
-          rows.has(row.phase)
-        ) {
-          return portError(
-            "invalid",
-            "review journal row does not match its address",
-          );
-        }
-        rows.set(row.phase, row);
-      }
-    } catch {
-      return portError("invalid", "review journal row failed validation");
-    }
-    const invalid = await lineageError(rows);
-    return invalid === null ? portOk(rows) : portError("invalid", invalid);
+    return blobs.ok
+      ? parseIssueCandidateJournal(address, entries.value, blobs.value)
+      : blobs;
   }
 
   private async commit(

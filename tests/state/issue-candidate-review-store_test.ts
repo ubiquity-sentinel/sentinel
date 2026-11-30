@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
-import { asWorkItemId, type GitSha } from "../../src/contracts/brands.ts";
+import { asWorkItemId } from "../../src/contracts/brands.ts";
 import { canonicalStringifySha256 } from "../../src/contracts/canonical.ts";
 import {
   type IssueCandidateBoundV1,
+  type IssueCandidateDeadV2,
   type IssueCandidateIntentV1,
   issueCandidateKey,
   type IssueCandidateReadyV1,
   type IssueCandidateRunningV1,
+  nextIssueCandidateAttemptKey,
 } from "../../src/contracts/issue-candidate-review.ts";
 import type { RepositoryIdentityV1 } from "../../src/contracts/shared.ts";
+import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
+import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import type { ReviewResultV1 } from "../../src/github/review-result-contracts.ts";
-import { holdIssueCandidate } from "../../src/repair/issue-candidate-markers.ts";
+import {
+  clearIssueCandidateMode,
+  holdIssueCandidate,
+  markCandidateReviewAttempt,
+  REVIEW_FIRST_MIGRATED_REF,
+} from "../../src/repair/issue-candidate-markers.ts";
 import {
   candidateBranch,
   candidatePreservationRef,
@@ -21,8 +30,7 @@ import {
 } from "../../src/state/issue-candidate-review-store.ts";
 import { DenoGitRunner, type GitRunnerV1 } from "../../src/state/state-git.ts";
 import { GitStateStore } from "../../src/state/mod.ts";
-import { isEligible as priorEligible } from "../fixtures/review-first-prior-selection.ts";
-import { parseRepairStateSnapshotV1 as parsePriorSnapshot } from "../fixtures/runtime-1838df31/state-snapshots.ts";
+import { loadPriorRepairRuntime } from "../fixtures/review-first-prior-runtime/loader.ts";
 import { appliedHead, repairSnapshot } from "./git-state-fixtures.ts";
 import {
   gitRun,
@@ -32,7 +40,6 @@ import {
   reviewReceipt,
   SHA1,
   SHA2,
-  sha256Hex,
   SHA3,
   T0,
   testGitEnv,
@@ -134,6 +141,33 @@ async function reviewRows(repository: RepositoryIdentityV1 = REPO) {
   return { key, intent, running, ready, bound };
 }
 
+async function versionedRows() {
+  const rows = await reviewRows();
+  const attempt = {
+    key: rows.key,
+    previousKey: null,
+    latestStartAt: T0 + 100,
+    settleBy: T0 + 200,
+  };
+  const intent = { ...rows.intent, version: "v2" as const, attempt };
+  const running = { ...rows.running, version: intent.version, attempt };
+  const ready = { ...rows.ready, version: intent.version, attempt };
+  const bound = {
+    ...rows.bound,
+    version: intent.version,
+    attempt,
+    readyDigest: await canonicalStringifySha256(ready),
+  };
+  const dead: IssueCandidateDeadV2 = {
+    ...intent,
+    phase: "dead",
+    deadAt: attempt.settleBy,
+    runningDigest: await canonicalStringifySha256(running),
+    reason: "settle_deadline_expired",
+  };
+  return { key: rows.key, intent, running, ready, bound, dead };
+}
+
 interface Fixture {
   state: GitStateStore;
   candidate: GitIssueCandidateReviewStore;
@@ -141,7 +175,6 @@ interface Fixture {
   runner: GitRunnerV1;
   root: string;
   remoteUrl: string;
-  git(...args: string[]): Promise<string>;
   readSidecarHead(): Promise<string>;
 }
 
@@ -179,7 +212,6 @@ async function withFixture(use: (fixture: Fixture) => Promise<void>) {
       runner,
       root,
       remoteUrl,
-      git,
       readSidecarHead: () =>
         git("ls-remote", remoteUrl, ISSUE_CANDIDATE_REVIEW_REF),
     });
@@ -326,214 +358,470 @@ Deno.test("issue review running has one CAS winner and reconciles a lost push re
   });
 });
 
-const PRIOR_RUNTIME = "93978391c8ca0f299e23411d85466b8f79eb94fc";
-const PRIOR_REPAIR_STATE_REF = "refs/heads/sentinel-state/repair";
-
-/** Feed the raw Git rows to the frozen reader, independently of current decoding. */
-async function readFrozenRepairFixture(
-  { git, remoteUrl }: Fixture,
-  head: GitSha,
-) {
-  const gitState = (...args: string[]) => git("--git-dir", remoteUrl, ...args);
-  const manifest = JSON.parse(await gitState("show", `${head}:manifest.json`));
-  assert.deepEqual(Object.keys(manifest).sort(), [
-    "kind",
-    "sequence",
-    "stateHead",
-    "updatedAt",
-    "version",
-  ]);
-  assert.equal(manifest.kind, "repair_state_manifest");
-  const groups: Record<string, unknown[]> = {
-    incidents: [],
-    evidence: [],
-    work: [],
-    reservations: [],
-    reviews: [],
-    replays: [],
-    releaseRequests: [],
-    githubCooldowns: [],
-    attemptMemory: [],
-    lessons: [],
-  };
-  const tree = await gitState("ls-tree", "-r", head);
-  for (const line of tree.trim().split("\n")) {
-    const entry = /^100644 blob [a-f0-9]{40}\t(.+)$/.exec(line);
-    assert(entry, "prior repair tree contains a non-regular record");
-    const path = entry[1];
-    if (path === "manifest.json") continue;
-    const match = /^([a-zA-Z]+)\/[a-f0-9]{64}\.json$/.exec(path);
-    assert(match, `unexpected prior repair state path ${path}`);
-    (groups[match[1]] ??= []).push(
-      JSON.parse(await gitState("show", `${head}:${path}`)),
+Deno.test("issue review journal seals an expired running attempt and retains the terminal row", async () => {
+  await withFixture(async ({ candidate, makeStore }) => {
+    const { key, intent, running, ready, dead } = await versionedRows();
+    assert.deepEqual(await candidate.append(intent), {
+      ok: true,
+      value: "applied",
+    });
+    assert.deepEqual(await candidate.append(running), {
+      ok: true,
+      value: "applied",
+    });
+    const cold = makeStore();
+    const nextKey = await nextIssueCandidateAttemptKey(key);
+    const next: IssueCandidateIntentV1 = {
+      ...intent,
+      attempt: {
+        key: nextKey,
+        previousKey: key,
+        latestStartAt: T0 + 300,
+        settleBy: T0 + 400,
+      },
+      requestId: `issue-review:${nextKey}`,
+      round: intent.round + 1,
+      requestedAt: dead.deadAt,
+      reservationId: "c".repeat(64),
+    };
+    assert(!(await cold.append(next)).ok);
+    assert(!(await cold.append({ ...dead, deadAt: dead.deadAt - 1 })).ok);
+    assert(!(await cold.append({ ...dead, runningDigest: null })).ok);
+    assert.deepEqual(await cold.append(dead), { ok: true, value: "applied" });
+    assert.deepEqual(await candidate.read(REPO, key, "dead"), {
+      ok: true,
+      value: dead,
+    });
+    assert(!(await cold.append(ready)).ok);
+    assert(
+      !(await cold.append({
+        ...next,
+        binding: { ...next.binding, tree: SHA1 },
+      })).ok,
     );
-  }
-  return parsePriorSnapshot({
-    ...manifest,
-    ...groups,
-    kind: "repair_state_snapshot",
+    assert(!(await cold.append({ ...next, round: intent.round })).ok);
+    assert(
+      !(await cold.append({ ...next, reservationId: intent.reservationId })).ok,
+    );
+    assert.deepEqual(await cold.append(next), { ok: true, value: "applied" });
+    assert.deepEqual(await candidate.read(REPO, nextKey, "intent"), {
+      ok: true,
+      value: next,
+    });
+    assert.deepEqual(await candidate.read(REPO, key, "running"), {
+      ok: true,
+      value: running,
+    });
+    assert.deepEqual(await candidate.read(REPO, key, "ready"), {
+      ok: true,
+      value: null,
+    });
   });
-}
+});
 
-/** Exercise the unchanged prior controller whenever its Git object is local. */
-async function archivePriorRuntime({ root, runner, remoteUrl }: Fixture) {
-  const env = { GIT_NO_LAZY_FETCH: "1" };
-  const present = await runner.runGit(
-    ["cat-file", "-e", `${PRIOR_RUNTIME}^{commit}`],
-    { cwd: WORKSPACE, env },
-  );
-  if (!present.ok) return null;
-  const archive = await runner.runGit(
-    ["archive", "--format=tar", PRIOR_RUNTIME, "src"],
-    { cwd: WORKSPACE, env, rawOutput: true },
-  );
-  assert(archive.ok && archive.stdoutBytes);
-  const dir = `${root}/prior`;
-  const tarPath = `${root}/prior.tar`;
-  await Deno.mkdir(dir);
-  await Deno.writeFile(tarPath, archive.stdoutBytes);
-  const extracted = await new Deno.Command("tar", {
-    args: ["-xf", tarPath, "-C", dir],
-    clearEnv: true,
-    stdout: "null",
-    stderr: "piped",
-  }).output();
-  assert(extracted.success, new TextDecoder().decode(extracted.stderr));
-  const [{ GitStateStore: OldGitStateStore }, { isEligible }] = await Promise
-    .all([
-      import(`${dir}/src/state/mod.ts`) as Promise<
-        typeof import("../../src/state/mod.ts")
-      >,
-      import(`${dir}/src/repair/selection.ts`) as Promise<
-        typeof import("../../src/repair/selection.ts")
-      >,
-    ]);
-  return {
-    state: new OldGitStateStore({
-      remoteUrl,
-      scratchDir: `${root}/prior-repair`,
-      role: "repair",
-      runner,
-    }),
-    isEligible,
-  };
-}
+Deno.test("issue review journal can expire a saved intent whose native start was never armed", async () => {
+  await withFixture(async ({ candidate }) => {
+    const { intent, running, dead } = await versionedRows();
+    assert.deepEqual(await candidate.append(intent), {
+      ok: true,
+      value: "applied",
+    });
+    assert(!(await candidate.append(dead)).ok);
+    assert.deepEqual(await candidate.append({ ...dead, runningDigest: null }), {
+      ok: true,
+      value: "applied",
+    });
+    assert(!(await candidate.append(running)).ok);
+  });
+});
 
-Deno.test("prior repair state format and hold survive a separate review journal", async (t) => {
-  const priorSelector = await Deno.readTextFile(
-    new URL(
-      "../fixtures/review-first-prior-selection.ts",
-      import.meta.url,
-    ),
-  );
-  assert.equal(
-    await sha256Hex(
-      priorSelector.slice(priorSelector.indexOf("export function")),
-    ),
-    "fa9d56b7faa53cb79c9729f357baf1603a33a41bba73e0bd100ef9acea4fa496",
-  );
-  await withFixture(async (gitFixture) => {
-    const { candidate, state, readSidecarHead } = gitFixture;
-    const { key, intent, running, ready } = await reviewRows();
-    for (const row of [intent, running, ready]) {
+Deno.test("issue review journal CAS keeps a durable ready result ahead of a racing death claim", async () => {
+  await withFixture(async ({ candidate, makeStore, runner }) => {
+    const rows = await versionedRows();
+    for (const row of [rows.intent, rows.running]) {
       assert.deepEqual(await candidate.append(row), {
         ok: true,
         value: "applied",
       });
     }
-    const sidecarHead = await readSidecarHead();
-    assert(sidecarHead.length > 0);
-    const taskId = intent.binding.taskId;
-    const operationKey = `impl:${"f".repeat(64)}`;
+    const death = makeStore({
+      async runGit(args, opts) {
+        if (args[0] === "push") {
+          assert.deepEqual(await candidate.append(rows.ready), {
+            ok: true,
+            value: "applied",
+          });
+        }
+        return runner.runGit(args, opts);
+      },
+    });
+    assert.deepEqual(await death.append(rows.dead), {
+      ok: true,
+      value: "conflict",
+    });
+    assert.deepEqual(await candidate.read(REPO, rows.key, "ready"), {
+      ok: true,
+      value: rows.ready,
+    });
+    assert.deepEqual(await candidate.read(REPO, rows.key, "dead"), {
+      ok: true,
+      value: null,
+    });
+  });
+});
+
+Deno.test("issue review journal binds a V1 ready result to a replacement PR with one verified predecessor", async () => {
+  await withFixture(async ({ candidate, makeStore }) => {
+    const rows = await reviewRows();
+    for (const row of [rows.intent, rows.running, rows.ready, rows.bound]) {
+      assert.deepEqual(await candidate.append(row), {
+        ok: true,
+        value: "applied",
+      });
+    }
+    const replacement: IssueCandidateBoundV1 = {
+      ...rows.bound,
+      pullRequestNumber: rows.bound.pullRequestNumber + 1,
+      previousBindingDigest: await canonicalStringifySha256(rows.bound),
+      reviewId: rows.bound.reviewId + 1,
+      boundAt: rows.bound.boundAt + 1,
+    };
+    const cold = makeStore();
+    assert.deepEqual(await cold.append(replacement), {
+      ok: true,
+      value: "applied",
+    });
+    assert(
+      !(await cold.append({
+        ...replacement,
+        pullRequestNumber: replacement.pullRequestNumber + 1,
+        reviewId: replacement.reviewId + 1,
+      })).ok,
+      "one predecessor must not authorize two replacement bindings",
+    );
+    assert.deepEqual(await cold.readBindings(REPO, rows.key), {
+      ok: true,
+      value: [rows.bound, replacement],
+    });
+    assert.deepEqual(await cold.read(REPO, rows.key, "bound"), {
+      ok: true,
+      value: rows.bound,
+    });
+    assert.deepEqual(
+      await cold.read(REPO, rows.key, "bound", replacement.pullRequestNumber),
+      {
+        ok: true,
+        value: replacement,
+      },
+    );
+  });
+});
+
+Deno.test("pinned prior repair controller reads and writes every candidate journal stage offline", async (t) => {
+  await withFixture(async (fixture) => {
+    const { candidate, state, root, runner, remoteUrl, readSidecarHead } =
+      fixture;
+    const loaded = await loadPriorRepairRuntime(root, runner);
+    const prior = new loaded.GitStateStore({
+      remoteUrl,
+      scratchDir: `${root}/prior-repair`,
+      role: "repair",
+      runner,
+    });
+    const rows = await versionedRows();
+    const { binding, reservationId } = rows.intent;
+    const implementationId = "f".repeat(64);
+    const operationKey = `impl:${implementationId}`;
     const preserved = {
       operationKey,
-      base: intent.binding.base,
-      head: intent.binding.head,
-      ref: await candidatePreservationRef(REPO, taskId, operationKey),
+      base: binding.base,
+      head: binding.head,
+      ref: await candidatePreservationRef(REPO, binding.taskId, operationKey),
     };
-    const unheld = workRecord(taskId, {
-      source: { kind: "issue", id: "1", revision: SHA1 },
+    const unheld = workRecord(binding.taskId, {
+      source: {
+        kind: "issue",
+        id: String(binding.issueNumber),
+        revision: SHA1,
+      },
+      related: { incidentId: null, issueNumber: binding.issueNumber },
       target: {
-        base: preserved.base,
-        branch: candidateBranch(taskId),
+        base: binding.base,
+        branch: candidateBranch(binding.taskId),
         checkpoint: null,
-        head: preserved.head,
+        head: binding.head,
         pr: null,
         candidateState: { preserved, publishedHead: null },
       },
       counters: { attempts: 2, retries: 1, reviewRounds: 1 },
-      evidence: [{
-        kind: "review_receipt",
-        ref: "artifact:review-receipt/historical",
-      }],
     });
-    const held = holdIssueCandidate(unheld, T0 + 1000);
-    const charge = reservation(intent.reservationId, {
-      taskId,
-      head: preserved.head,
+    const claim = {
+      key: rows.key,
+      attemptKey: rows.key,
+      round: rows.intent.round,
+    };
+    const held = markCandidateReviewAttempt(unheld, claim, T0 + 1000);
+    assert(
+      held.evidence.some((item) =>
+        item.ref === "artifact:issue-review-first/v2/candidate"
+      ),
+    );
+    assert(
+      !held.evidence.some((item) =>
+        item.ref === "artifact:issue-review-first/v1/candidate"
+      ),
+    );
+    const charge = reservation(reservationId, {
+      taskId: held.id,
+      head: binding.head,
       purpose: "review_request",
-      attempt: intent.round,
+      attempt: rows.intent.round,
     });
     const historical = reviewReceipt("historical");
-    const fixture = repairSnapshot({
-      work: [held],
-      reservations: [charge],
-      reviews: [historical],
-    });
-    const head = appliedHead(await state.writeRepair(fixture, null));
-    const prior = await readFrozenRepairFixture(gitFixture, head);
-    assert.deepEqual(prior.work, [held]);
-    assert.deepEqual(prior.reservations, [charge]);
-    assert.deepEqual(prior.reviews, [historical]);
-    assert(!priorEligible(prior.work[0], prior, T0 + 86_400_000));
-    assert(priorEligible(unheld, prior, T0 + 86_400_000));
+    appliedHead(
+      await state.writeRepair(
+        repairSnapshot({
+          work: [held],
+          reservations: [charge],
+          reviews: [historical],
+        }),
+        null,
+      ),
+    );
 
-    const checkRewrite = async (writer: GitStateStore) => {
-      const read = await writer.readRepair();
+    const checkpoint = async (
+      mutate: (snapshot: RepairStateSnapshotV1) => RepairStateSnapshotV1,
+    ) => {
+      const read = await state.readRepair();
       assert(read.ok && read.value.status === "found");
-      const { snapshot, head: previous } = read.value;
-      assert.deepEqual(snapshot.work, [held]);
-      assert.deepEqual(snapshot.reservations, [charge]);
-      assert.deepEqual(snapshot.reviews, [historical]);
-      const nextHead = appliedHead(
-        await writer.writeRepair({
-          ...snapshot,
-          stateHead: previous,
+      const { head, snapshot } = read.value;
+      appliedHead(
+        await state.writeRepair({
+          ...mutate(snapshot),
+          stateHead: head,
           sequence: snapshot.sequence + 1,
           updatedAt: snapshot.updatedAt + 1000,
-        }, previous),
+        }, head),
       );
-      assert.equal(
-        (await gitFixture.git(
-          "ls-remote",
-          gitFixture.remoteUrl,
-          PRIOR_REPAIR_STATE_REF,
-        )).trim(),
-        `${nextHead}\t${PRIOR_REPAIR_STATE_REF}`,
-      );
-      const rewritten = await readFrozenRepairFixture(gitFixture, nextHead);
-      assert.deepEqual(rewritten.work, [held]);
-      assert.deepEqual(rewritten.reservations, [charge]);
-      assert.deepEqual(rewritten.reviews, [historical]);
-      assert.equal(await readSidecarHead(), sidecarHead);
-      assert.deepEqual(await candidate.read(REPO, key, "ready"), {
-        ok: true,
-        value: ready,
-      });
     };
-    await t.step("repair rewrite preserves the separate Git ref", async () => {
-      await checkRewrite(state);
-    });
-    const archived = await archivePriorRuntime(gitFixture);
-    if (archived !== null) {
-      await t.step(
-        `archived ${PRIOR_RUNTIME.slice(0, 12)} skips and rewrites held work`,
-        async () => {
-          assert(!archived.isEligible(held, prior, T0 + 86_400_000));
-          assert(archived.isEligible(unheld, prior, T0 + 86_400_000));
-          await checkRewrite(archived.state);
-        },
+    const priorRoundTrip = async (
+      expected: WorkRecordV1,
+      eligible: boolean,
+    ) => {
+      const ref = await readSidecarHead();
+      assert(ref.length > 0);
+      const current = await state.readRepair();
+      const old = await prior.readRepair();
+      assert(old.ok && old.value.status === "found");
+      assert.deepEqual(old, current);
+      const { head, snapshot } = old.value;
+      const row = snapshot.work.find(({ id }) => id === expected.id);
+      assert.deepEqual(row, expected);
+      assert.equal(
+        loaded.isEligible(expected, snapshot, T0 + 60_000),
+        eligible,
       );
+      const next = {
+        ...snapshot,
+        stateHead: head,
+        sequence: snapshot.sequence + 1,
+        updatedAt: snapshot.updatedAt + 1000,
+      };
+      appliedHead(await prior.writeRepair(next, head));
+      const fresh = await state.readRepair();
+      assert(fresh.ok && fresh.value.status === "found");
+      assert.deepEqual(fresh.value.snapshot, next);
+      assert.equal(await readSidecarHead(), ref);
+    };
+
+    for (const row of [rows.intent, rows.running, rows.ready]) {
+      await t.step(`old reader and writer during ${row.phase}`, async () => {
+        assert.deepEqual(await candidate.append(row), {
+          ok: true,
+          value: "applied",
+        });
+        await priorRoundTrip(held, false);
+        assert.deepEqual(await candidate.read(REPO, rows.key, row.phase), {
+          ok: true,
+          value: row,
+        });
+      });
     }
+    const published: WorkRecordV1 = {
+      ...held,
+      target: {
+        ...held.target,
+        pr: rows.bound.pullRequestNumber,
+        candidateState: { preserved, publishedHead: binding.head },
+      },
+    };
+    await t.step(
+      "old reader and writer after PR binding before the V1 receipt",
+      async () => {
+        assert.deepEqual(await candidate.append(rows.bound), {
+          ok: true,
+          value: "applied",
+        });
+        await checkpoint((snapshot) => ({ ...snapshot, work: [published] }));
+        await priorRoundTrip(published, false);
+      },
+    );
+    const delivery: WorkRecordV1 = {
+      ...clearIssueCandidateMode(published),
+      nextStep: "delivery",
+      wait: null,
+      counters: { ...held.counters, reviewRounds: rows.ready.round },
+    };
+    await t.step("old reader and writer after the V1 receipt", async () => {
+      const receipt = reviewReceipt("accepted", {
+        outcome: "completed",
+        observedReviewer: historical.expectedReviewer,
+        resultId: rows.ready.execution.resultId,
+        pullRequest: {
+          number: rows.bound.pullRequestNumber,
+          head: binding.head,
+          base: binding.base,
+        },
+        completedAt: T0 + 1800,
+        taskAcceptance: rows.ready.result.taskAcceptance,
+      });
+      await checkpoint((snapshot) => ({
+        ...snapshot,
+        work: [delivery],
+        reviews: [receipt, historical],
+        reservations: [{
+          ...charge,
+          outcome: "submitted",
+          settledAt: T0 + 1000,
+        }],
+      }));
+      await priorRoundTrip(delivery, true);
+    });
+
+    await t.step(
+      "old reader and writer with pending preservation",
+      async () => {
+        const id = asWorkItemId("issue-2");
+        const pending = holdIssueCandidate({
+          ...unheld,
+          id,
+          source: { ...unheld.source, id: "2" },
+          related: { ...unheld.related, issueNumber: 2 },
+          target: {
+            ...unheld.target,
+            branch: candidateBranch(id),
+            candidateState: { preserved: null, publishedHead: null },
+          },
+          intent: {
+            kind: "candidate_preservation",
+            key: operationKey,
+            startedAt: T0 + 1000,
+            branch: await candidatePreservationRef(REPO, id, operationKey),
+            expectedHead: binding.head,
+            observedBase: binding.base,
+            pr: null,
+            requestId: implementationId,
+            resultId: null,
+          },
+        }, T0 + 1000);
+        await checkpoint((snapshot) => ({
+          ...snapshot,
+          work: [...snapshot.work, pending],
+          reservations: [
+            ...snapshot.reservations,
+            reservation(implementationId, {
+              taskId: pending.id,
+              head: binding.base,
+              attempt: pending.counters.attempts,
+              outcome: "submitted",
+              settledAt: T0 + 1000,
+            }),
+          ],
+        }));
+        await priorRoundTrip(pending, false);
+      },
+    );
+    await t.step("old reader and writer with a migrated CI wait", async () => {
+      const id = asWorkItemId("issue-3");
+      const migrated: WorkRecordV1 = {
+        ...unheld,
+        id,
+        source: { ...unheld.source, id: "3" },
+        related: { ...unheld.related, issueNumber: 3 },
+        target: { ...unheld.target, pr: 30, branch: candidateBranch(id) },
+        evidence: [{ kind: "review_receipt", ref: REVIEW_FIRST_MIGRATED_REF }],
+        wait: { reason: "ci_pending", since: T0 + 1000, until: T0 + 2000 },
+      };
+      await checkpoint((snapshot) => ({
+        ...snapshot,
+        work: [...snapshot.work, migrated],
+      }));
+      await priorRoundTrip(migrated, true);
+    });
+    await t.step(
+      "old reader and writer with a charged dead attempt",
+      async () => {
+        const id = asWorkItemId("issue-4");
+        const nextBinding = { ...binding, taskId: id, issueNumber: 4 };
+        const key = await issueCandidateKey(nextBinding);
+        const deadIntent: IssueCandidateIntentV1 = {
+          ...rows.intent,
+          binding: nextBinding,
+          attempt: { ...rows.intent.attempt, key },
+          requestId: `issue-review:${key}`,
+          reservationId: "e".repeat(64),
+        };
+        const dead: IssueCandidateDeadV2 = {
+          ...deadIntent,
+          phase: "dead",
+          deadAt: rows.dead.deadAt,
+          runningDigest: null,
+          reason: "settle_deadline_expired",
+        };
+        for (const row of [deadIntent, dead]) {
+          assert.deepEqual(await candidate.append(row), {
+            ok: true,
+            value: "applied",
+          });
+        }
+        const deadClaim = { key, attemptKey: key, round: rows.intent.round };
+        const failed = markCandidateReviewAttempt(
+          {
+            ...unheld,
+            id,
+            source: { ...unheld.source, id: "4" },
+            related: { ...unheld.related, issueNumber: 4 },
+            target: { ...unheld.target, branch: candidateBranch(id) },
+            counters: { ...held.counters, reviewRounds: rows.intent.round },
+          },
+          deadClaim,
+          T0 + 1000,
+        );
+        await checkpoint((snapshot) => ({
+          ...snapshot,
+          work: [...snapshot.work, failed],
+          reservations: [
+            ...snapshot.reservations,
+            reservation(deadIntent.reservationId, {
+              taskId: id,
+              head: binding.head,
+              purpose: "review_request",
+              attempt: deadIntent.round,
+              outcome: "ambiguous",
+              settledAt: T0 + 1000,
+            }),
+          ],
+        }));
+        await priorRoundTrip(failed, false);
+        assert.deepEqual(await candidate.read(REPO, key, "dead"), {
+          ok: true,
+          value: dead,
+        });
+        assert.deepEqual(await candidate.read(REPO, rows.key, "bound"), {
+          ok: true,
+          value: rows.bound,
+        });
+      },
+    );
   });
 });
