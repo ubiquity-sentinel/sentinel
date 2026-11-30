@@ -1,5 +1,6 @@
 import { canonicalStringify } from "../contracts/canonical.ts";
 import {
+  issueCandidateAttemptKey,
   type IssueCandidateBindingV1,
   issueCandidateKey,
   type IssueCandidatePhaseV1,
@@ -7,9 +8,11 @@ import {
   type IssueCandidateReviewPortV1,
   type IssueCandidateReviewRowV1,
   type IssueCandidateReviewStoreV1,
+  nextIssueCandidateAttemptKey,
   parseIssueCandidateReviewRowV1,
 } from "../contracts/issue-candidate-review.ts";
 import type { ReviewTaskStatementV1 } from "../contracts/review-task-acceptance.ts";
+import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { reviewResultDigest } from "../github/review-result-parser.ts";
 import { candidatePreservationRef } from "./keys.ts";
@@ -25,6 +28,8 @@ import { decideReviewDisposition } from "./review-disposition.ts";
 export interface CandidateReviewInput {
   binding: IssueCandidateBindingV1;
   key: string;
+  attemptKey: string;
+  previousKey: string | null;
   task: ReviewTaskStatementV1;
   store: IssueCandidateReviewStoreV1;
   port: IssueCandidateReviewPortV1;
@@ -102,19 +107,71 @@ export async function readCandidateReviewInput(
     tree: tree.value,
     controllerRevision: deps.controllerSha,
   };
-  return { binding, task, key: await issueCandidateKey(binding), store, port };
+  const key = await issueCandidateKey(binding);
+  let attemptKey = key;
+  let previousKey: string | null = null;
+  // A durable terminal attempt is the only route to its immutable successor.
+  // The deadline bounds the traversal without limiting review rounds.
+  while (deps.clock.now() < context.bounds.runDeadline) {
+    const dead = await readCandidateAttemptPhase(
+      store,
+      binding.repository,
+      key,
+      attemptKey,
+      "dead",
+    );
+    if (dead === null) {
+      return { binding, task, key, attemptKey, previousKey, store, port };
+    }
+    if (dead.kind !== "issue_candidate_review") return dead;
+    if (dead.attempt?.previousKey !== previousKey) {
+      return candidateReviewDeferred(
+        "candidate review terminal lineage mismatch",
+      );
+    }
+    previousKey = attemptKey;
+    attemptKey = await nextIssueCandidateAttemptKey(attemptKey);
+  }
+  return {
+    kind: "margin",
+    detail: "candidate review lineage crossed run deadline",
+  };
 }
 
 export async function readCandidateReviewPhase<P extends IssueCandidatePhaseV1>(
   input: CandidateReviewInput,
   phase: P,
+  pullRequestNumber?: number,
 ): Promise<
   Extract<IssueCandidateReviewRowV1, { phase: P }> | null | StepResultV1
 > {
-  const read = await input.store.read(
+  return await readCandidateAttemptPhase(
+    input.store,
     input.binding.repository,
     input.key,
+    input.attemptKey,
     phase,
+    pullRequestNumber,
+  );
+}
+
+export async function readCandidateAttemptPhase<
+  P extends IssueCandidatePhaseV1,
+>(
+  store: IssueCandidateReviewStoreV1,
+  repository: RepositoryIdentityV1,
+  tupleKey: string,
+  attemptKey: string,
+  phase: P,
+  pullRequestNumber?: number,
+): Promise<
+  Extract<IssueCandidateReviewRowV1, { phase: P }> | null | StepResultV1
+> {
+  const read = await store.read(
+    repository,
+    attemptKey,
+    phase,
+    pullRequestNumber,
   );
   if (!read.ok) {
     return candidateReviewDeferred("candidate review journal unavailable");
@@ -130,8 +187,11 @@ export async function readCandidateReviewPhase<P extends IssueCandidatePhaseV1>(
     };
   }
   if (
-    row.phase !== phase || row.requestId !== `issue-review:${input.key}` ||
-    canonicalStringify(row.binding) !== canonicalStringify(input.binding)
+    row.phase !== phase || row.requestId !== `issue-review:${attemptKey}` ||
+    await issueCandidateAttemptKey(row) !== attemptKey ||
+    await issueCandidateKey(row.binding) !== tupleKey ||
+    canonicalStringify(row.binding.repository) !==
+      canonicalStringify(repository)
   ) {
     return {
       kind: "state_error",

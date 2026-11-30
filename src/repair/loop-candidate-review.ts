@@ -1,22 +1,27 @@
 import { deriveReservationId } from "../budget/budget-rolling.ts";
-import type { BudgetReservationV1 } from "../contracts/budget-reservation.ts";
-import {
-  canonicalStringify,
-  canonicalStringifySha256,
-} from "../contracts/canonical.ts";
+import { canonicalStringifySha256 } from "../contracts/canonical.ts";
 import type {
   IssueCandidateIntentV1,
   IssueCandidateReadyV1,
   IssueCandidateRunningV1,
 } from "../contracts/issue-candidate-review.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
-import {
-  allReservationsV1,
-  findReservationV1,
-} from "../contracts/state-snapshots.ts";
+import { allReservationsV1 } from "../contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { findingMessage } from "../github/review-result-parser.ts";
 import { acceptanceFindingMessage } from "./acceptance-correction.ts";
+import {
+  countCandidateRound,
+  matchesReservation,
+  reservationRequest,
+  sameWork,
+  settleCandidateAttempt,
+} from "./candidate-review-attempt.ts";
+import {
+  reconcileCandidateAttempt,
+  reconcileOutgoingCandidateAttempt,
+} from "./candidate-review-attempt-recovery.ts";
+import { routeCandidateToBaseSatisfaction } from "./candidate-base-satisfaction.ts";
 import {
   candidateCorrectionAnchor,
   candidateReviewAttempt,
@@ -24,7 +29,7 @@ import {
   markCandidateCorrection,
   markCandidateReviewAttempt,
 } from "./issue-candidate-markers.ts";
-import { settleReviewCharge } from "./loop-accounting.ts";
+import { reconcileIssueCandidateHold } from "./loop-candidate-hold.ts";
 import {
   checkGithubCooldown,
   OPERATION_MARGIN_MS,
@@ -96,90 +101,6 @@ export function candidateCorrectionFindings(
   return boundedCorrectionFindings([findings]);
 }
 
-function reservationRequest(intent: IssueCandidateIntentV1) {
-  const { repository, taskId, head } = intent.binding;
-  return {
-    repository,
-    taskId,
-    head,
-    attempt: intent.round,
-    purpose: "review_request" as const,
-  };
-}
-
-function matchesReservation(
-  charge: BudgetReservationV1 | undefined,
-  intent: IssueCandidateIntentV1,
-): charge is BudgetReservationV1 {
-  const request = reservationRequest(intent);
-  return charge !== undefined &&
-    charge.id === intent.reservationId &&
-    sameRepositoryIdentity(charge.repository, request.repository) &&
-    charge.taskId === request.taskId && charge.head === request.head &&
-    charge.attempt === request.attempt && charge.purpose === request.purpose &&
-    charge.outcome !== "confirmed_not_submitted";
-}
-
-function sameWork(context: LoopContextV1, record: WorkRecordV1): boolean {
-  const current = context.snapshot.work.find((work) => work.id === record.id);
-  return current !== undefined &&
-    canonicalStringify(current) === canonicalStringify(record);
-}
-
-function countCandidateRound(
-  record: WorkRecordV1,
-  round: number,
-  now: number,
-): WorkRecordV1 {
-  return record.counters.reviewRounds >= round ? record : {
-    ...record,
-    updatedAt: now,
-    counters: { ...record.counters, reviewRounds: round },
-  };
-}
-
-async function settleCandidateAttempt(
-  deps: RepairCycleDepsV1,
-  context: LoopContextV1,
-  record: WorkRecordV1,
-  attempt: Omit<IssueCandidateIntentV1, "phase">,
-  outcome: "submitted" | "ambiguous",
-): Promise<LoopContextV1 | StepResultV1> {
-  const intent: IssueCandidateIntentV1 = { ...attempt, phase: "intent" };
-  const current = await loadSnapshot(deps, context.bounds);
-  if (current === null) {
-    return {
-      kind: "state_error",
-      detail: "candidate review accounting unavailable",
-    };
-  }
-  if (!sameWork(current, record)) {
-    return candidateReviewDeferred("candidate review work record changed");
-  }
-  const charge = findReservationV1(current.snapshot, intent.reservationId);
-  if (!matchesReservation(charge, intent)) {
-    return {
-      kind: "state_error",
-      detail: "candidate review reservation mismatch",
-    };
-  }
-  if (
-    charge.outcome === "reserved" ||
-    (outcome === "submitted" && charge.outcome === "ambiguous")
-  ) {
-    const settled = await settleReviewCharge(deps, current, charge.id, outcome);
-    if (settled.kind !== "progress") return settled;
-    const fresh = await loadSnapshot(deps, context.bounds);
-    if (fresh === null || !sameWork(fresh, record)) {
-      return candidateReviewDeferred(
-        "candidate review work changed during settlement",
-      );
-    }
-    return fresh;
-  }
-  return current;
-}
-
 async function finishCandidateReview(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
@@ -224,6 +145,7 @@ async function finishCandidateReview(
         settled,
         markCandidateCorrection(counted, {
           key: input.key,
+          attemptKey: input.attemptKey,
           head: input.binding.head,
           base: input.binding.base,
           feedbackDigest,
@@ -232,6 +154,12 @@ async function finishCandidateReview(
       );
     }
     return candidateReviewDeferred("candidate review requires correction");
+  }
+  if (disposition.kind === "already_satisfied") {
+    if (counted !== record) {
+      return persistWork(deps, settled, counted, settled.head ?? undefined);
+    }
+    return routeCandidateToBaseSatisfaction(deps, settled, record, ready);
   }
   if (disposition.kind !== "accept") {
     // A sealed result with no accepting task verdict cannot establish a
@@ -262,37 +190,16 @@ async function recoverCandidateAttempt(
   input: CandidateReviewInput,
   running: IssueCandidateRunningV1,
 ): Promise<StepResultV1> {
-  if (input.port.owns?.(running.requestId)) {
-    return candidateReviewDeferred(
-      "candidate native review is still owned by this run",
-    );
-  }
-  const deadline = context.bounds.runDeadline - OPERATION_MARGIN_MS;
-  if (input.port.recover !== undefined && deps.clock.now() < deadline) {
-    // A prior owner may have finished and retained bytes after losing the
-    // durable ready acknowledgement. Recovery has no native start authority.
-    await input.port.recover({ running, deadline }).catch(() => undefined);
-    const ready = await readCandidateReviewPhase(input, "ready");
-    if (ready !== null) {
-      return ready.kind !== "issue_candidate_review"
-        ? ready
-        : finishCandidateReview(deps, context, record, config, input, ready);
-    }
-  }
-  const settled = await settleCandidateAttempt(
+  const reconciled = await reconcileCandidateAttempt(
     deps,
     context,
     record,
+    input,
     running,
-    "ambiguous",
   );
-  if ("kind" in settled) return settled;
-  const counted = countCandidateRound(record, running.round, deps.clock.now());
-  return counted !== record
-    ? persistWork(deps, settled, counted, settled.head ?? undefined)
-    : candidateReviewDeferred(
-      "candidate native review awaits a durable verdict",
-    );
+  return reconciled.kind === "issue_candidate_review"
+    ? finishCandidateReview(deps, context, record, config, input, reconciled)
+    : reconciled;
 }
 
 async function prepareReviewIntent(
@@ -301,9 +208,11 @@ async function prepareReviewIntent(
   record: WorkRecordV1,
   input: CandidateReviewInput,
   existing: IssueCandidateIntentV1 | null,
+  latestStartAt: number,
+  settleBy: number,
 ): Promise<IssueCandidateIntentV1 | StepResultV1> {
   const cursor = candidateReviewAttempt(record);
-  if (cursor?.key !== input.key) {
+  if (cursor?.key !== input.key || cursor.attemptKey !== input.attemptKey) {
     const prior = allReservationsV1(context.snapshot).filter((charge) =>
       charge.taskId === record.id && charge.purpose === "review_request" &&
       sameRepositoryIdentity(charge.repository, record.repository)
@@ -313,7 +222,10 @@ async function prepareReviewIntent(
           cursor?.highestRound ?? 0,
           ...prior.map((charge) => charge.attempt),
         ) + 1;
-    if (!Number.isSafeInteger(round) || context.head === null) {
+    if (!Number.isSafeInteger(round)) {
+      return candidateReviewDeferred("candidate review ordinal unavailable");
+    }
+    if (context.head === null) {
       return {
         kind: "state_error",
         detail: "candidate review ordinal unavailable",
@@ -326,7 +238,7 @@ async function prepareReviewIntent(
       context,
       markCandidateReviewAttempt(
         record,
-        { key: input.key, round },
+        { key: input.key, attemptKey: input.attemptKey, round },
         deps.clock.now(),
       ),
       context.head,
@@ -338,7 +250,7 @@ async function prepareReviewIntent(
       : { kind: "state_error", detail: "candidate review ordinal mismatch" };
   }
   const draft: IssueCandidateIntentV1 = {
-    version: "v1",
+    version: "v2",
     kind: "issue_candidate_review",
     phase: "intent",
     binding: input.binding,
@@ -349,9 +261,15 @@ async function prepareReviewIntent(
       attempt: cursor.round,
       purpose: "review_request",
     }),
-    requestId: `issue-review:${input.key}`,
+    requestId: `issue-review:${input.attemptKey}`,
     round: cursor.round,
     requestedAt: deps.clock.now(),
+    attempt: {
+      key: input.attemptKey,
+      previousKey: input.previousKey,
+      latestStartAt,
+      settleBy,
+    },
   };
   const written = await input.store.append(draft);
   return written.ok &&
@@ -368,10 +286,7 @@ export async function advanceCandidateReview(
   config: RepositoryConfigV1,
 ): Promise<StepResultV1> {
   if (!isIssueCandidateHeld(record)) {
-    return {
-      kind: "state_error",
-      detail: "candidate review rollback hold missing",
-    };
+    return reconcileIssueCandidateHold(deps, context, record);
   }
   const queue = await guardQueueOperation(deps, context, record, "resume");
   if (queue !== null) return queue;
@@ -394,6 +309,13 @@ export async function advanceCandidateReview(
 
   const input = await readCandidateReviewInput(deps, context, record);
   if ("kind" in input) return input;
+  const outgoing = await reconcileOutgoingCandidateAttempt(
+    deps,
+    context,
+    record,
+    input,
+  );
+  if (outgoing !== null) return outgoing;
   const ready = await readCandidateReviewPhase(input, "ready");
   if (ready !== null) {
     return ready.kind !== "issue_candidate_review"
@@ -406,18 +328,50 @@ export async function advanceCandidateReview(
       ? running
       : recoverCandidateAttempt(deps, context, record, config, input, running);
   }
-  const latestStartAt = Math.min(
-    context.bounds.modelCutoff,
-    context.bounds.runDeadline - OPERATION_MARGIN_MS - REVIEW_BOUND_MS,
-  );
-  if (deps.clock.now() >= latestStartAt) {
-    return candidateReviewDeferred(
-      "candidate review cannot fit the remaining run bounds",
-    );
-  }
   const existing = await readCandidateReviewPhase(input, "intent");
   if (existing !== null && existing.kind !== "issue_candidate_review") {
     return existing;
+  }
+  if (existing !== null) {
+    if (existing.attempt === undefined) {
+      return candidateReviewDeferred(
+        "legacy candidate review intent has no recorded settle deadline",
+      );
+    }
+    if (deps.clock.now() >= existing.attempt.settleBy) {
+      const reconciled = await reconcileCandidateAttempt(
+        deps,
+        context,
+        record,
+        input,
+        existing,
+      );
+      return reconciled.kind === "issue_candidate_review"
+        ? finishCandidateReview(
+          deps,
+          context,
+          record,
+          config,
+          input,
+          reconciled,
+        )
+        : reconciled;
+    }
+  }
+  const runLatestStartAt = Math.min(
+    context.bounds.modelCutoff,
+    context.bounds.runDeadline - OPERATION_MARGIN_MS - REVIEW_BOUND_MS,
+  );
+  const latestStartAt = existing?.attempt?.latestStartAt ?? runLatestStartAt;
+  const settleBy = existing?.attempt?.settleBy ??
+    latestStartAt + REVIEW_BOUND_MS;
+  if (
+    deps.clock.now() >= Math.min(runLatestStartAt, latestStartAt) ||
+    settleBy > context.bounds.runDeadline - OPERATION_MARGIN_MS
+  ) {
+    return candidateReviewDeferred(
+      "candidate review cannot fit the remaining run bounds",
+    );
   }
   const intent = await prepareReviewIntent(
     deps,
@@ -425,6 +379,8 @@ export async function advanceCandidateReview(
     record,
     input,
     existing,
+    latestStartAt,
+    settleBy,
   );
   if (intent.kind !== "issue_candidate_review") return intent;
   const restored = await input.port.restore(record);
@@ -484,7 +440,7 @@ export async function advanceCandidateReview(
     intent,
     task: input.task,
     latestStartAt,
-    settleBy: latestStartAt + REVIEW_BOUND_MS,
+    settleBy,
   };
   if (input.port.submit) {
     const queued = await input.port.submit(request);

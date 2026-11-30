@@ -1,4 +1,8 @@
 import {
+  candidateChargeNeedsReconciliation,
+  reconcilePendingCandidateCharge,
+} from "./candidate-review-attempt-recovery.ts";
+import {
   migrateReviewFirstRecord,
   needsReviewFirstMigration,
 } from "./loop-review-first-migration.ts";
@@ -142,6 +146,8 @@ async function* advanceSerialPass(
   };
   const baseReviewAttempted = new Set<string>();
   const migrationAttempted = new Set<string>();
+  const reconciledCharges = new Set<string>();
+  const migrationFallthrough = new Set<string>();
 
   // One run-local attempt per task and legacy-loss phase: a phase is never
   // proved twice in the same run, even after a state reload.
@@ -259,6 +265,34 @@ async function* advanceSerialPass(
       return { status: "step_limit", steps: tracking.steps };
     }
 
+    // A terminal or reopened work row no longer visits its original native
+    // review step. Settle only its exact outstanding review charge here.
+    if (!bootstrap && deps.state.issueCandidateReviews) {
+      const pending = context.snapshot.work.find((row) =>
+        !reconciledCharges.has(row.id) &&
+        !options.excludeRecords?.has(row.id) &&
+        deps.configs.some((c) =>
+          c.repository.owner === row.repository.owner &&
+          c.repository.name === row.repository.name &&
+          c.repository.installationId === row.repository.installationId
+        ) &&
+        candidateChargeNeedsReconciliation(context.snapshot, row)
+      );
+      if (pending) {
+        reconciledCharges.add(pending.id);
+        const result = await reconcilePendingCandidateCharge(
+          deps,
+          context,
+          pending,
+        );
+        if (result?.kind === "progress") {
+          didWork = true;
+          tracking.steps++;
+          receiveWake(yield { kind: "progress" });
+        }
+        continue;
+      }
+    }
     const takeover = await reconcileExistingPrs(
       deps,
       context,
@@ -299,8 +333,11 @@ async function* advanceSerialPass(
           didWork = true;
           tracking.steps++;
           receiveWake(yield { kind: "progress" });
-        } else {
+        } else if (migrated?.kind === "deferred") {
           deferred.add(row.id);
+          orphanAttempted.add(row.id);
+        } else if (migrated === null) {
+          migrationFallthrough.add(row.id);
         }
         continue;
       }
@@ -351,6 +388,7 @@ async function* advanceSerialPass(
       deps,
       context,
       orphanAttempted,
+      migrationFallthrough,
     );
     if (orphan !== null) {
       if (orphan.kind === "state_error") {

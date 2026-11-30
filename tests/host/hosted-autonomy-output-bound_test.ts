@@ -1331,14 +1331,16 @@ for (const [name, midPass, next, nextDispositions] of MID_PASS) {
  * one that can never reach an output-bound cell's charge: the consumer's
  * own (it refuses this receipt), the serial work step (never with external
  * implementations), the review settlements (review charges only, including
- * three exact-base review admission settlements and the owner-successor
+ * the exact-base review admissions and the owner-successor
  * review, whose newly reserved review_request charges cannot alias this
  * implementation/retry charge, plus the human-merge settlement of an
  * outstanding review admission, whose review_request charge likewise cannot).
- * In-flight candidate review recovery and completed rejected verdicts also
- * re-read the exact reservation and require purpose review_request before
- * settling. The companion candidate settlement test challenges both paths
- * with otherwise matching implementation and retry reservations.
+ * Completed and retired candidate attempts re-read the exact reservation and
+ * require purpose review_request before settlement. The companion test
+ * challenges both paths with otherwise matching matrix reservations.
+ * Checkout-busy refunds use the newly admitted review reservation and the
+ * in-process refusal issued before any native start. An ambiguous error does
+ * not carry that proof.
  *
  * The remaining callers are the historical quarantine (dedicated charges,
  * never requested here),
@@ -1355,17 +1357,17 @@ const AUDITED_SETTLERS = {
   "src/host/matrix-quarantine-state.ts": 1,
   "src/host/matrix-uncertainty-maintenance.ts": 1,
   "src/host/owner-successor-acceptance.ts": 1,
+  "src/repair/candidate-review-attempt.ts": 1,
   "src/repair/conflict-lost-cell.ts": 1,
   "src/repair/human-merge.ts": 1,
   "src/repair/loop-accounting.ts": 2,
-  "src/repair/loop-base-satisfaction.ts": 3,
-  "src/repair/loop-candidate-review.ts": 1,
+  "src/repair/loop-base-satisfaction.ts": 4,
   "src/repair/loop-conflict-resolution.ts": 1,
   "src/repair/loop-implementation-result.ts": 5,
   "src/repair/loop-implementation.ts": 2,
   "src/repair/loop-publication.ts": 1,
   "src/repair/loop-review-recovery.ts": 1,
-  "src/repair/loop-review-request.ts": 5,
+  "src/repair/loop-review-request.ts": 4,
   "src/repair/loop-work.ts": 2,
 };
 
