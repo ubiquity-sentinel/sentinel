@@ -367,3 +367,59 @@ Deno.test("private gate billing finalization passes one remaining deadline to sn
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("the private cycle reports accepted enrollment without exposing target identity", async () => {
+  const path = await Deno.makeTempFile({ dir: "." });
+  const messages: string[] = [];
+  const originalLog = console.log;
+  try {
+    console.log = (message) => messages.push(String(message));
+    const target = {
+      target: { fullName: "example-org/example-product", id: 17 },
+      gate: { fullName: `${profile.selfTokenOwner}/example-gate`, id: 19 },
+      workflowPath: ".github/workflows/ci.yml",
+      workflowBlob: SHA1,
+      event: "workflow_dispatch",
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    };
+    for (
+      const raw of [
+        undefined,
+        "",
+        JSON.stringify({ version: 1, targets: [] }),
+        JSON.stringify({ version: 1, targets: [target] }),
+      ]
+    ) {
+      await Deno.writeTextFile(path, "");
+      messages.length = 0;
+      await emitHostedPrivateGateMinutes({
+        profile,
+        clock: { now: () => T0 },
+        stepSummaryPath: path,
+        env: (name) =>
+          name === PRIVATE_GATE_ENROLLMENT_VARIABLE ? raw : undefined,
+        gateStore: {
+          scratchDir: "unused",
+          remoteUrl: "unused",
+          runner: { runGit: forbidden },
+        },
+      });
+      const summary = await Deno.readTextFile(path);
+      if (raw) {
+        const count = JSON.parse(raw).targets.length;
+        const accepted =
+          `Private gate enrollment document accepted (targets=${count}).`;
+        assert(summary.split("\n").includes(accepted), summary);
+        assert.deepEqual(messages, [accepted]);
+      } else {
+        assert.equal(summary, "");
+        assert.deepEqual(messages, []);
+      }
+      assert.doesNotMatch(summary, /example-product|example-gate/);
+    }
+  } finally {
+    console.log = originalLog;
+    await Deno.remove(path);
+  }
+});

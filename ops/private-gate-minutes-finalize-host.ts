@@ -35,9 +35,11 @@ export async function emitHostedPrivateGateMinutes(input: {
   if (!input.profile.privateGate || !input.stepSummaryPath) {
     return;
   }
+  const raw = input.env(PRIVATE_GATE_ENROLLMENT_VARIABLE);
+  if (!raw) return;
   const { enrollments, documentFault } = readPrivateGateEnrollmentV1(
     input.profile,
-    input.env(PRIVATE_GATE_ENROLLMENT_VARIABLE),
+    raw,
   );
   if (documentFault) {
     await Deno.writeTextFile(
@@ -47,6 +49,12 @@ export async function emitHostedPrivateGateMinutes(input: {
     );
     return;
   }
+  const accepted =
+    `Private gate enrollment document accepted (targets=${enrollments.length}).`;
+  await Deno.writeTextFile(input.stepSummaryPath, `\n${accepted}\n`, {
+    append: true,
+  });
+  console.log(accepted);
   if (enrollments.length === 0) return;
   const deadline = input.clock.now() + FINALIZE_METRICS_BUDGET_MS;
   const runner = privateGateDeadlineRunner(
