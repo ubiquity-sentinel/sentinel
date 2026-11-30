@@ -24,6 +24,7 @@ import { completedReceipt, deliveryRecord } from "./loop-review-fixtures.ts";
 import { exactOpenPr, positiveLifecycle } from "./loop-candidate-fixtures.ts";
 import { REPO_2 } from "../budget/helpers.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
+import { chargedReviews, reviewFirstRig } from "./review-first-rig.ts";
 import { check, ciFirstRig, taskRecord } from "./ci-first-rig.ts";
 import type { SuitedCheckV1 } from "./helpers.ts";
 
@@ -738,6 +739,85 @@ Deno.test("a failed merge reconcile read emits one closed delivery event and kee
       errorKind: "rate_limited",
       detailCode: null,
     });
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("review first: a lost App COMMENT readback resumes the same exact verdict without a charge", async () => {
+  const rig = await reviewFirstRig("review-first-comment-readback");
+  try {
+    rig.setCommentReads(false);
+    await rig.runPass();
+    assert.equal(rig.starts.length, 1);
+    const before = await rig.snapshot();
+    assert.equal(chargedReviews(before).length, 1);
+    assert.equal(rig.comments.size, 1);
+    assert.equal(rig.github.candidatePullRequests.size, 1);
+    assert.equal(before.reviews.length, 0);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(rig.events.includes(`comment-read:${rig.head}`), false);
+
+    rig.setCommentReads(true);
+    await rig.elapsed();
+    const after = await rig.snapshot();
+    assert.equal(rig.starts.length, 1);
+    assert.deepEqual(after.reservations, before.reservations);
+    assert.equal(rig.comments.size, 1);
+    assert.equal(rig.github.candidatePullRequests.size, 1);
+    const receipt = after.reviews[0];
+    assert.equal(
+      receipt.pullRequest.number,
+      [...rig.github.candidatePullRequests.keys()][0],
+    );
+    assert.equal(receipt.pullRequest.head, rig.head);
+    assert.equal(receipt.pullRequest.base, rig.base);
+    assert.equal(receipt.taskAcceptance?.taskDigest, rig.taskDigest);
+    assert.equal(
+      receipt.resultId,
+      [...rig.comments.values()][0].resultId,
+    );
+    assert.ok(rig.events.includes(`comment-read:${rig.head}`));
+    const bound = await rig.boundRow(rig.starts[0].binding);
+    assert.ok(bound.ok && bound.value?.phase === "bound");
+    assert.equal(bound.value.pullRequestNumber, receipt.pullRequest.number);
+    assert.equal(bound.value.reviewId, [...rig.comments.keys()][0]);
+    assert.equal(rig.github.reviewRequestIdentities.length, 0);
+    assert.equal(rig.github.calls.includes("merge"), false);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("review first: native completion without task acceptance cannot publish its head", async () => {
+  const rig = await reviewFirstRig("review-first-missing-acceptance", {
+    verdict: "missing",
+  });
+  try {
+    await rig.runPass();
+    assert.equal(rig.starts[0].binding.head, rig.head);
+    const ready = await rig.readyRow(rig.starts[0].binding);
+    assert.ok(ready.ok);
+    if (ready.value !== null) {
+      assert.ok(ready.value.phase === "ready");
+      assert.equal(ready.value.result.taskAcceptance, null);
+    }
+    const before = await rig.snapshot();
+    await rig.elapsed();
+    assert.equal(rig.starts.length, 1);
+    assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+    const bound = await rig.boundRow(rig.starts[0].binding);
+    assert.ok(bound.ok && bound.value === null);
+    assert.ok(rig.github.pushes.every((push) => push.sha !== rig.head));
+    assert.ok(
+      [...rig.github.candidatePullRequests.values()].every((pr) =>
+        pr.head !== rig.head
+      ),
+    );
+    assert.ok(
+      [...rig.comments.values()].every((comment) => comment.head !== rig.head),
+    );
+    assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();
   }
