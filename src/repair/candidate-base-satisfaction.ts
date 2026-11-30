@@ -81,16 +81,16 @@ async function noCurrentCandidatePull(
   return await branchCarries(deps, branch, publishedHead);
 }
 
-async function ownsOpenCandidatePredecessor(
+async function ownsOpenCandidatePull(
   deps: RepairCycleDepsV1,
   record: WorkRecordV1,
 ): Promise<boolean> {
-  const { pr, branch, head, candidateState } = record.target;
+  const { pr, branch, candidateState } = record.target;
   const published = candidateState?.publishedHead;
   const config = configFor(deps, record.repository);
   if (
     config === null || pr === null || branch !== candidateBranch(record.id) ||
-    published == null || published === head
+    published == null
   ) return false;
   const read = await deps.github.readPullRequest(pr);
   const pull = read.ok ? read.value : null;
@@ -151,9 +151,7 @@ async function beginCandidateBaseReview(
     save(markBlocked(record, "missing_evidence", detail, now));
   const numbered = record.target.pr !== null;
   const publishedHead = record.target.candidateState?.publishedHead;
-  if (
-    numbered && (publishedHead == null || publishedHead === record.target.head)
-  ) {
+  if (numbered && publishedHead == null) {
     return park(TASK_ACCEPTANCE_ALREADY_SATISFIED_DETAIL);
   }
   if ((deps.github as BaseTaskReviewGitHubV1).baseTaskReview === undefined) {
@@ -193,11 +191,10 @@ async function beginCandidateBaseReview(
     return park("independent base review candidate origin unavailable");
   }
   if (numbered) {
-    if (!await ownsOpenCandidatePredecessor(deps, record).catch(() => false)) {
+    if (!await ownsOpenCandidatePull(deps, record).catch(() => false)) {
       return {
         kind: "deferred",
-        detail:
-          "independent base review requires the exact open PR predecessor",
+        detail: "independent base review requires the exact open PR and branch",
       };
     }
   } else if (
@@ -262,7 +259,7 @@ export async function qualifyCandidateBaseReviewOrigin(
     }
     if (
       record.target.pr !== null &&
-      !await ownsOpenCandidatePredecessor(deps, record)
+      !await ownsOpenCandidatePull(deps, record)
     ) {
       return portError(
         "unavailable",

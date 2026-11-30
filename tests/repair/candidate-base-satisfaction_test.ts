@@ -34,24 +34,35 @@ for (
     {
       baseVerdict: "already_satisfied_at_base",
       retired: false,
-      numbered: true,
+      numbered: "successor",
+    },
+    {
+      baseVerdict: "already_satisfied_at_base",
+      retired: false,
+      numbered: "same-head",
     },
   ] as const
 ) {
   const caseName = retired
     ? "review first: the exact retired PR permits independent base satisfaction"
-    : numbered
+    : numbered === "successor"
     ? "review first: a numbered open PR permits attestation of an unpublished correction"
+    : numbered === "same-head"
+    ? "review first: a numbered open PR permits attestation of its current preserved head"
     : `review first: changed candidate satisfaction requires a separate ${baseVerdict} base verdict`;
   Deno.test(caseName, async () => {
     const rig = await reviewFirstRig("review-first-candidate-base", {
       verdict: numbered ? "accepted" : "already_satisfied",
-      ...(numbered ? { laterVerdicts: ["p0", "already_satisfied"] } : {}),
+      ...(numbered === "successor"
+        ? { laterVerdicts: ["p0", "already_satisfied"] }
+        : numbered === "same-head"
+        ? { laterVerdicts: ["already_satisfied"] }
+        : {}),
     });
     try {
       let pr: number | null = null;
       let taskDigest = rig.taskDigest;
-      const candidateReviews = numbered ? 3 : 1;
+      const candidateReviews = numbered === "successor" ? 3 : numbered ? 2 : 1;
       if (numbered) {
         rig.setCommentPublication(false);
         await rig.runPass();
@@ -258,15 +269,20 @@ for (
       }
       const held = await rig.snapshot();
       const target = held.work[0]!.target;
-      const reviewedHead = numbered ? rig.corrected : rig.head;
+      const reviewedHead = numbered === "successor" ? rig.corrected : rig.head;
       assert.equal(rig.starts.length, candidateReviews);
       assert.equal(held.work[0]?.target.pr, pr);
       assert.equal(rig.starts.at(-1)?.binding.head, reviewedHead);
       assert.equal(target.candidateState?.preserved?.head, reviewedHead);
       assert.equal(target.base, rig.base);
       if (numbered) {
-        assert.equal(rig.model.requests.length, 1);
-        assert.equal(rig.model.requests[0]?.checkoutBase, rig.head);
+        assert.equal(
+          rig.model.requests.length,
+          numbered === "successor" ? 1 : 0,
+        );
+        if (numbered === "successor") {
+          assert.equal(rig.model.requests[0]?.checkoutBase, rig.head);
+        }
         assert.equal(target.candidateState?.publishedHead, rig.head);
       }
       assert.equal(held.work[0]?.nextStep, "work");

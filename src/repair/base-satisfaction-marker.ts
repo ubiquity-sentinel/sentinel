@@ -51,7 +51,7 @@ export function candidateBaseReviewMarker(
   if (
     record.source.kind !== "issue" || record.related.issueNumber === null ||
     record.source.id !== String(record.related.issueNumber) ||
-    (pr !== null && (published == null || published === head)) ||
+    (pr !== null && published == null) ||
     branch !== candidateBranch(record.id) ||
     head === null || head === base ||
     !preserved || preserved.base !== base || preserved.head !== head
