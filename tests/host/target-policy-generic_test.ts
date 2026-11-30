@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { ownerLandingTouch } from "../../src/repair/owner-landing.ts";
 
 import { createLocalRepositoryConfig } from "../../src/host/local-config.ts";
+import { SENTINEL_AUTHORITY_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
 import {
   createGenericTargetPolicyV1,
   detectTargetToolchainV1,
@@ -514,7 +515,10 @@ Deno.test("generic policy: select uses target facts and keeps special policies",
     facts({ files: ["deno.json"], scripts: ["test"] }),
   );
   assert.deepEqual(self.commands, TEMPLATE.commands);
-  assert.deepEqual(self.protectedPaths, TEMPLATE.protectedPaths);
+  assert.deepEqual(
+    new Set(self.protectedPaths),
+    new Set(SENTINEL_AUTHORITY_PATHS),
+  );
 
   // Passport and the Gateway keep their named policies even with facts.
   const passport = selectTrustedTargetPolicyV1(

@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { neverMergedChange } from "../../src/github/merge-content-gate.ts";
 import { createLocalRepositoryConfig } from "../../src/host/local-config.ts";
 import { HOSTED_AUTHORITY_PROTECTED_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
+import { selectTrustedTargetPolicyV1 } from "../../src/host/target-policy.ts";
 import { touchesProtected } from "../../src/repair/loop-records.ts";
+import {
+  ownerLandingTouch,
+  publicationProtectedPaths,
+} from "../../src/repair/owner-landing.ts";
 import { asWorkItemId } from "../../src/contracts/brands.ts";
 import { candidateBranch } from "../../src/repair/keys.ts";
 import { SHA1, workRecord } from "../state/helpers.ts";
@@ -70,13 +75,21 @@ const SELF = {
  * unpublished exactly as before the directive: a pushed workflow would run
  * with Sentinel's own secrets before the owner saw it.
  */
-async function assertOwnerLandingCandidate(path: string, waitForOwner = false) {
+async function assertOwnerLandingCandidate(
+  path: string,
+  waitForOwner = false,
+  selectedConfig = false,
+) {
+  const template = createLocalRepositoryConfig();
+  const config = selectedConfig
+    ? selectTrustedTargetPolicyV1(template, SELF)
+    : template;
   const rig = await makeRepairRig("hosted-authority", {
     model: { changedPaths: [path] },
     github: { candidateLifecycle: positiveLifecycle() },
     configOverrides: {
       repository: SELF,
-      protectedPaths: createLocalRepositoryConfig().protectedPaths,
+      protectedPaths: config.protectedPaths,
     },
   });
   try {
@@ -156,10 +169,17 @@ async function assertPublishedCandidate(path: string) {
   }
 }
 
-Deno.test("hosted authority: the template protects exactly the reduced authority set", () => {
+Deno.test("hosted authority: configured paths stay in the template and self selects the full authority set", () => {
+  const template = createLocalRepositoryConfig();
   assert.deepEqual(
-    createLocalRepositoryConfig().protectedPaths,
-    [...REDUCED_AUTHORITY_PATHS],
+    template.protectedPaths,
+    REDUCED_AUTHORITY_PATHS.filter((path) =>
+      !PRIVATE_GATE_AUTHORITY_PATHS.includes(path)
+    ),
+  );
+  assert.deepEqual(
+    new Set(selectTrustedTargetPolicyV1(template, SELF).protectedPaths),
+    new Set(REDUCED_AUTHORITY_PATHS),
   );
 });
 
@@ -189,25 +209,36 @@ const PRIVATE_GATE_AUTHORITY_PATHS = [
 ];
 
 Deno.test("hosted authority: every private gate authority path requires owner landing", () => {
-  const protectedPaths = createLocalRepositoryConfig().protectedPaths;
+  const priorConfig = createLocalRepositoryConfig();
+  const selected = selectTrustedTargetPolicyV1(priorConfig, SELF);
   for (const path of PRIVATE_GATE_AUTHORITY_PATHS) {
-    assert.equal(touchesProtected(protectedPaths, path), true, path);
+    assert.equal(touchesProtected(selected.protectedPaths, path), true, path);
+    for (const config of [priorConfig, selected]) {
+      assert.deepEqual(ownerLandingTouch(config, [path], SELF), {
+        kind: "owner",
+        paths: [path],
+      });
+      assert.ok(
+        publicationProtectedPaths(config.protectedPaths, SELF, null)
+          .includes(path),
+      );
+    }
     assert.equal(neverMergedChange(SELF, [path]), true, path);
   }
 });
 
 Deno.test("hosted authority: private gate authority edits require an owner merge in ordinary self-repair", async (t) => {
   for (
-    const path of [
-      "ops/private-gate-token.ts",
-      "src/contracts/private-gate-enrollment.ts",
-      "src/github/private-gate-comment.ts",
-      "src/github/private-gate-verification.ts",
-      "src/host/private-gate-git-objects.ts",
-      "src/github/port-merge-private-gate.ts",
-    ]
+    const [path, selected] of [
+      ["ops/private-gate-token.ts", false],
+      ["src/contracts/private-gate-enrollment.ts", true],
+      ["src/github/private-gate-comment.ts", false],
+      ["src/github/private-gate-verification.ts", true],
+      ["src/host/private-gate-git-objects.ts", true],
+      ["src/github/port-merge-private-gate.ts", false],
+    ] as const
   ) {
-    await t.step(path, () => assertOwnerLandingCandidate(path, true));
+    await t.step(path, () => assertOwnerLandingCandidate(path, true, selected));
   }
 });
 

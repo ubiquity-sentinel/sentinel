@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createLocalRepositoryConfig } from "../../src/host/local-config.ts";
+import { SENTINEL_AUTHORITY_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
 import { createTargetConfigV1 } from "../../src/host/targets.ts";
 
 const template = createLocalRepositoryConfig();
@@ -83,7 +84,10 @@ Deno.test("target policy: only Sentinel keeps the named template", () => {
   }, "main");
   assert.deepEqual(self.commands, template.commands);
   assert.deepEqual(self.commandRegistry, template.commandRegistry);
-  assert.deepEqual(self.protectedPaths, template.protectedPaths);
+  assert.deepEqual(
+    new Set(self.protectedPaths),
+    new Set(SENTINEL_AUTHORITY_PATHS),
+  );
 
   // Every other identity, including a foreign ai.ubq.fi spoof, is generic:
   // facts-less here, so no local verify and the generic credential boundary.

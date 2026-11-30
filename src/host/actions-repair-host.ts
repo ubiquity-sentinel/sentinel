@@ -67,6 +67,7 @@ import {
   createHostedRepairStateStore,
   hostedCellState,
 } from "./hosted-repair-state.ts";
+import { modelTargetConfigV1 } from "./local-model.ts";
 import { GATEWAY_BASE_URL, resolveModelRoute } from "./model-route.ts";
 import {
   composeLocalGitHub,
@@ -680,7 +681,9 @@ export async function runActionsRepairHost(
     modelId: modelRoute.model,
     failoverModelId: modelRoute.failoverModel,
     localIteration: false,
-    targetConfigs,
+    targetConfigs: targetConfigs.map((config) =>
+      modelTargetConfigV1(config, templateConfig)
+    ),
     preparePassportDependencies: createPassportDependencyPreparer({
       scratch,
       trustedPath,

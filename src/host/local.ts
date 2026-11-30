@@ -55,7 +55,7 @@ import {
 } from "./local-config.ts";
 import { composeLocalGitHub } from "./local-github.ts";
 import { readAuthenticatedLogin } from "./local-github-auth.ts";
-import { LocalCheckoutModelPort } from "./local-model.ts";
+import { LocalCheckoutModelPort, modelTargetConfigV1 } from "./local-model.ts";
 import { ensureReviewClient, LocalSessionTracker } from "./local-client.ts";
 import {
   ensureBareStateRepository,
@@ -320,7 +320,7 @@ export async function runLocalRepairHost(
       clock,
       modelId: input.modelId,
       localIteration: true,
-      targetConfigs: [appliedConfig],
+      targetConfigs: [modelTargetConfigV1(appliedConfig, localTemplate)],
     });
     github.pushHead = () =>
       Promise.resolve(portError(

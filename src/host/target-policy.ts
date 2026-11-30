@@ -5,6 +5,7 @@ import { parseCommandRegistryV1 } from "../contracts/command-registry.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import { isPassportWorkTrial } from "../repair/passport-work-trial.ts";
+import { withPrivateGateOwnerLandingPaths } from "./hosted-authority-protected-paths.ts";
 import {
   createGenericTargetPolicyV1,
   type TargetTreeFactsV1,
@@ -173,7 +174,9 @@ export function selectTrustedTargetPolicyV1(
         adapter: template.adapter,
         commands: template.commands,
         commandRegistry: template.commandRegistry,
-        protectedPaths: template.protectedPaths,
+        protectedPaths: withPrivateGateOwnerLandingPaths(
+          template.protectedPaths,
+        ),
       };
     }
     // Every other repository is generic, even without checkout facts. A

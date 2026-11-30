@@ -1,8 +1,5 @@
 import { type GitSha, isGitSha } from "../contracts/brands.ts";
-import {
-  HOSTED_AUTHORITY_PROTECTED_PATHS,
-  LOCAL_AUTHORITY_PROTECTED_PATHS,
-} from "./hosted-authority-protected-paths.ts";
+import { SENTINEL_CONFIGURED_PROTECTED_PATHS } from "./hosted-authority-protected-paths.ts";
 import {
   parseRepositoryConfigV1,
   type RepositoryConfigV1,
@@ -95,10 +92,7 @@ export function createLocalRepositoryConfig(): RepositoryConfigV1 {
         },
       },
     },
-    protectedPaths: [
-      ...HOSTED_AUTHORITY_PROTECTED_PATHS,
-      ...LOCAL_AUTHORITY_PROTECTED_PATHS,
-    ],
+    protectedPaths: SENTINEL_CONFIGURED_PROTECTED_PATHS,
     build: { projectId: null, acceptance: null },
     secretRef: "secret://host/injected/sentinel-local-owner",
     // Owner update, 2026-10-02: all artificial throughput caps are lifted.

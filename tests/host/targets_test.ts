@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 
 import { createLocalRepositoryConfig } from "../../src/host/local.ts";
+import { SENTINEL_AUTHORITY_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
 import {
   createDefaultBranchResolver,
   createGatedTargetReadTransport,
@@ -328,7 +329,10 @@ Deno.test("targets: a slug can only change identity and base branch", () => {
   );
   assert.deepEqual(self.commands, TEMPLATE.commands);
   assert.deepEqual(self.commandRegistry, TEMPLATE.commandRegistry);
-  assert.deepEqual(self.protectedPaths, TEMPLATE.protectedPaths);
+  assert.deepEqual(
+    new Set(self.protectedPaths),
+    new Set(SENTINEL_AUTHORITY_PATHS),
+  );
 });
 
 Deno.test("targets: a target whose default branch is unavailable is skipped", async () => {

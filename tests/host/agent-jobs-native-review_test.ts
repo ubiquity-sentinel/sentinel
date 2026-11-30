@@ -640,7 +640,11 @@ Deno.test("operator job feeds P0 and exact task rejection back through bounded i
       kind: "refused",
       reason: "blocking findings",
     });
-    assert.ok(first.feedback.includes(expectedFeedback), first.feedback);
+    assert.equal(
+      first.feedback,
+      "Unresolved findings of the review that rejected this candidate " +
+        "(fix these in the current checkout):\n" + expectedFeedback,
+    );
     await Deno.writeTextFile(`${input.sourcePath}/title.txt`, "Other title\n");
     await gitOk(["commit", "--quiet", "-am", "correction"], {
       cwd: input.sourcePath,

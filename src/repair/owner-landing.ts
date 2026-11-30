@@ -26,7 +26,10 @@ import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import type { WorkRecordV1, WorkWaitV1 } from "../contracts/work-record.ts";
 import type { WorkWaitCauseV1 } from "../contracts/work-wait-cause.ts";
-import { SENTINEL_AUTHORITY_PATHS } from "../host/hosted-authority-protected-paths.ts";
+import {
+  SENTINEL_AUTHORITY_PATHS,
+  withPrivateGateOwnerLandingPaths,
+} from "../host/hosted-authority-protected-paths.ts";
 import { targetTouchesProtectedV1 } from "../host/target-policy-generic.ts";
 import { normalizePathPrefix, touchesProtected } from "./loop-records.ts";
 import { ciExecutablePath, unsafeChangedPath } from "./workflow-trust.ts";
@@ -119,20 +122,24 @@ export function ownerLandingTouch(
   // Fail closed on a path no predicate can classify, and keep Sentinel's own
   // `.github/` unpublishable whatever its configuration lists.
   if (changedPaths.some(unsafeChangedPath)) return { kind: "unpublishable" };
-  if (
-    ownerMergesProtectedChanges(repository) &&
-    changedPaths.some(ciExecutablePath)
-  ) return { kind: "unpublishable" };
+  const owner = ownerMergesProtectedChanges(repository);
+  if (owner && changedPaths.some(ciExecutablePath)) {
+    return { kind: "unpublishable" };
+  }
+  const effective = owner
+    ? {
+      ...config,
+      protectedPaths: withPrivateGateOwnerLandingPaths(config.protectedPaths),
+    }
+    : config;
   const hits = changedPaths.filter((path) =>
-    targetTouchesProtectedV1(config, path)
+    targetTouchesProtectedV1(effective, path)
   );
   if (hits.some(unpublishablePath)) return { kind: "unpublishable" };
-  if (hits.length === 0 || !ownerMergesProtectedChanges(repository)) {
-    return { kind: "none" };
-  }
+  if (hits.length === 0 || !owner) return { kind: "none" };
   const prefixes = new Set<string>();
   for (const path of hits) {
-    const covering = config.protectedPaths.filter((prefix) =>
+    const covering = effective.protectedPaths.filter((prefix) =>
       touchesProtected([prefix], path)
     );
     if (
@@ -200,7 +207,10 @@ export function publicationProtectedPaths(
 ): string[] {
   const named = record?.ownerLanding?.paths ?? [];
   const owner = ownerMergesProtectedChanges(repository);
-  const refused = protectedPaths.filter((prefix) =>
+  const effectivePaths = owner
+    ? withPrivateGateOwnerLandingPaths(protectedPaths)
+    : protectedPaths;
+  const refused = effectivePaths.filter((prefix) =>
     unpublishablePath(prefix) ||
     (owner && (ciExecutablePath(prefix) || !named.includes(prefix)))
   );

@@ -1,3 +1,39 @@
+/** Private gate authority paths that only Sentinel's own owner may land. */
+const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
+  "ops/hosted-autonomy-private-gate.ts",
+  "ops/private-gate-minutes-finalize-host.ts",
+  "ops/private-gate-minutes-finalize.ts",
+  "ops/private-gate-minutes-main.ts",
+  "ops/private-gate-token.ts",
+  "src/contracts/private-gate-enrollment.ts",
+  "src/contracts/private-gate.ts",
+  "src/github/port-merge-private-gate.ts",
+  "src/github/private-gate-comment.ts",
+  "src/github/private-gate-native.ts",
+  "src/github/private-gate-read.ts",
+  "src/github/private-gate-rest.ts",
+  "src/github/private-gate-verification.ts",
+  "src/host/private-gate-controller.ts",
+  "src/host/private-gate-git-objects.ts",
+  "src/host/private-gate-git-workflows.ts",
+  "src/host/private-gate-git.ts",
+  "src/host/private-gate-host.ts",
+  "src/host/private-gate-token.ts",
+  "src/repair/private-gate-delivery.ts",
+  "src/repair/private-gate-target-checks.ts",
+  "src/state/private-gate-store.ts",
+]);
+
+/** Add the exact gate authority paths to Sentinel's own protection policy. */
+export function withPrivateGateOwnerLandingPaths(
+  paths: readonly string[],
+): string[] {
+  return [
+    ...paths,
+    ...PRIVATE_GATE_OWNER_LANDING_PATHS.filter((path) => !paths.includes(path)),
+  ];
+}
+
 /**
  * Host-owned authority source; model candidates may not rewrite these boundaries.
  *
@@ -41,28 +77,7 @@ export const HOSTED_AUTHORITY_PROTECTED_PATHS: readonly string[] = Object
     "ops/private-actions-minutes.sh",
     // Private gate enrollment and credential binding, cross-repository Git
     // and Actions writes, and the evidence that authorizes enrolled delivery.
-    "ops/hosted-autonomy-private-gate.ts",
-    "ops/private-gate-minutes-finalize-host.ts",
-    "ops/private-gate-minutes-finalize.ts",
-    "ops/private-gate-minutes-main.ts",
-    "ops/private-gate-token.ts",
-    "src/contracts/private-gate-enrollment.ts",
-    "src/contracts/private-gate.ts",
-    "src/github/port-merge-private-gate.ts",
-    "src/github/private-gate-comment.ts",
-    "src/github/private-gate-native.ts",
-    "src/github/private-gate-read.ts",
-    "src/github/private-gate-rest.ts",
-    "src/github/private-gate-verification.ts",
-    "src/host/private-gate-controller.ts",
-    "src/host/private-gate-git-objects.ts",
-    "src/host/private-gate-git-workflows.ts",
-    "src/host/private-gate-git.ts",
-    "src/host/private-gate-host.ts",
-    "src/host/private-gate-token.ts",
-    "src/repair/private-gate-delivery.ts",
-    "src/repair/private-gate-target-checks.ts",
-    "src/state/private-gate-store.ts",
+    ...PRIVATE_GATE_OWNER_LANDING_PATHS,
     "src/repair/review-disposition.ts",
     "src/repair/review-feedback.ts",
     // Token-bearing scheduled entrypoint (`supervisor-dispatch.yml` runs the
@@ -207,3 +222,11 @@ export const SENTINEL_AUTHORITY_PATHS: readonly string[] = Object.freeze([
   ...HOSTED_AUTHORITY_PROTECTED_PATHS,
   ...LOCAL_AUTHORITY_PROTECTED_PATHS,
 ]);
+
+/** Configured paths shared by the local template, its model and derived targets. */
+export const SENTINEL_CONFIGURED_PROTECTED_PATHS: readonly string[] = Object
+  .freeze(
+    SENTINEL_AUTHORITY_PATHS.filter((path) =>
+      !PRIVATE_GATE_OWNER_LANDING_PATHS.includes(path)
+    ),
+  );

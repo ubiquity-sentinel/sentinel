@@ -9,6 +9,7 @@ import { asCommandId } from "../../src/contracts/brands.ts";
 import { parseWorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { selectTrustedTargetPolicyV1 } from "../../src/host/target-policy.ts";
 import { createLocalRepositoryConfig } from "../../src/host/local-config.ts";
+import { SENTINEL_AUTHORITY_PATHS } from "../../src/host/hosted-authority-protected-paths.ts";
 import {
   authorityPath,
   credentialPath,
@@ -26,6 +27,10 @@ const named = {
 };
 const TARGET = { owner: "ubiquity", name: "pay.ubq.fi" };
 const SELF = { owner: "ubiquity-sentinel", name: "sentinel" };
+const TEMPLATE_PATHS = createLocalRepositoryConfig().protectedPaths;
+const GATE_AUTHORITY_PATHS = SENTINEL_AUTHORITY_PATHS.filter((path) =>
+  !TEMPLATE_PATHS.includes(path)
+);
 
 Deno.test("owner landing policy: a target's protected change is ordinary, a credential path never publishes", () => {
   assert.deepEqual(ownerLandingTouch(named, ["src/app.ts"], TARGET), {
@@ -109,9 +114,17 @@ Deno.test("owner landing policy: a target's publication validates only credentia
   // A flag can never lift a credential path, on any repository; Sentinel's
   // own `.github/` is refused whole.
   const forged = { ownerLanding: { paths: [".env"], since: 1 } };
+  assert.equal(GATE_AUTHORITY_PATHS.length, 22);
   assert.deepEqual(
     publicationProtectedPaths(named.protectedPaths, SELF, forged),
-    ["src/auth/", "ops/", ".github/workflows/", ".env", ".github/"],
+    [
+      "src/auth/",
+      "ops/",
+      ".github/workflows/",
+      ".env",
+      ...GATE_AUTHORITY_PATHS,
+      ".github/",
+    ],
   );
 });
 
@@ -209,7 +222,12 @@ Deno.test("owner landing policy: Sentinel's own protected changes publish for it
         },
       },
     ),
-    ["src/repair/loop-records.ts", ".github/workflows/", ".github/"],
+    [
+      "src/repair/loop-records.ts",
+      ".github/workflows/",
+      ...GATE_AUTHORITY_PATHS,
+      ".github/",
+    ],
   );
 });
 
