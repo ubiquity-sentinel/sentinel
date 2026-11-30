@@ -2,9 +2,11 @@
 
 ## Staged delivery coverage and issue review (2026-11-30)
 
-The coordinator owns both branches. The first change checks expected CI jobs at ordinary merge admission and on delivery-train resume. Tests also cover the launcher's self and foreign targets and carried delivery. This check must be deployed before the review-first runtime so its rollback target can safely deliver an early receipt. [Delivery coverage PR](https://github.com/ubiquity-sentinel/sentinel/pull/438)
+The coordinator owns both branches. The first change checks expected CI jobs at ordinary merge admission and recovers an interrupted review refund. Trains use their existing proof on the exact synthetic SHA before entering the merging phase. Tests also cover the launcher's self and foreign targets and carried delivery. This check must be deployed before the review-first runtime so its rollback target can safely deliver an early receipt. [Delivery coverage PR](https://github.com/ubiquity-sentinel/sentinel/pull/438)
 
 The review-first change is based on the coverage branch. It takes checkout ownership before review admission, retains earlier charges on recovery and authenticates discovered PRs before recording their numbers. Changed candidates that need no new delivery park with separate reasons. The original unchanged-candidate closure path retains its own evidence requirements. The scoped regressions cover interrupted refund cleanup, reuse after a native start and both blocked dispositions. The hosted branch checks identify the tested heads. [Issue review PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
+
+The final review-first changes recheck the live task at verdict disposition, defer a marked row with insufficient evidence space or invalid row state, recover a publication intent saved before a wait, and verify the open PR and published branch before charging a correction. Both branches preserve their earlier history. The delivery and refund prerequisite is a merge parent of the review-first branch.
 
 ## Issue repair recovery and CI coverage (2026-11-30)
 
