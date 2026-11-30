@@ -1,5 +1,11 @@
 # Build status
 
+## Issue repair recovery and CI coverage (2026-11-30)
+
+The review-first branch now records each attempt’s own time window and preserves its terminal outcome. A new reservation for the same candidate requires an expired predecessor and verified owner termination. Delivery checks expected CI jobs before merge. Legacy records already in delivery keep their original handler. The actual pinned prior state reader and writer exercise the new phases in the offline test suite. [Development PR](https://github.com/ubiquity-sentinel/sentinel/pull/437)
+
+The integration owner is the current coordinator on `codex/review-first-20261130`. Corrected branch CI and the PR event provide the hosted receipts for their exact tested head. Installation and live issue delivery remain separate.
+
 ## Issue review before delivery (2026-11-30)
 
 The integration owner for this change is the current coordinator on `codex/review-first-20261130`. The branch implements native review of the exact preserved worker candidate before ordinary issue PR publication on both deployments. Missing CI waits at delivery. A PR-bound native receipt and current delivery CI remain required for merge. The successor decision records custody, rollback, and the potential cost of reviewing again after a base move. [Decision](DECISIONS.md#native-issue-review-before-delivery-2026-11-30)
