@@ -22,6 +22,7 @@ export type PrivateGateReadReason =
   | "workflow_mismatch"
   | "workflow_not_qualified"
   | "commit_mismatch"
+  | "default_tip_changed"
   | "ref_mismatch"
   | "run_mismatch"
   | "job_mismatch"

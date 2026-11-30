@@ -120,7 +120,7 @@ export function parseIssueWire(
   const body = expectIssueBody(obj.body, `${path}.body`);
   const state = expectEnum(obj.state, ["open", "closed"], `${path}.state`);
   const author = expectLogin(obj.user, `${path}.user`);
-  const labels = parseLabels(obj.labels, `${path}.labels`);
+  const labels = parseIssueLabels(obj.labels, `${path}.labels`);
   const createdAt = expectIsoTimestamp(obj.created_at, `${path}.created_at`);
   const updatedAt = expectIsoTimestamp(obj.updated_at, `${path}.updated_at`);
   const closedAt = expectIsoTimestampNullable(
@@ -158,7 +158,7 @@ function expectIssueBody(value: unknown, path: string): string {
   return text;
 }
 
-function parseLabels(value: unknown, path: string): string[] {
+export function parseIssueLabels(value: unknown, path: string): string[] {
   if (!Array.isArray(value)) {
     fail(path, "wrong_type", "expected array, got null");
   }

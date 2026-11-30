@@ -1,17 +1,21 @@
 import { isGitSha } from "../contracts/brands.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
+  PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
+  privateGateCommentDeleted,
   publishPrivateGateComment,
 } from "./private-gate-comment.ts";
 import {
   gateWorkflowPath,
   parseNativeGateRun,
+  readGateStagedRef,
   readGateWorkflow,
+  requireGateDefaultTip,
   requireGateGitBinding,
   requireGateOpenPull,
   requireGateStagedRef,
@@ -51,7 +55,9 @@ export function createPrivateGateRestV1(
 ): PrivateGateRemoteV1 {
   const { open, http } = privateGateRead(options);
 
-  async function openRequest(request: PrivateGateRequestV1) {
+  async function openRequest(
+    request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+  ) {
     await requirePrivateGateRequest(request);
     const { binding } = request;
     const [target, gate] = await Promise.all([
@@ -86,12 +92,15 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async dispatch(request, beforeWrite) {
+    async dispatch(request, beforeWrite, defaultTip) {
       try {
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
-        await requireGateOpenPull(target, request.binding);
+        await requireGateDefaultTip(gate, defaultTip);
+        if (request.binding.kind !== "base") {
+          await requireGateOpenPull(target, request.binding);
+        }
         const ready = await beforeWrite();
         if (!ready.ok) return ready;
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
@@ -132,7 +141,37 @@ export function createPrivateGateRestV1(
           ) gateFailure("run_mismatch");
           ids.add(run.identity.id);
         }
-        return portOk(runs.map((run) => run.identity));
+        return portOk(
+          runs.map((run) =>
+            run.commit === request.commit
+              ? run.identity
+              : { ...run.identity, differentCommit: true as const }
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async stageState(request) {
+      try {
+        const { gate } = await openRequest(request);
+        return portOk(await readGateStagedRef(gate, request));
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async readRun(request, id) {
+      try {
+        if (!gatePositiveId(id)) gateFailure("run_mismatch");
+        const { gate } = await openRequest(request);
+        const { identity } = parseNativeGateRun(
+          await gate.json(`/actions/runs/${id}`),
+          request,
+        );
+        if (identity.id !== id) gateFailure("run_mismatch");
+        return portOk(identity);
       } catch (error) {
         return portFailure(error);
       }
@@ -148,7 +187,24 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async publishComment(request, receipt, knownId, beforeWrite) {
+    async commentDeleted(request, id) {
+      try {
+        await requirePrivateGateRequest(request);
+        const target = await open(request.binding.target);
+        return portOk(
+          await privateGateCommentDeleted(
+            target,
+            request,
+            id,
+            options.appAuthor,
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async publishComment(request, receipt, knownId, beforeWrite, replaces) {
       try {
         const { target, gate } = await openRequest(request);
         const id = await publishPrivateGateComment(
@@ -162,6 +218,7 @@ export function createPrivateGateRestV1(
             const ready = await beforeWrite();
             if (!ready.ok) gateFailure("pull_changed");
           },
+          replaces,
         );
         return portOk(id);
       } catch (error) {

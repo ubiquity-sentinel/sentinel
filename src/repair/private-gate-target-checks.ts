@@ -8,6 +8,11 @@ import type {
 } from "../contracts/private-gate.ts";
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import { ACTIONS_APP_SLUG } from "../github/never-started-job.ts";
+import {
+  latestChecksByName,
+  type RequiredChecksState,
+  requiredChecksState,
+} from "../github/port-merge-policy.ts";
 import { trustedCheckName } from "./ci-correction-policy.ts";
 import { isGreenConclusion, latestChecks } from "./ci-rejection.ts";
 import { selectMergeGateChecksV1 } from "./merge-gate-checks.ts";
@@ -16,6 +21,30 @@ type TargetChecks =
   | { kind: "ready" }
   | { kind: "waiting" }
   | { kind: "failed"; failed: GitHubCheckV1[]; detail: string };
+
+function supersededBySuccessfulAttempt(
+  failed: GitHubCheckV1,
+  checks: readonly GitHubCheckV1[],
+): boolean {
+  const run = failed.actionsJob;
+  if (run?.kind !== "executed") return false;
+  const siblings = checks.filter((check) =>
+    check.actionsJob?.kind === "executed" &&
+    check.actionsJob.runId === run.runId &&
+    check.name === failed.name && check.head === failed.head
+  );
+  return siblings.filter((check) =>
+        check.actionsJob?.kind === "executed" &&
+        check.actionsJob.attempt === run.attempt
+      ).length === 1 && siblings.some((check) => {
+      const newer = check.actionsJob;
+      return newer?.kind === "executed" && newer.attempt > run.attempt &&
+        check.conclusion === "success" && siblings.filter((entry) =>
+            entry.actionsJob?.kind === "executed" &&
+            entry.actionsJob.attempt === newer.attempt
+          ).length === 1;
+    });
+}
 
 /**
  * GitHub's current check-run listing can contain jobs of the same name from
@@ -30,17 +59,29 @@ export function privateGateTargetCheckState(
     .filter((check) =>
       check.backup === undefined && check.neverStarted !== true
     );
-  const actions = native.filter((check) => check.app === ACTIONS_APP_SLUG);
-  const other = new Map<string | undefined, GitHubCheckV1[]>();
+  const separate: GitHubCheckV1[] = [];
+  const other = new Map<string, GitHubCheckV1[]>();
   for (const check of native) {
-    if (check.app === ACTIONS_APP_SLUG) continue;
-    const group = other.get(check.app) ?? [];
+    if (check.app === ACTIONS_APP_SLUG || check.origin?.producer === null) {
+      separate.push(check);
+      continue;
+    }
+    const producer = check.origin === undefined
+      ? `legacy:${check.app ?? ""}`
+      : `${check.origin.kind}:${check.origin.producer}`;
+    const group = other.get(producer) ?? [];
     group.push(check);
-    other.set(check.app, group);
+    other.set(producer, group);
   }
-  const reported = [...actions, ...[...other.values()].flatMap(latestChecks)];
+  const reported = [...separate, ...[...other.values()].flatMap(latestChecks)];
+  if (
+    reported.some((check) =>
+      check.status !== "completed" || check.actionsJob?.kind === "unreadable"
+    )
+  ) return { kind: "waiting" };
   const failed = reported.filter((check) =>
-    check.status === "completed" && !isGreenConclusion(check.conclusion)
+    !isGreenConclusion(check.conclusion) &&
+    !supersededBySuccessfulAttempt(check, reported)
   );
   if (failed.length > 0) {
     const names = [
@@ -56,13 +97,28 @@ export function privateGateTargetCheckState(
       detail: `CI checks failed: ${names.join(", ")}`,
     };
   }
-  if (
-    reported.some((check) =>
-      check.status === "in_progress" ||
-      (check.status === "queued" && check.startedAt !== null)
-    )
-  ) return { kind: "waiting" };
   return { kind: "ready" };
+}
+
+/** Apply configured requirements after the merge executor verifies the receipt. */
+export function privateGateRequiredChecksState(
+  names: string[],
+  checks: GitHubCheckV1[],
+): RequiredChecksState {
+  if (names.length === 0) return "pass";
+  const latest = latestChecksByName(checks);
+  const required = names.filter((name) => {
+    const check = latest.get(name);
+    if (
+      check === undefined || check.status !== "completed" ||
+      check.conclusion === null || isGreenConclusion(check.conclusion)
+    ) return true;
+    const neverStarted = check.neverStarted === true &&
+      check.conclusion === "failure" && check.app === ACTIONS_APP_SLUG &&
+      check.origin?.kind === "check_run" && check.backup === undefined;
+    return !neverStarted && !supersededBySuccessfulAttempt(check, checks);
+  });
+  return requiredChecksState(required, checks);
 }
 
 /** The trusted journal must return evidence for precisely the subject supplied. */
@@ -74,8 +130,15 @@ export async function evaluatePrivateGate(
 ): Promise<PrivateGateDecisionV1> {
   try {
     const decision = await gate.evaluate(subject, mode);
-    if (decision.kind === "changed_ci") return decision;
-    if (decision.kind === "waiting" && typeof decision.reason === "string") {
+    if (decision.kind === "changed_ci") {
+      return decision.paths.length > 0
+        ? decision
+        : { kind: "waiting", reason: "CI change proof has no paths" };
+    }
+    if (
+      (decision.kind === "waiting" || decision.kind === "parked") &&
+      typeof decision.reason === "string"
+    ) {
       return decision;
     }
     if (decision.kind !== "passed" && decision.kind !== "failed") {

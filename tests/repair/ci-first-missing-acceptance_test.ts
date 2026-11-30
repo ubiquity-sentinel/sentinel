@@ -357,6 +357,55 @@ Deno.test("CI first, missing task acceptance: any change-only clean verdict on t
   );
 });
 
+Deno.test("an enrolled legacy head returns to task-bound review when its correction clears", async () => {
+  const { rig } = await missingAcceptanceRig(
+    "cf-ma-enrolled",
+    "pending",
+    false,
+  );
+  rig.github.readChecks = (sha) => {
+    const checks = [run("validate", sha, "success")];
+    return Promise.resolve(portOk({ head: sha, checks }));
+  };
+  let evaluated = 0;
+  Object.assign(rig.github, {
+    privateGate: {
+      evaluate: () => {
+        evaluated++;
+        throw new Error("a legacy verdict cannot qualify a gate request");
+      },
+    },
+  });
+  try {
+    const read = await rig.store.readRepair();
+    assert.ok(read.ok && read.value.status === "found");
+    const { head, snapshot } = read.value;
+    const saved = await rig.store.writeRepair({
+      ...snapshot,
+      sequence: snapshot.sequence + 1,
+      stateHead: head,
+      work: [{
+        ...snapshot.work[0],
+        nextStep: "work",
+        wait: null,
+        blocker: null,
+      }],
+    }, head);
+    assert.ok(saved.ok && saved.value.status === "applied");
+    await rig.run();
+    assert.equal((await rig.snapshot()).work[0]?.nextStep, "review");
+    assert.deepEqual(
+      rig.github.reviewRequestIdentities.map((r) => r.operationKey),
+      [NEXT_KEY],
+    );
+    assert.equal(rig.model.requests.length, 0);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(evaluated, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 /** R79's own loop rig and fixtures, extracted from the pinned commit. */
 async function loadR79() {
   const loaded = await loadGen79Modules([

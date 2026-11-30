@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
-  type PrivateGateBindingV1,
   type PrivateGateCommentStateV1,
   type PrivateGateEnrollmentV1,
+  type PrivateGateExecutionBindingV1,
   type PrivateGateGitV1,
   privateGateKey,
   type PrivateGateReceiptV1,
@@ -18,6 +18,7 @@ import {
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
+import { REPEAT_FAILURE_PARK_THRESHOLD } from "../../src/repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 
 const BASE = asGitSha("a".repeat(40));
@@ -43,6 +44,7 @@ const ENROLLMENT: PrivateGateEnrollmentV1 = {
   workflowBlob: BASE,
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
+  ciPaths: [],
   expectedJobs: ["validate"],
 };
 
@@ -53,7 +55,7 @@ class Fixture {
   now = STARTED_AT;
   readonly evidence = new Map<string, {
     revision: GitSha;
-    value: PrivateGateStateV1;
+    value: PrivateGateStateV1<PrivateGateExecutionBindingV1>;
   }>();
   readonly commentJournal = new Map<string, {
     revision: GitSha;
@@ -69,9 +71,17 @@ class Fixture {
   nextRun: PrivateGateRunV1 | null = RUN_1;
   dispatchInterrupted = false;
   beforeDispatchWrite: (() => void) | null = null;
+  beforeListingResult: (() => Promise<void>) | null = null;
   runs = new Map<string, PrivateGateRunV1[]>();
+  runsById = new Map<number, PrivateGateRunV1>();
+  readRunIds: number[] = [];
+  unreadableRunIds = new Set<number>();
   verified: PrivateGateRunV1[] = [];
   verdicts = new Map<number, "passed" | "failed">();
+  unproven = new Map<
+    number,
+    "run_cancelled" | "never_started" | "job_unproven"
+  >();
   incompleteList = false;
   badReceipt = false;
   comments = new Map<GitSha, {
@@ -89,6 +99,17 @@ class Fixture {
   observeAtAcknowledgement = false;
 
   readonly store: PrivateGateStoreV1 = {
+    listForTree: (targetId, workflowBlob, tree) =>
+      Promise.resolve(
+        portOk(
+          [...this.evidence.values()].map(({ value }) => value).filter((
+            { request: { binding } },
+          ) =>
+            binding.target.id === targetId &&
+            binding.workflowBlob === workflowBlob && binding.tree === tree
+          ),
+        ),
+      ),
     readComment: ({ target, pullNumber, head }) =>
       Promise.resolve(portOk(structuredClone(
         this.commentJournal.get(`${target.id}/${pullNumber}/${head}`) ??
@@ -152,10 +173,18 @@ class Fixture {
   };
 
   readonly git: PrivateGateGitV1 = {
-    prepare: async (enrollment, subject, workflowId) => {
-      if (this.changedCi) return portError("invalid", "gate_changed_ci");
-      const binding: PrivateGateBindingV1 = {
-        ...subject,
+    prepare: async (enrollment, subject, workflowId, kind = "candidate") => {
+      if (this.changedCi) {
+        return {
+          ok: false,
+          error: {
+            kind: "invalid",
+            detail: "gate_changed_ci",
+            changedPaths: [".github/workflows/ci.yml"],
+          },
+        };
+      }
+      const workflow = {
         target: enrollment.target,
         gate: enrollment.gate,
         workflowId,
@@ -165,36 +194,61 @@ class Fixture {
         event: enrollment.event,
         tree: TREE,
       };
+      const binding: PrivateGateExecutionBindingV1 = kind === "base"
+        ? { kind, base: subject.base, baseRef: subject.baseRef, ...workflow }
+        : { ...subject, ...workflow };
       const key = await privateGateKey(binding);
       return portOk({
-        version: 1,
-        binding,
-        key,
-        ref: privateGateRef(key),
-        commit: COMMIT,
+        request: {
+          version: 1,
+          binding,
+          key,
+          ref: privateGateRef(key),
+          commit: COMMIT,
+        },
+        defaultTip: { branch: "gate-default", commit: COMMIT },
+        ...(kind === "base" ? { subject } : {}),
       });
     },
-    stage: (enrollment, request) => {
-      assert.deepEqual(enrollment, ENROLLMENT);
+    stage: async (enrollment, { request }, beforeWrite) => {
+      const valid = await beforeWrite();
+      if (!valid.ok) return valid;
+      assert.deepEqual(enrollment.target, ENROLLMENT.target);
+      assert.deepEqual(enrollment.gate, ENROLLMENT.gate);
       assert.deepEqual(this.state(request.key).request, request);
       this.stageCalls++;
       this.staged.add(request.ref);
       if (this.stageInterrupted) throw new Error("fixture stage interruption");
-      return Promise.resolve(portOk(undefined));
+      return portOk(undefined);
     },
   };
 
   readonly remote: PrivateGateRemoteV1 = {
+    commentDeleted: () => Promise.resolve(portOk(false)),
     checkEnrollment: () => {
       this.enrollmentCalls++;
       return Promise.resolve(portOk({ workflowId: 5 }));
     },
-    listRuns: (request) =>
+    stageState: (request) =>
       Promise.resolve(
-        this.incompleteList
-          ? portError("unavailable", "fixture run listing incomplete")
-          : portOk(structuredClone(this.runs.get(request.ref) ?? [])),
+        portOk(this.staged.has(request.ref) ? "exact" : "absent"),
       ),
+    readRun: (request, id) => {
+      this.readRunIds.push(id);
+      const run = this.runs.get(request.ref)?.find((run) => run.id === id) ??
+        this.runsById.get(id);
+      return Promise.resolve(
+        run === undefined || this.unreadableRunIds.has(id)
+          ? portError("unavailable", "fixture acknowledged run unavailable")
+          : portOk(run),
+      );
+    },
+    listRuns: async (request) => {
+      await this.beforeListingResult?.();
+      return this.incompleteList
+        ? portError("unavailable", "fixture run listing incomplete")
+        : portOk(structuredClone(this.runs.get(request.ref) ?? []));
+    },
     dispatch: async (request, beforeWrite) => {
       this.beforeDispatchWrite?.();
       const ready = await beforeWrite();
@@ -205,6 +259,7 @@ class Fixture {
       const run = this.nextRun;
       if (run !== null) {
         this.runs.set(request.ref, [...this.runs.get(request.ref) ?? [], run]);
+        this.runsById.set(run.id, run);
       }
       return Promise.resolve(
         this.dispatchInterrupted || run === null
@@ -214,6 +269,10 @@ class Fixture {
     },
     verify: (request, run) => {
       this.verified.push(run);
+      const unproven = this.unproven.get(run.id);
+      if (unproven !== undefined) {
+        return Promise.resolve({ kind: "unproven", reason: unproven });
+      }
       const outcome = this.verdicts.get(run.id);
       if (outcome === undefined) {
         return Promise.resolve({
@@ -221,8 +280,8 @@ class Fixture {
           reason: "fixture run is pending",
         });
       }
-      const receipt: PrivateGateReceiptV1 = {
-        version: 1,
+      const receipt = {
+        version: 1 as const,
         request: this.badReceipt ? { ...request, commit: HEAD } : request,
         run,
         outcome,
@@ -288,7 +347,7 @@ class Fixture {
     });
   }
 
-  state(key?: string): PrivateGateStateV1 {
+  state(key?: string): PrivateGateStateV1<PrivateGateExecutionBindingV1> {
     const value = key === undefined
       ? [...this.evidence.values()].at(-1)
       : this.evidence.get(key);
@@ -296,7 +355,7 @@ class Fixture {
     return value.value;
   }
 
-  request(): PrivateGateRequestV1 {
+  request(): PrivateGateRequestV1<PrivateGateExecutionBindingV1> {
     return this.state().request;
   }
 }
@@ -396,45 +455,209 @@ Deno.test("private gate retries an unsent intent on the same ref only from a lat
   ]);
 });
 
-Deno.test("private gate retries a lost acknowledged run after an empty complete listing settles", async () => {
-  const rig = new Fixture();
-  const sending = rig.pass("sent");
-  await sending.evaluate(SUBJECT, "advance");
-  const ref = rig.request().ref;
-  rig.runs.delete(ref);
-  rig.now += REVIEW_BOUND_MS - 1;
-  await rig.pass("early").evaluate(SUBJECT, "advance");
-  rig.now++;
-  await sending.evaluate(SUBJECT, "advance");
-  rig.incompleteList = true;
-  await rig.pass("partial").evaluate(SUBJECT, "advance");
-  assert.deepEqual(rig.sends, [ref]);
-  rig.incompleteList = false;
-  rig.nextRun = RUN_2;
-  await rig.pass("complete-empty").evaluate(SUBJECT, "advance");
-  assert.deepEqual(rig.sends, [ref, ref]);
-  assert.deepEqual(rig.state().sends.map(({ runId }) => runId), [
-    RUN_1.id,
-    RUN_2.id,
-  ]);
+Deno.test("private gate acknowledged runs hold, win precedence, and prevent a second dispatch", async (t) => {
+  for (const listed of [[], [RUN_2]]) {
+    await t.step(
+      listed.length === 0 ? "empty complete listing" : "later visible run",
+      async () => {
+        const rig = new Fixture();
+        await rig.pass("sent").evaluate(SUBJECT, "advance");
+        const ref = rig.request().ref;
+        rig.runs.set(ref, listed);
+        rig.unreadableRunIds.add(RUN_1.id);
+        rig.verdicts.set(RUN_2.id, "passed");
+        rig.now += REVIEW_BOUND_MS;
+        const held = await rig.pass("acknowledged-unreadable").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.deepEqual(held, {
+          kind: "waiting",
+          reason: "fixture acknowledged run unavailable",
+        });
+        assert.deepEqual(rig.readRunIds, [RUN_1.id]);
+        assert.deepEqual(rig.verified, []);
+        assert.deepEqual(rig.sends, [ref]);
+
+        rig.unreadableRunIds.clear();
+        rig.verdicts.set(RUN_1.id, "failed");
+        const resolved = await rig.pass("read-acknowledged").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(resolved.kind, "failed");
+        assert.deepEqual(rig.state().canonical, RUN_1);
+        assert.deepEqual(rig.state().duplicates, listed.map(({ id }) => id));
+        assert.deepEqual(rig.readRunIds, [RUN_1.id, RUN_1.id]);
+        assert.deepEqual(rig.sends, [ref]);
+      },
+    );
+  }
 });
 
-Deno.test("private gate adopts the first visible valid run without discarding an unseen acknowledgement", async () => {
+Deno.test("private gate adopts an unacknowledged run that becomes visible at the retry write", async () => {
   const rig = new Fixture();
-  rig.nextRun = RUN_2;
-  await rig.pass("sent").evaluate(SUBJECT, "advance");
+  rig.nextRun = null;
+  await rig.pass("interrupted").evaluate(SUBJECT, "advance");
   const ref = rig.request().ref;
-  rig.runs.set(ref, [RUN_1]);
+  rig.now += REVIEW_BOUND_MS;
+  rig.nextRun = RUN_2;
   rig.verdicts.set(RUN_1.id, "passed");
-  const observed = await rig.pass("list").evaluate(SUBJECT, "advance");
+  rig.beforeDispatchWrite = () => rig.runs.set(ref, [RUN_1]);
+
+  const observed = await rig.pass("retry").evaluate(SUBJECT, "advance");
   assert.equal(observed.kind, "passed");
   assert.deepEqual(rig.state().canonical, RUN_1);
-  assert.equal(rig.state().sends[0].runId, RUN_2.id);
   assert.deepEqual(rig.sends, [ref]);
+});
+
+Deno.test("private gate refuses a retry when an earlier acknowledgement is saved during the final listing", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  await rig.pass("interrupted").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  rig.now += REVIEW_BOUND_MS;
+  rig.nextRun = RUN_2;
+
+  rig.beforeDispatchWrite = () => {
+    rig.beforeListingResult = async () => {
+      const saved = await rig.store.read(request.key);
+      assert(saved.ok && saved.value.value);
+      const { revision, value } = saved.value;
+      const [original, ...otherSends] = value.sends;
+      assert.equal(
+        (await rig.store.write(revision, {
+          ...value,
+          sends: [{ ...original, runId: RUN_1.id }, ...otherSends],
+        })).ok,
+        true,
+      );
+    };
+  };
+
+  const held = await rig.pass("retry").evaluate(SUBJECT, "advance");
+  assert.deepEqual(held, {
+    kind: "waiting",
+    reason: "private gate dispatch intent changed",
+  });
+  assert.deepEqual(rig.sends, [request.ref]);
+  assert.equal(rig.state().sends[0].runId, RUN_1.id);
+});
+
+Deno.test("private gate closes terminal unproven generations and parks at the existing repeat failure bound", async () => {
+  const rig = new Fixture();
+  const refs: string[] = [];
+  for (
+    let generation = 0;
+    generation < REPEAT_FAILURE_PARK_THRESHOLD;
+    generation++
+  ) {
+    const run = { id: 50 + generation, runNumber: 5 + generation, attempt: 1 };
+    rig.nextRun = run;
+    await rig.pass(`send-${generation}`).evaluate(SUBJECT, "advance");
+    const saved = rig.state();
+    refs.push(saved.request.ref);
+    assert.equal(saved.request.generation ?? 0, generation);
+    rig.unproven.set(run.id, "run_cancelled");
+
+    const outcome = await rig.pass(`finish-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.deepEqual(rig.state(saved.request.key).unproven, {
+      at: rig.now,
+      reason: "run_cancelled",
+    });
+    assert(outcome.kind === "parked" || outcome.kind === "waiting");
+    assert.equal(
+      outcome.kind,
+      generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ? "parked" : "waiting",
+    );
+    assert.match(outcome.reason, /run_cancelled/);
+    await rig.pass(`too-soon-${generation}`).evaluate(SUBJECT, "advance");
+    assert.deepEqual(rig.sends, refs);
+    rig.now += REVIEW_BOUND_MS;
+  }
+  assert.equal(new Set(refs).size, REPEAT_FAILURE_PARK_THRESHOLD);
+  const parked = await rig.pass("later").evaluate(SUBJECT, "advance");
+  assert.equal(parked.kind, "parked");
+  assert.deepEqual(rig.sends, refs);
+});
+
+Deno.test("private gate adopts one fully proved orphan run and holds orphan staging without exact evidence", async (t) => {
+  for (
+    const variant of [
+      "verified",
+      "terminal unproven",
+      "never started",
+      "ambiguous jobs",
+      "no run",
+      "duplicate runs",
+      "contradictory proof",
+    ]
+  ) {
+    await t.step(variant, async () => {
+      const rig = new Fixture();
+      await rig.pass("initial").evaluate(SUBJECT, "advance");
+      const request = rig.request();
+      rig.evidence.clear();
+      rig.verdicts.set(RUN_1.id, "passed");
+      const terminal = variant === "terminal unproven"
+        ? "run_cancelled"
+        : variant === "never started"
+        ? "never_started"
+        : undefined;
+      if (terminal !== undefined) rig.unproven.set(RUN_1.id, terminal);
+      if (variant === "ambiguous jobs") {
+        rig.unproven.set(RUN_1.id, "job_unproven");
+      }
+      if (variant === "no run") rig.runs.delete(request.ref);
+      if (variant === "duplicate runs") {
+        rig.runs.set(request.ref, [RUN_1, RUN_2]);
+      }
+      if (variant === "contradictory proof") rig.badReceipt = true;
+
+      const recovered = await rig.pass("recover-orphan").evaluate(
+        SUBJECT,
+        "advance",
+      );
+      if (variant === "verified") {
+        assert.equal(recovered.kind, "passed");
+        const adopted = rig.state(request.key);
+        assert.equal(adopted.adopted, true);
+        assert.deepEqual(adopted.canonical, RUN_1);
+        assert.deepEqual(adopted.sends, []);
+      } else if (terminal !== undefined) {
+        assert(recovered.kind === "waiting");
+        assert(recovered.reason.includes(terminal));
+        const adopted = rig.state(request.key);
+        assert.equal(adopted.adopted, true);
+        assert.deepEqual(adopted.canonical, RUN_1);
+        assert.deepEqual(adopted.unproven, {
+          at: rig.now,
+          reason: terminal,
+        });
+        await rig.pass("too-soon").evaluate(SUBJECT, "advance");
+      } else {
+        assert.equal(recovered.kind, "waiting");
+        assert(!rig.evidence.has(request.key));
+      }
+      assert.deepEqual(rig.sends, [request.ref]);
+      assert.equal(rig.stageCalls, 1);
+      if (terminal !== undefined) {
+        rig.now += REVIEW_BOUND_MS;
+        rig.nextRun = RUN_2;
+        await rig.pass("after-settlement").evaluate(SUBJECT, "advance");
+        assert.equal(rig.sends.length, 2);
+        assert.notEqual(rig.sends[1], request.ref);
+      }
+    });
+  }
 });
 
 Deno.test("private gate holds if a complete listing omits its observed canonical run", async () => {
   const rig = new Fixture();
+  rig.dispatchInterrupted = true;
   await rig.pass("sent").evaluate(SUBJECT, "advance");
   await rig.pass("observe").evaluate(SUBJECT, "advance");
   assert.deepEqual(rig.state().canonical, RUN_1);
@@ -503,7 +726,7 @@ Deno.test("private gate revalidates a closed pull, moved head/base and edited ta
   ) {
     await t.step(reason, async () => {
       const rig = new Fixture();
-      rig.driftOnValidation = { at: 2, reason };
+      rig.driftOnValidation = { at: 3, reason };
       const result = await rig.pass("drift").evaluate(SUBJECT, "advance");
       assert.deepEqual(result, { kind: "waiting", reason });
       assert.equal(rig.state().sends.length, 1);
@@ -637,8 +860,159 @@ Deno.test("private gate makes no request for unqualified enrollment or changed C
   rig.changedCi = true;
   assert.deepEqual(await rig.pass("changed-ci").evaluate(SUBJECT, "advance"), {
     kind: "changed_ci",
+    paths: [".github/workflows/ci.yml"],
   });
   assert.equal(rig.writes, 0);
   assert.equal(rig.stageCalls, 0);
   assert.deepEqual(rig.sends, []);
+});
+
+Deno.test("private gate tests the base once across repairs and reuses an exact tree receipt without commenting", async (t) => {
+  const sibling = {
+    ...SUBJECT,
+    workId: "another-repair",
+    issueNumber: 9,
+    pullNumber: 10,
+  };
+  await t.step(
+    "one separate base request across admitted repairs",
+    async () => {
+      const rig = new Fixture();
+      const started = await rig.pass("start-base").evaluateBase?.(
+        SUBJECT,
+        "advance",
+      );
+      assert.equal(started?.kind, "waiting");
+      const request = rig.request();
+      assert.equal(request.binding.kind, "base");
+      assert.equal(rig.state().attributionWorkId, SUBJECT.workId);
+      assert.deepEqual(rig.sends, [request.ref]);
+
+      rig.verdicts.set(RUN_1.id, "passed");
+      const complete = await rig.pass("base-result").evaluateBase?.(
+        sibling,
+        "advance",
+      );
+      assert.deepEqual(complete, { kind: "passed" });
+      assert.deepEqual(rig.sends, [request.ref]);
+      assert.equal(rig.commentCreates, 0);
+      assert.equal(rig.evidence.size, 1);
+    },
+  );
+
+  await t.step(
+    "prior candidate receipt on the same qualified tree",
+    async () => {
+      const rig = new Fixture();
+      await rig.pass("start-candidate").evaluate(SUBJECT, "advance");
+      const candidate = rig.request();
+      rig.verdicts.set(RUN_1.id, "passed");
+      assert.equal(
+        (await rig.pass("finish-candidate").evaluate(SUBJECT, "advance")).kind,
+        "passed",
+      );
+      assert.deepEqual(
+        await rig.pass("reuse-tree").evaluateBase?.(sibling, "advance"),
+        { kind: "passed" },
+      );
+      assert.deepEqual(rig.sends, [candidate.ref]);
+      assert.equal(rig.commentCreates, 1);
+
+      rig.nextRun = RUN_2;
+      const changedCoverage = {
+        ...ENROLLMENT,
+        workflowBlob: asGitSha("f".repeat(40)),
+      };
+      const newBase = await rig.pass(
+        "different-workflow",
+        rig.now,
+        changedCoverage,
+      ).evaluateBase?.(sibling, "advance");
+      assert.equal(newBase?.kind, "waiting");
+      assert.equal(rig.sends.length, 2);
+      assert.notEqual(rig.request().ref, candidate.ref);
+    },
+  );
+});
+
+Deno.test("private gate reconciles a late earlier base run before using a saved verdict", async (t) => {
+  const current = { ...SUBJECT, base: asGitSha("e".repeat(40)) };
+
+  for (
+    const prior of [
+      "current attribution",
+      "earlier attribution",
+      "candidate receipt",
+    ] as const
+  ) {
+    await t.step(prior, async () => {
+      const rig = new Fixture();
+      const subject = prior === "current attribution" ? current : SUBJECT;
+      const execute = (pass: string) =>
+        prior === "candidate receipt"
+          ? rig.pass(pass).evaluate(subject, "advance")
+          : rig.pass(pass).evaluateBase(subject, "advance");
+
+      rig.nextRun = null;
+      assert.equal(
+        (await execute("first-send-unacknowledged")).kind,
+        "waiting",
+      );
+      const request = rig.request();
+      rig.now += REVIEW_BOUND_MS;
+      rig.nextRun = RUN_2;
+      rig.verdicts.set(RUN_2.id, "passed");
+      assert.equal((await execute("retry-acknowledged")).kind, "waiting");
+      assert.equal((await execute("settle-green")).kind, "passed");
+      assert.deepEqual(rig.state(request.key).canonical, RUN_2);
+
+      if (prior === "current attribution") {
+        const alternate = { id: 72, runNumber: 12, attempt: 1 };
+        rig.nextRun = alternate;
+        rig.verdicts.set(alternate.id, "passed");
+        assert.equal(
+          (await rig.pass("alternate-candidate").evaluate(current, "advance"))
+            .kind,
+          "waiting",
+        );
+        assert.equal(
+          (await rig.pass("settle-alternate").evaluate(current, "advance"))
+            .kind,
+          "passed",
+        );
+      }
+
+      rig.runs.set(request.ref, [RUN_1, RUN_2]);
+      rig.verdicts.set(RUN_1.id, "failed");
+      const sends = rig.sends.length;
+      const observed = await rig.pass("read-late-earlier").evaluateBase(
+        current,
+        "verify",
+      );
+      assert.equal(observed.kind, "waiting");
+      assert.equal(rig.sends.length, sends);
+
+      if (prior === "current attribution") {
+        assert.deepEqual(
+          await rig.pass("reconcile-exact").evaluateBase(current, "advance"),
+          { kind: "failed" },
+        );
+        assert.deepEqual(rig.state(request.key).canonical, RUN_1);
+        assert.equal(rig.state(request.key).receipt?.outcome, "failed");
+        assert.equal(rig.sends.length, sends);
+      } else {
+        rig.nextRun = { id: 73, runNumber: 13, attempt: 1 };
+        assert.equal(
+          (await rig.pass("bind-independent-base").evaluateBase(
+            current,
+            "advance",
+          )).kind,
+          "waiting",
+        );
+        assert.equal(rig.sends.length, sends + 1);
+        assert.notEqual(rig.request().ref, request.ref);
+        assert.equal(rig.request().binding.kind, "base");
+      }
+    });
+  }
 });

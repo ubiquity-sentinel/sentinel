@@ -23,9 +23,16 @@ import {
 } from "../contracts/release.ts";
 import type { ReviewReceiptV1 } from "../contracts/review-receipt.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import { candidateBranch, mergeIntentKey, releaseRequestId } from "./keys.ts";
+import {
+  candidateBranch,
+  mergeIntentKey,
+  privateGateMergeIntentKey,
+  releaseRequestId,
+} from "./keys.ts";
+import { settlePrivateGateLanding } from "./private-gate-landing.ts";
 import { completeHumanMerge } from "./human-merge.ts";
 import { parkForOwnerMerge } from "./loop-owner-landing.ts";
+import { withOwnerLanding } from "./owner-landing.ts";
 import { ensureBaseRefreshIntent } from "./loop-base-refresh.ts";
 import { CHECK_POLL_MS, checkGithubCooldown } from "./loop-bounds.ts";
 import { gateDeliveryOnChecks } from "./loop-checks.ts";
@@ -262,6 +269,14 @@ export async function executeMerge(
     ? undefined
     : await gateReviewedDelivery(privateGate, deps, context, record, mergeTask);
   if (gate?.kind === "step") return gate.step;
+  if (gate?.kind === "changed_ci") {
+    return parkForOwnerMerge(
+      deps,
+      context,
+      withOwnerLanding(clearIntent(record, now), gate.paths, now),
+      now,
+    );
+  }
   if (gate?.kind !== "passed") {
     const ciGate = await gateDeliveryOnChecks(
       deps,
@@ -271,12 +286,6 @@ export async function executeMerge(
       "merge",
     );
     if (ciGate !== null) return ciGate;
-    if (gate?.kind === "changed_ci") {
-      return {
-        kind: "deferred",
-        detail: "private gate: CI change requires owner landing",
-      };
-    }
   }
   // A protected-path change is reviewed and tested, but only its owner
   // merges it: no merge intent, no merge call.
@@ -309,7 +318,13 @@ export async function executeMerge(
   }
   const intent = {
     kind: "merge" as const,
-    key: mergeIntentKey(record.target.pr!, record.target.head!),
+    key: gate?.kind === "passed"
+      ? privateGateMergeIntentKey(
+        record.target.pr!,
+        record.target.head!,
+        gate.proof.reference,
+      )
+      : mergeIntentKey(record.target.pr!, record.target.head!),
     startedAt: now,
     branch: hasTakeoverCustody(record)
       ? record.target.branch
@@ -537,6 +552,13 @@ export async function handleMergeOutcome(
 ): Promise<StepResultV1> {
   const now = deps.clock.now();
   if (outcome.outcome === "merged") {
+    const proofWait = await settlePrivateGateLanding(
+      deps,
+      context,
+      record,
+      outcome.mergeSha,
+    );
+    if (proofWait !== null) return proofWait;
     return await persistMergedDelivery(
       deps,
       context,
@@ -786,7 +808,10 @@ export async function reconcileMergeIntent(
       deps.github.privateGate !== undefined &&
       (pull.number !== record.target.pr ||
         pull.headRef !== record.target.branch ||
-        pull.head !== record.target.head)
+        (pull.head !== record.target.head &&
+          (record.intent?.kind !== "merge" ||
+            record.intent.key !==
+              mergeIntentKey(record.target.pr, record.target.head))))
     ) {
       return persistWork(
         deps,

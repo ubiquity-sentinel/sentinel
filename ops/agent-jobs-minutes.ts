@@ -1,4 +1,8 @@
 import type { AgentJobRunner, AgentJobsPlanV1 } from "./agent-jobs-plan.ts";
+import {
+  type EnrolledGateMinutes,
+  PRIVATE_GATE_MONTH_MINUTES_PARTIAL,
+} from "./private-gate-minutes-main.ts";
 
 const PRIVATE_INCLUDED_MINUTES = 2_000;
 const RUNNER_MULTIPLIER: Readonly<Record<AgentJobRunner, number>> = {
@@ -41,7 +45,7 @@ export async function readPrivateActionsMinutes(
   token: string,
   now: number,
   ghScratch: string,
-  readGateMinutes?: (month: string) => Promise<number>,
+  readGateMinutes?: (month: string) => Promise<EnrolledGateMinutes>,
 ): Promise<number> {
   const month = new Date(now).toISOString().slice(0, 7) + "-01";
   const output = await new Deno.Command("bash", {
@@ -65,9 +69,16 @@ export async function readPrivateActionsMinutes(
   }).output();
   const stdout = new TextDecoder().decode(output.stdout).trim();
   if (!output.success || !/^(0|[1-9][0-9]*)$/.test(stdout)) return NaN;
-  const gateMinutes = readGateMinutes === undefined
-    ? 0
+  const gate = readGateMinutes === undefined
+    ? { minutes: 0, partial: false }
     : await readGateMinutes(month);
-  const total = Number(stdout) + gateMinutes;
-  return gateMinutes >= 0 && Number.isSafeInteger(total) ? total : NaN;
+  const total = Number(stdout) + gate.minutes;
+  if (gate.minutes < 0 || !Number.isSafeInteger(total)) return NaN;
+  if (gate.partial) {
+    console.warn(
+      `${PRIVATE_GATE_MONTH_MINUTES_PARTIAL} (measured subtotal=${total})`,
+    );
+    return NaN;
+  }
+  return total;
 }

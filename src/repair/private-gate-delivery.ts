@@ -1,15 +1,19 @@
 /** Gate admission for a reviewed, published issue candidate on an enrolled target. */
+import type { GitSha } from "../contracts/brands.ts";
 import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
 import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type {
   PrivateGateDeliveryPortV1,
   PrivateGateMergeProofV1,
+  PrivateGateMergeReceiptReferenceV1,
   PrivateGateReceiptV1,
   PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
-import type {
-  ReviewReceiptV1,
-  ReviewTaskStatementV1,
+import {
+  checkReviewTaskStatement,
+  type ReviewReceiptV1,
+  reviewTaskStatementDigest,
+  type ReviewTaskStatementV1,
 } from "../contracts/review-receipt.ts";
 import {
   allReservationsV1,
@@ -29,17 +33,27 @@ import { sanitizeEvidenceText } from "./ci-evidence-sanitize.ts";
 import { CI_EVIDENCE_FENCE_LABEL } from "./ci-evidence-render.ts";
 import { headCiChange } from "./ci-success-rule.ts";
 import { completeHumanMerge } from "./human-merge.ts";
+import { isLocalRepairIssue, issueAuthorAdmitted } from "./issue-admission.ts";
 import {
+  parkUnprovenPrivateGate,
   routeFailedDeliveryChecks,
   routeGateFailure,
 } from "./loop-ci-correction.ts";
-import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
+import {
+  DELIVERY_QUEUE_DEFERRED_PREFIX,
+  deliveryQueueDeferral,
+} from "./loop-delivery-queue.ts";
 import { checkExistingPrCustody } from "./loop-existing-pr.ts";
 import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
 import { standingReviewAttempt } from "./loop-review-records.ts";
-import { reviewOperationKey, reviewReceiptId } from "./keys.ts";
+import {
+  mergeIntentKey,
+  privateGateMergeIntentKey,
+  privateGateReceiptReference,
+  reviewOperationKey,
+  reviewReceiptId,
+} from "./keys.ts";
 import { persistWork } from "./loop-state.ts";
-import { readReviewTaskStatement } from "./loop-task-context.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
@@ -47,6 +61,8 @@ import type {
 } from "./loop-types.ts";
 import { capChars } from "./ci-evidence-sanitize.ts";
 import { MAX_CORRECTION_FINDING_CHARS } from "./review-feedback.ts";
+import { reviewAuthorizesMerge } from "./review-gate.ts";
+import { privateGateQueueAhead } from "./private-gate-delivery-queue.ts";
 import {
   evaluatePrivateGate,
   privateGateTargetCheckState,
@@ -141,7 +157,8 @@ export async function readPrivateGateSubject(
   const issueNumber = record.related.issueNumber;
   if (
     config === null || pr === null || head === null || branch === null ||
-    issueNumber === null || record.source.kind !== "issue"
+    issueNumber === null || record.source.kind !== "issue" ||
+    record.source.id !== String(issueNumber)
   ) return { kind: "waiting", reason: "published task identity unavailable" };
   const baseRef = config.baseBranch;
   const read = await deps.github.readPullRequest(pr);
@@ -165,10 +182,19 @@ export async function readPrivateGateSubject(
   if (!published.ok || published.value?.sha !== head) {
     return { kind: "waiting", reason: "published head unavailable or changed" };
   }
-  const task = await readReviewTaskStatement(deps, record);
-  if (task === null || typeof task !== "object") {
+  const readIssue = await deps.github.readIssue(issueNumber);
+  const issue = readIssue.ok ? readIssue.value : null;
+  if (
+    issue === null || issue.number !== issueNumber || issue.state !== "open" ||
+    !issueAuthorAdmitted(issue) || !isLocalRepairIssue(issue)
+  ) return { kind: "waiting", reason: "current open task unavailable" };
+  const text = { issueNumber, title: issue.title, body: issue.body };
+  const digest = await reviewTaskStatementDigest(text);
+  const checked = await checkReviewTaskStatement({ ...text, digest });
+  if (!checked.ok) {
     return { kind: "waiting", reason: "current open task unavailable" };
   }
+  const task = checked.statement;
   if (authorizedDigest !== undefined && task.digest !== authorizedDigest) {
     return { kind: "waiting", reason: "task changed after review" };
   }
@@ -198,10 +224,12 @@ export async function readPrivateGateSubject(
 
 type GateAdmission =
   | { kind: "step"; step: StepResultV1 }
-  | { kind: "changed_ci" }
+  | { kind: "changed_ci"; paths: readonly string[] }
   | {
     kind: "passed";
-    proof: PrivateGateMergeProofV1;
+    proof: PrivateGateMergeProofV1 & {
+      reference: PrivateGateMergeReceiptReferenceV1;
+    };
     beforeWrite(): Promise<StepResultV1 | null>;
   };
 
@@ -226,6 +254,95 @@ async function waitForGate(
     : saved;
 }
 
+/** A person or an unhealthy check can remove a peer from the current line. */
+async function verifiedPrivateGatePeer(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  peer: WorkRecordV1,
+): Promise<boolean> {
+  if (
+    peer.nextStep !== "delivery" &&
+    (peer.nextStep !== "review" || peer.wait !== null)
+  ) return false;
+  const review = await currentMergeReviewReceipt(context.snapshot, peer);
+  if (review === null) return false;
+  const live = await readPrivateGateSubject(deps, peer);
+  if (
+    live.kind !== "current" ||
+    !reviewAuthorizesMerge(
+      review,
+      peer,
+      deps.github.reviewerIdentity,
+      live.task,
+    )
+  ) return false;
+  const { pr, head } = peer.target;
+  const intent = peer.intent;
+  if (
+    intent !== null &&
+    (pr === null || head === null || intent.requestId !== review.requestId ||
+      intent.resultId !== review.resultId)
+  ) return false;
+  if (await checkExistingPrCustody(deps, context, peer, "merge") !== null) {
+    return false;
+  }
+  if (await headCiChange(deps, peer) !== "none") return false;
+  const checks = await deps.github.readChecks(
+    live.subject.head,
+    undefined,
+    { includeAllRuns: true },
+  );
+  if (
+    !checks.ok || checks.value.head !== live.subject.head ||
+    privateGateTargetCheckState(peer.repository, checks.value.checks).kind !==
+      "ready" ||
+    deps.clock.now() >= context.bounds.runDeadline
+  ) return false;
+  const verified = await evaluatePrivateGate(
+    gate,
+    live.subject,
+    "verify",
+    peer.repository,
+  );
+  if (verified.kind !== "passed") return false;
+  const { pullNumber } = live.subject;
+  return intent === null ||
+    intent.key === mergeIntentKey(pullNumber, live.subject.head) ||
+    intent.key === privateGateMergeIntentKey(
+        pullNumber,
+        live.subject.head,
+        privateGateReceiptReference(verified.receipt),
+      );
+}
+
+async function privateGateDeliveryOrder(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  base: GitSha,
+): Promise<StepResultV1 | null> {
+  const deadlineReached = () => deps.clock.now() >= context.bounds.runDeadline;
+  const ahead = await privateGateQueueAhead(
+    context.snapshot,
+    record,
+    base,
+    deadlineReached,
+    (peer) => verifiedPrivateGatePeer(gate, deps, context, peer),
+  );
+  if (deadlineReached()) {
+    return {
+      kind: "margin",
+      detail: "private gate crossed the merge deadline",
+    };
+  }
+  return ahead === null ? null : {
+    kind: "deferred",
+    detail: `${DELIVERY_QUEUE_DEFERRED_PREFIX}${ahead.id} goes first`,
+  };
+}
+
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */
 export async function gateReviewedDelivery(
   gate: PrivateGateDeliveryPortV1,
@@ -240,6 +357,8 @@ export async function gateReviewedDelivery(
   });
   const wait = async (reason: string) =>
     step(await waitForGate(deps, context, record, reason));
+  const park = async (reason: string) =>
+    step(await parkUnprovenPrivateGate(deps, context, record, reason));
   if (task === null) return wait("task-bound review unavailable");
   const live = await readPrivateGateSubject(deps, record, task.digest);
   switch (live.kind) {
@@ -290,7 +409,11 @@ export async function gateReviewedDelivery(
       "verify",
       record.repository,
     );
-    return plan.kind === "waiting" ? wait(plan.reason) : { kind: "changed_ci" };
+    if (plan.kind === "parked") return park(plan.reason);
+    if (plan.kind === "changed_ci") return plan;
+    return wait(
+      plan.kind === "waiting" ? plan.reason : "CI change proof unavailable",
+    );
   }
   if (change === "unknown") return wait("candidate change set unavailable");
 
@@ -306,7 +429,22 @@ export async function gateReviewedDelivery(
     record.repository,
     result.value.checks,
   );
-  if (target.kind === "failed") {
+  if (deps.clock.now() >= context.bounds.runDeadline) {
+    return step({
+      kind: "margin",
+      detail: "private gate crossed the run deadline",
+    });
+  }
+  const decision = await evaluatePrivateGate(
+    gate,
+    live.subject,
+    target.kind === "failed" ? "verify" : "advance",
+    record.repository,
+  );
+  if (
+    target.kind === "failed" && decision.kind !== "changed_ci" &&
+    decision.kind !== "parked"
+  ) {
     return step(
       await routeFailedDeliveryChecks(
         deps,
@@ -318,37 +456,32 @@ export async function gateReviewedDelivery(
       ),
     );
   }
-  if (deps.clock.now() >= context.bounds.runDeadline) {
-    return step({
-      kind: "margin",
-      detail: "private gate crossed the run deadline",
-    });
-  }
-  const decision = await evaluatePrivateGate(
-    gate,
-    live.subject,
-    "advance",
-    record.repository,
-  );
   switch (decision.kind) {
     case "changed_ci":
       return decision;
     case "waiting":
       return wait(decision.reason);
+    case "parked":
+      return park(decision.reason);
     case "failed":
-      return step(await routeGateFailure(deps, context, record));
+      return step(await routeGateFailure(deps, context, record, live.subject));
     case "passed": {
       if (target.kind === "waiting") return wait("target checks still running");
       const deliveryOrder = () =>
-        record.intent?.kind === "merge"
-          ? null
-          : deliveryQueueDeferral(deps, context, record, live.subject.base);
-      const ahead = deliveryOrder();
+        privateGateDeliveryOrder(
+          gate,
+          deps,
+          context,
+          record,
+          live.subject.base,
+        );
+      const ahead = await deliveryOrder();
       if (ahead !== null) return step(ahead);
       const { workId, tree } = decision.receipt.request.binding;
+      const reference = privateGateReceiptReference(decision.receipt);
       return {
         kind: "passed",
-        proof: { workId, tree },
+        proof: { workId, tree, reference },
         beforeWrite: async () => {
           const current = await readPrivateGateSubject(
             deps,
@@ -369,7 +502,10 @@ export async function gateReviewedDelivery(
           );
           if (
             verified.kind !== "passed" ||
-            verified.receipt.request.binding.tree !== tree
+            verified.receipt.request.binding.tree !== tree ||
+            verified.receipt.request.key !== reference.requestKey ||
+            verified.receipt.run.id !== reference.runId ||
+            verified.receipt.run.attempt !== reference.attempt
           ) {
             return {
               kind: "deferred",
@@ -391,6 +527,8 @@ export async function gateReviewedDelivery(
               detail: "private gate: target checks no longer authorize merge",
             };
           }
+          const ahead = await deliveryOrder();
+          if (ahead !== null) return ahead;
           const beforeIntent = await readPrivateGateSubject(
             deps,
             record,
@@ -408,7 +546,7 @@ export async function gateReviewedDelivery(
               detail: "private gate crossed the merge deadline",
             };
           }
-          return deliveryOrder();
+          return null;
         },
       };
     }

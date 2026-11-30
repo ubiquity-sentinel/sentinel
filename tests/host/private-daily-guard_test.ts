@@ -317,7 +317,7 @@ Deno.test("private daily guard: bills the same inputs and paces dispatch within 
   }
 });
 
-Deno.test("private daily guard includes enrolled gate estimates and discloses partial usage", async () => {
+Deno.test("private daily guard holds when enrolled usage is partial and reports the subtotal", async () => {
   const held = await run({
     SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
     GATE_ESTIMATE: "9 complete",
@@ -333,10 +333,9 @@ Deno.test("private daily guard includes enrolled gate estimates and discloses pa
     GATE_ESTIMATE: "6 partial",
   });
   assert.equal(partial.code, 0);
-  assert.equal(partial.dispatches.length, 1);
+  assert.deepEqual(partial.dispatches, []);
   assert.equal(
     partial.out,
-    "gate monthly Actions minutes estimate is partial\n" +
-      "month-to-date billed minutes (estimate): used=117 allowance=120 decision=dispatch\n",
+    "no cycle: gate monthly Actions minutes estimate is partial (measured subtotal=117)\n",
   );
 });

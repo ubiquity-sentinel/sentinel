@@ -13,6 +13,7 @@ import type { GitSha } from "../../src/contracts/brands.ts";
 import { type GitHubCheckV1, portOk } from "../../src/contracts/ports.ts";
 import { parseRepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.ts";
 import {
+  type PrivateGateBaseDecisionV1,
   type PrivateGateBindingV1,
   privateGateKey,
   privateGateRef,
@@ -163,7 +164,9 @@ Deno.test("matrix planner: a hosted run grants the CI correction cell its rollba
   }
 });
 
-Deno.test("hosted matrix planner reserves one correction from the exact red private gate with no native jobs", async () => {
+async function assertPrivateGateCorrectionPlan(
+  baseVerdict?: PrivateGateBaseDecisionV1,
+) {
   const { title, body } = issueRow(401);
   const taskDigest = await reviewTaskStatementDigest({
     issueNumber: 401,
@@ -186,8 +189,19 @@ Deno.test("hosted matrix planner reserves one correction from the exact red priv
     rig.github.readChecks = (head) =>
       Promise.resolve(portOk({ head, checks: [] }));
     const observations: PrivateGateSubjectV1[] = [];
+    const baseObservations: PrivateGateSubjectV1[] = [];
     Object.assign(rig.github, {
       privateGate: {
+        ...(baseVerdict === undefined ? {} : {
+          evaluateBase(
+            subject: PrivateGateSubjectV1,
+            mode: "advance" | "verify",
+          ) {
+            assert.equal(mode, "verify");
+            baseObservations.push(subject);
+            return Promise.resolve(baseVerdict);
+          },
+        }),
         async evaluate(
           subject: PrivateGateSubjectV1,
           mode: "advance" | "verify",
@@ -242,7 +256,6 @@ Deno.test("hosted matrix planner reserves one correction from the exact red priv
       options: { ...rig.planOptions(), githubForRepository: () => rig.github },
       planPath,
     });
-    assert.equal(report.plan.cells.length, 1, JSON.stringify(report));
     assert.deepEqual(observations, [{
       workId: record.id,
       pullNumber: 7,
@@ -253,26 +266,59 @@ Deno.test("hosted matrix planner reserves one correction from the exact red priv
       baseRef,
       headRef: branch,
     }]);
-    const request = report.plan.cells[0]!.request;
-    assert.equal(request.checkoutBase, SHA2);
-    assert.match(
-      request.reviewFindings![0]!.message,
-      /fixture SQL assertion failed/,
+    assert.deepEqual(
+      baseObservations,
+      baseVerdict === undefined ? [] : observations,
     );
+    const after = await snapshot(rig);
+    if (baseVerdict?.kind === "passed") {
+      assert.equal(report.plan.cells.length, 1, JSON.stringify(report));
+      const request = report.plan.cells[0]!.request;
+      assert.equal(request.checkoutBase, SHA2);
+      assert.match(
+        request.reviewFindings![0]!.message,
+        /fixture SQL assertion failed/,
+      );
+      assert.equal(after.work[0].intent?.kind, "implementation");
+      assert.equal(after.reservations.length, 1);
+      assert.equal(after.reservations[0].purpose, "retry");
+    } else {
+      assert.deepEqual(report.plan.cells, []);
+      assert.deepEqual(after.reservations, []);
+      assert.equal(after.work[0].nextStep, "delivery");
+      assert.equal(after.work[0].intent, null);
+      assert.equal(
+        after.work[0].wait?.reason,
+        baseVerdict?.kind === "failed" ? "backoff" : "ci_pending",
+      );
+    }
     const artifact = await Deno.readTextFile(planPath);
     assert.doesNotMatch(
       artifact,
       /example-org|SENTINEL_PRIVATE_GATE|workflow_dispatch/,
-    );
-    assert.equal(
-      (await snapshot(rig)).reservations.filter(({ purpose }) =>
-        purpose === "retry"
-      ).length,
-      1,
     );
     assert.deepEqual(rig.github.pushes, []);
     assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.cleanup();
   }
+}
+
+Deno.test("hosted matrix planner reserves one correction from the exact red private gate with no native jobs", () =>
+  assertPrivateGateCorrectionPlan({ kind: "passed" }));
+
+Deno.test("hosted matrix planner holds gate corrections without a proven green base", async (t) => {
+  await t.step("missing base reader", () => assertPrivateGateCorrectionPlan());
+  await t.step(
+    "unproven base gate",
+    () =>
+      assertPrivateGateCorrectionPlan({
+        kind: "waiting",
+        reason: "base verdict unproven",
+      }),
+  );
+  await t.step(
+    "red base gate",
+    () => assertPrivateGateCorrectionPlan({ kind: "failed" }),
+  );
 });

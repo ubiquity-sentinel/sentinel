@@ -49,9 +49,10 @@ export function createHostedSourceReads(
         ref,
       );
     },
-    async readIssueFacts(number: number) {
+    async readIssueFacts(number: number, requireLabels = false) {
       return parseHostedIssueFacts(
         await request("GET", `/repos/${scope}/issues/${number}`),
+        requireLabels,
       );
     },
   };

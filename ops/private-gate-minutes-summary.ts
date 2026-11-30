@@ -1,4 +1,6 @@
 import type {
+  PrivateGateBaseBindingV1,
+  PrivateGateExecutionBindingV1,
   PrivateGateReceiptV1,
   PrivateGateStateV1,
 } from "../src/contracts/private-gate.ts";
@@ -21,10 +23,12 @@ export interface DeliveredPrivateGateRepairV1 {
 export interface PrivateGateCycleMinutesInputV1 {
   delivered: readonly DeliveredPrivateGateRepairV1[];
   observedRequests?: readonly PrivateGateStateV1[];
+  attributionRequests?: readonly PrivateGateStateV1<PrivateGateBaseBindingV1>[];
   open: OpenPrivateGateMinutesV1;
 }
 
 interface RequestMinutes {
+  runs: number;
   minutes: number;
   duplicateMinutes: number;
   duplicateRuns: number;
@@ -38,9 +42,16 @@ export interface PrivateGateCycleMinutesV1 {
   duplicateMinutes: number;
   duplicateRuns: number;
   incompleteRequests: number;
+  attribution?: {
+    requests: number;
+    runs: number;
+    minutes: number;
+    complete: boolean;
+  };
 }
 
 const EMPTY_REQUEST: RequestMinutes = {
+  runs: 0,
   minutes: 0,
   duplicateMinutes: 0,
   duplicateRuns: 0,
@@ -48,7 +59,7 @@ const EMPTY_REQUEST: RequestMinutes = {
 };
 
 async function readRequestMinutes(
-  state: PrivateGateStateV1,
+  state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
   scope: PrivateGateMinutesScopeV1,
 ): Promise<RequestMinutes> {
   const { request } = state;
@@ -93,7 +104,7 @@ async function readRequestMinutes(
   // Run numbers increase within a workflow, including after a lost response.
   const canonical = [...runs.values()].sort((a, b) => a.number - b.number)[0]
     ?.run.id;
-  const result = { ...EMPTY_REQUEST, complete };
+  const result = { ...EMPTY_REQUEST, complete, runs: runs.size };
   for (const { run } of runs.values()) {
     const duplicate = run.id !== canonical;
     if (duplicate) result.duplicateRuns++;
@@ -113,12 +124,21 @@ async function readRequestMinutes(
 export async function readPrivateGateCycleMinutes(
   input: PrivateGateCycleMinutesInputV1,
 ): Promise<PrivateGateCycleMinutesV1> {
-  const requests = new Map(
+  const requests = new Map<
+    string,
+    PrivateGateStateV1<PrivateGateExecutionBindingV1>
+  >(
     (input.observedRequests ?? []).map((state) => [state.request.key, state]),
   );
+  const attribution = new Map(
+    (input.attributionRequests ?? []).map((
+      state,
+    ) => [state.request.key, state]),
+  );
+  for (const [key, state] of attribution) requests.set(key, state);
   const delivered = new Map<
     PrivateGateStateV1["request"]["binding"]["workId"],
-    readonly PrivateGateStateV1[] | null
+    readonly PrivateGateStateV1<PrivateGateExecutionBindingV1>[] | null
   >();
   for (const delivery of input.delivered) {
     const { receipt } = delivery;
@@ -138,7 +158,16 @@ export async function readPrivateGateCycleMinutes(
         row.request.binding.target.id !== receipt.request.binding.target.id
       )
     ) history = null;
-    delivered.set(workId, history);
+    delivered.set(
+      workId,
+      history === null ? null : [
+        ...history,
+        ...[...attribution.values()].filter((row) =>
+          row.attributionWorkId === workId &&
+          row.request.binding.target.id === receipt.request.binding.target.id
+        ),
+      ],
+    );
     for (const row of history ?? []) requests.set(row.request.key, row);
   }
 
@@ -185,6 +214,7 @@ export async function readPrivateGateCycleMinutes(
     );
     if (costs.every((result) => result.complete)) measuredRepairs++;
   }
+  const baseCosts = [...attribution.keys()].map((key) => measured.get(key)!);
   return {
     deliveredRepairs: delivered.size,
     measuredRepairs,
@@ -192,13 +222,25 @@ export async function readPrivateGateCycleMinutes(
     duplicateMinutes,
     duplicateRuns,
     incompleteRequests,
+    ...(input.attributionRequests === undefined ? {} : {
+      attribution: {
+        requests: baseCosts.length,
+        runs: baseCosts.reduce((total, item) => total + item.runs, 0),
+        minutes: baseCosts.reduce((total, item) => total + item.minutes, 0),
+        complete: baseCosts.every((item) => item.complete),
+      },
+    }),
   };
 }
 
 export function renderPrivateGateMinutesSummary(
   summary: PrivateGateCycleMinutesV1,
-  coverage: { incompleteDeliveries?: boolean; incompleteRequests?: boolean } =
-    {},
+  coverage: {
+    incompleteDeliveries?: boolean;
+    incompleteRequests?: boolean;
+    landedWithoutReceipt?: number;
+    incompleteAttribution?: boolean;
+  } = {},
 ): string {
   const {
     deliveredRepairs,
@@ -217,11 +259,29 @@ export function renderPrivateGateMinutesSummary(
   const average = deliveredRepairs === 0 || partialRepairs
     ? "unavailable"
     : (deliveredMinutes / deliveredRepairs).toFixed(2);
+  const base = summary.attribution;
+  const partialAttribution = coverage.incompleteAttribution === true ||
+    base?.complete === false;
   return [
     "### Private gate Actions minutes",
     "",
     "Estimates round each completed job and apply its runner weight.",
     "Duplicate totals cover the gate history of repairs updated this cycle.",
+    ...(base === undefined ? [] : [
+      `Base attribution used ${
+        lowerBound(base.runs, partialAttribution)
+      } runs across ${lowerBound(base.requests, partialAttribution)} ${
+        base.requests === 1 ? "request" : "requests"
+      } (${lowerBound(base.minutes, partialAttribution)} estimated minutes).`,
+    ]),
+    ...(coverage.landedWithoutReceipt === undefined ? [] : [
+      `Landed without a verified gate receipt: ${
+        lowerBound(
+          coverage.landedWithoutReceipt,
+          coverage.incompleteDeliveries ?? false,
+        )
+      }.`,
+    ]),
     "",
     "| Gate-delivered repairs | Minutes for those repairs | Minutes per delivered repair | Duplicate dispatch runs observed | Minutes for those duplicates |",
     "| ---: | ---: | ---: | ---: | ---: |",
@@ -240,6 +300,8 @@ export async function emitPrivateGateMinutesSummary(
     stepSummaryPath?: string | null;
     incompleteDeliveries?: boolean;
     incompleteRequests?: boolean;
+    landedWithoutReceipt?: number;
+    incompleteAttribution?: boolean;
     appendFile?: (path: string, text: string) => Promise<void>;
   },
 ): Promise<void> {

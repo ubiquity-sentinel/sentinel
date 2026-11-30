@@ -37,6 +37,7 @@ export interface GitRunResultV1 {
 interface GitByteOptions {
   stdin?: Uint8Array;
   rawOutput?: boolean;
+  timeoutMs?: number;
 }
 
 /**
@@ -106,6 +107,9 @@ export class DenoGitRunner implements GitRunnerV1 {
       stdin: opts.stdin === undefined ? "null" : "piped",
       stdout: "piped",
       stderr: "piped",
+      ...(opts.timeoutMs === undefined
+        ? {}
+        : { signal: AbortSignal.timeout(opts.timeoutMs) }),
     });
     let result: Deno.CommandOutput;
     const stdin = opts.stdin;

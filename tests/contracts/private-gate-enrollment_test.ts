@@ -21,6 +21,7 @@ const first = {
   event: "workflow_dispatch",
   dispatchCoversPullRequest: true,
   expectedJobs: ["verify"],
+  ciPaths: [],
 };
 const peer = {
   ...first,
@@ -32,26 +33,19 @@ const peer = {
 };
 const raw = (...targets: unknown[]) => JSON.stringify({ version: 1, targets });
 
-Deno.test("private gate enrollment records only a boolean base-writer window assertion", () => {
-  for (const value of [true, false, undefined]) {
-    const registry = readPrivateGateEnrollmentV1(
-      privateProfile,
-      raw({ ...first, exclusiveBaseWriterWindow: value }),
-    );
-    assert.equal(registry.enrollments[0]?.exclusiveBaseWriterWindow, value);
-    assert.equal(registry.errors.length, 0);
-  }
+Deno.test("private gate enrollment works with concurrent base writers", () => {
   const registry = readPrivateGateEnrollmentV1(
     privateProfile,
-    raw({ ...first, exclusiveBaseWriterWindow: "true" }, peer),
+    raw({ ...first, exclusiveBaseWriterWindow: false }, peer),
   );
-  assert.equal(registry.lookup(target), "invalid");
-  assert.equal(registry.enrollments[0]?.target.id, peer.target.id);
+  assert.deepEqual(registry.lookup(target), first);
+  assert.deepEqual(registry.lookup(other), peer);
+  assert.deepEqual(registry.errors, []);
 });
 
 Deno.test("private gate enrollment is off when absent and public controllers refuse supplied data without disclosing it", () => {
   for (const profile of HOSTED_CONTROLLER_PROFILES) {
-    for (const input of [null, undefined, "", "   "]) {
+    for (const input of [null, undefined, ""]) {
       const empty = readPrivateGateEnrollmentV1(profile, input);
       assert.deepEqual(empty.errors, []);
       assert.equal(empty.lookup(target), null);

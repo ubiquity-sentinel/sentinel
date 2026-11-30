@@ -10,8 +10,12 @@ import {
 } from "../contracts/canonical.ts";
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
+  isPrivateGateAdoptableTerminalReason,
+  PRIVATE_GATE_UNPROVEN_REASONS,
+  type PrivateGateBaseBindingV1,
   type PrivateGateCommentAddressV1,
   type PrivateGateCommentStateV1,
+  type PrivateGateExecutionBindingV1,
   privateGateKey,
   privateGateRef,
   type PrivateGateRequestV1,
@@ -21,7 +25,10 @@ import {
   type PrivateGateStateV1,
   type PrivateGateStoreV1,
 } from "../contracts/private-gate.ts";
+import { matchesPrivateGateLanding } from "./private-gate-landing.ts";
 import {
+  DenoGitRunner,
+  type GitRunnerV1,
   type GitStateStoreOptions,
   type OpContext,
   randomHex,
@@ -33,13 +40,51 @@ import { parseStateTreeListing } from "./state-repair-tier-layout.ts";
 /** Only the protected private controller composes this store. */
 export const PRIVATE_GATE_STATE_REF = "refs/heads/sentinel-state/private-gate";
 
-type StoredRow = PrivateGateRevisionV1<PrivateGateStateV1>;
+type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
+type StoredRow = PrivateGateRevisionV1<GateState>;
+
+export interface PrivateGateStoreOptions
+  extends Omit<GitStateStoreOptions, "role"> {
+  /** Remaining time of the trusted gate operation, read before each Git call. */
+  remainingMs?: () => number;
+}
+
+export function privateGateDeadlineRunner(
+  options: Pick<GitStateStoreOptions, "scratchDir" | "runner">,
+  remainingMs: () => number,
+): GitRunnerV1 {
+  let runner = options.runner;
+  return {
+    runGit(args, opts) {
+      const remaining = remainingMs();
+      if (!(remaining > 0)) {
+        return Promise.resolve({
+          ok: false,
+          code: -1,
+          stdout: "",
+          stderr: "",
+        });
+      }
+      runner ??= new DenoGitRunner(`${options.scratchDir}/state-git-home`);
+      return runner.runGit(args, {
+        ...opts,
+        timeoutMs: Math.min(opts.timeoutMs ?? remaining, remaining),
+      });
+    },
+  };
+}
 
 /** Only the requested file is decoded. A damaged peer cannot poison this row. */
 export class GitPrivateGateStore extends StateGitTransport
   implements PrivateGateStoreV1 {
-  constructor(options: Omit<GitStateStoreOptions, "role">) {
-    super({ ...options, role: "repair" });
+  constructor({ remainingMs, ...options }: PrivateGateStoreOptions) {
+    super({
+      ...options,
+      role: "repair",
+      runner: remainingMs === undefined
+        ? options.runner
+        : privateGateDeadlineRunner(options, remainingMs),
+    });
   }
 
   read(requestId: string): Promise<PortResultV1<StoredRow>> {
@@ -54,7 +99,7 @@ export class GitPrivateGateStore extends StateGitTransport
 
   async write(
     expectedRevision: GitSha | null,
-    row: PrivateGateStateV1,
+    row: GateState,
   ): ReturnType<PrivateGateStoreV1["write"]> {
     const requestId = row?.request?.key;
     if (
@@ -72,8 +117,21 @@ export class GitPrivateGateStore extends StateGitTransport
     } catch {
       return portError("invalid", "invalid gate state payload");
     }
-    const { target, workId } = row.request.binding;
-    const repair = await repairPath(target.id, workId);
+    const binding = row.request.binding;
+    const workId = binding.kind === "base"
+      ? row.attributionWorkId
+      : binding.workId;
+    if (workId === undefined) {
+      return portError("invalid", "invalid gate repair address");
+    }
+    const repair = await repairPath(
+      binding.target.id,
+      workId,
+      binding.kind === "base",
+    );
+    const treeEntry = `${
+      treePath(binding.target.id, binding.workflowBlob, binding.tree)
+    }/${requestId}.json`;
     return this.withOpDir(async (op) => {
       const head = await this.open(op);
       if (!head.ok) return head;
@@ -82,11 +140,32 @@ export class GitPrivateGateStore extends StateGitTransport
       if (prior.value.revision !== expectedRevision) {
         return portOk("conflict");
       }
-      if (!allowsTransition(prior.value.value, row)) {
+      const previous = prior.value.value;
+      if (!allowsTransition(previous, row)) {
         return portError("invalid", "invalid gate state transition");
       }
+      if (
+        previous?.commentId != null && row.commentId !== previous.commentId &&
+        sameGateValue(previous.canonical, row.canonical)
+      ) {
+        const path = binding.kind === "base" ? null : commentPath(binding);
+        if (path === null) return portError("invalid", "invalid gate comment");
+        const settled = await this.readEntry<PrivateGateCommentStateV1>(
+          op,
+          head.value,
+          path,
+          isCommentState,
+        );
+        if (!settled.ok) return settled;
+        const claim = settled.value.value;
+        if (
+          !claim?.settled || claim.key !== requestId ||
+          claim.commentId !== row.commentId ||
+          !sameGateValue(claim.run, row.canonical)
+        ) return portError("invalid", "gate comment replacement is unproven");
+      }
       const repairEntry = `${repair}/${requestId}.json`;
-      const indexed = await this.readEntry<PrivateGateStateV1>(
+      const indexed = await this.readEntry<GateState>(
         op,
         head.value,
         repairEntry,
@@ -102,6 +181,7 @@ export class GitPrivateGateStore extends StateGitTransport
       const candidate = await this.commit(op, head.value, [
         requestPath(requestId),
         repairEntry,
+        treeEntry,
       ], body);
       if (!candidate.ok) return candidate;
       return await this.publish(op, head.value, candidate.value);
@@ -178,7 +258,54 @@ export class GitPrivateGateStore extends StateGitTransport
     if (!isGateNumber(targetId) || !isWorkItemId(workId)) {
       return portError("invalid", "invalid gate repair address");
     }
-    const path = await repairPath(targetId, workId);
+    return this.listRows(
+      await repairPath(targetId, workId),
+      (row): row is PrivateGateStateV1 =>
+        row.request.binding.kind !== "base" &&
+        row.request.binding.target.id === targetId &&
+        row.request.binding.workId === workId,
+    );
+  }
+
+  async listAttributionForRepair(
+    targetId: number,
+    workId: string,
+  ): Promise<
+    PortResultV1<readonly PrivateGateStateV1<PrivateGateBaseBindingV1>[]>
+  > {
+    if (!isGateNumber(targetId) || !isWorkItemId(workId)) {
+      return portError("invalid", "invalid gate repair address");
+    }
+    return this.listRows(
+      await repairPath(targetId, workId, true),
+      (row): row is PrivateGateStateV1<PrivateGateBaseBindingV1> =>
+        row.request.binding.kind === "base" &&
+        row.request.binding.target.id === targetId &&
+        row.attributionWorkId === workId,
+    );
+  }
+
+  listForTree(
+    targetId: number,
+    workflowBlob: GitSha,
+    tree: GitSha,
+  ): Promise<PortResultV1<readonly GateState[]>> {
+    if (!isGateNumber(targetId) || !isGitSha(workflowBlob) || !isGitSha(tree)) {
+      return Promise.resolve(portError("invalid", "invalid gate tree address"));
+    }
+    return this.listRows(
+      treePath(targetId, workflowBlob, tree),
+      (row): row is GateState =>
+        row.request.binding.target.id === targetId &&
+        row.request.binding.workflowBlob === workflowBlob &&
+        row.request.binding.tree === tree,
+    );
+  }
+
+  private async listRows<Row extends GateState>(
+    path: string,
+    matches: (row: GateState) => row is Row,
+  ): Promise<PortResultV1<readonly Row[]>> {
     return await this.withOpDir(async (op) => {
       const head = await this.open(op);
       if (!head.ok) return head;
@@ -193,7 +320,7 @@ export class GitPrivateGateStore extends StateGitTransport
       if (!listed.ok) return this.gitFailure("unavailable", "ls-tree", listed);
       const entries = parseStateTreeListing(listed.stdout);
       if (!entries.ok) return entries;
-      const rows: PrivateGateStateV1[] = [];
+      const rows: Row[] = [];
       for (const entry of entries.value) {
         const match = /^([a-f0-9]{64})\.json$/.exec(
           entry.path.slice(path.length + 1),
@@ -202,15 +329,14 @@ export class GitPrivateGateStore extends StateGitTransport
           !entry.path.startsWith(`${path}/`) || match === null ||
           !isGitSha(entry.sha)
         ) {
-          return portError("invalid", "gate repair journal entry is malformed");
+          return portError("invalid", "gate journal index entry is malformed");
         }
         const primary = await this.readRow(op, head.value, match[1]);
         if (!primary.ok) return primary;
         const value = primary.value.value;
         if (
           primary.value.revision !== entry.sha || value === null ||
-          value.request.binding.target.id !== targetId ||
-          value.request.binding.workId !== workId
+          !matches(value)
         ) {
           return portError(
             "invalid",
@@ -348,9 +474,11 @@ export class GitPrivateGateStore extends StateGitTransport
     if (!fresh.ok) return fresh;
     if (fresh.value !== head) return portOk("conflict");
 
-    // A plain fast-forward push loses to a concurrent replacement of its parent.
+    // The server must compare the exact old ref at the update, even after a
+    // late rewind or deletion. An empty expected value is a create-only lease.
     await this.git(op, [
       "push",
+      `--force-with-lease=${PRIVATE_GATE_STATE_REF}:${head ?? ""}`,
       "origin",
       `${candidate}:${PRIVATE_GATE_STATE_REF}`,
     ]);
@@ -422,30 +550,55 @@ function isCommentState(value: unknown): value is PrivateGateCommentStateV1 {
   return row?.version === 1 && isSha256Hex(row.key) && isGateRun(row.run) &&
     nonempty(row.passId) && isGateTime(row.at) &&
     typeof row.settled === "boolean" &&
-    (isGateNumber(row.commentId) || (row.commentId === null && !row.settled));
+    (isGateNumber(row.commentId) || (row.commentId === null && !row.settled)) &&
+    (row.replaces === undefined ||
+      (isGateNumber(row.replaces) && row.replaces !== row.commentId));
 }
 
 function allowsCommentTransition(
   before: PrivateGateCommentStateV1 | null,
   after: PrivateGateCommentStateV1,
 ): boolean {
-  if (before === null) return !after.settled && after.commentId === null;
-  if (before.commentId !== null && after.commentId !== before.commentId) {
-    return false;
+  if (before === null) {
+    return !after.settled && after.commentId === null &&
+      after.replaces === undefined;
   }
   if (after.settled) {
     return !before.settled &&
+      (before.commentId === null || after.commentId === before.commentId) &&
       sameGateValue(
         { ...after, settled: false, commentId: before.commentId },
         before,
       );
   }
-  return after.commentId === before.commentId && after.at >= before.at &&
-    (before.settled || after.passId !== before.passId);
+  if (
+    after.at < before.at || (!before.settled && after.passId === before.passId)
+  ) {
+    return false;
+  }
+  return after.commentId === before.commentId
+    ? after.replaces === before.replaces
+    : before.commentId !== null && after.commentId === null &&
+      after.replaces === before.commentId;
 }
 
-async function repairPath(targetId: number, workId: string): Promise<string> {
-  return `v1/repairs/${targetId}/${await canonicalStringifySha256(workId)}`;
+async function repairPath(
+  targetId: number,
+  workId: string,
+  attribution = false,
+): Promise<string> {
+  const directory = attribution ? "attribution" : "repairs";
+  return `v1/${directory}/${targetId}/${await canonicalStringifySha256(
+    workId,
+  )}`;
+}
+
+function treePath(
+  targetId: number,
+  workflowBlob: GitSha,
+  tree: GitSha,
+): string {
+  return `v1/trees/${targetId}/${workflowBlob}/${tree}`;
 }
 
 export function sameGateValue(left: unknown, right: unknown): boolean {
@@ -496,26 +649,33 @@ export async function isGateRequest(
   return request !== null && request.version === 1 && binding !== null &&
     isSha256Hex(request.key) && (key === undefined || request.key === key) &&
     request.ref === privateGateRef(request.key) && isGitSha(request.commit) &&
+    (request.generation === undefined || isGateNumber(request.generation)) &&
     gateRepository(binding.target) && gateRepository(binding.gate) &&
-    isWorkItemId(binding.workId) && isGateNumber(binding.pullNumber) &&
-    isGateNumber(binding.issueNumber) &&
-    isSha256Hex(binding.taskDigest) && isGitSha(binding.base) &&
-    isGitSha(binding.head) && isGitSha(binding.tree) &&
-    nonempty(binding.baseRef) && nonempty(binding.headRef) &&
+    (binding.kind === "base"
+      ? binding.workId === undefined && binding.pullNumber === undefined &&
+        binding.issueNumber === undefined && binding.taskDigest === undefined &&
+        binding.head === undefined && binding.headRef === undefined
+      : (binding.kind === undefined || binding.kind === "candidate") &&
+        isWorkItemId(binding.workId) && isGateNumber(binding.pullNumber) &&
+        isGateNumber(binding.issueNumber) && isSha256Hex(binding.taskDigest) &&
+        isGitSha(binding.head) && nonempty(binding.headRef)) &&
+    isGitSha(binding.base) && isGitSha(binding.tree) &&
+    nonempty(binding.baseRef) &&
     isGateNumber(binding.workflowId) && nonempty(binding.workflowPath) &&
     isGitSha(binding.workflowBlob) && binding.event === "workflow_dispatch" &&
     Array.isArray(binding.expectedJobs) && binding.expectedJobs.length > 0 &&
     binding.expectedJobs.every(nonempty) &&
     new Set(binding.expectedJobs).size === binding.expectedJobs.length &&
     await privateGateKey(
-        binding as unknown as PrivateGateRequestV1["binding"],
+        binding as unknown as PrivateGateExecutionBindingV1,
+        request.generation,
       ) ===
       request.key;
 }
 
 export function isGateReceipt(
   value: unknown,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   run: PrivateGateRunV1,
 ): boolean {
   const receipt = record(value);
@@ -528,7 +688,8 @@ export function isGateReceipt(
     // Job diagnostic content belongs only in the live correction feedback.
     (receipt.feedback !== undefined && typeof receipt.feedback !== "string") ||
     !Array.isArray(receipt.jobs) ||
-    receipt.jobs.length !== request.binding.expectedJobs.length
+    (receipt.outcome === "passed" &&
+      receipt.jobs.length !== request.binding.expectedJobs.length)
   ) return false;
   const jobs = new Set(request.binding.expectedJobs);
   const ids = new Set<number>();
@@ -555,9 +716,20 @@ async function isStoredState(
   if (
     row?.version !== 1 || !await isGateRequest(row.request, key) ||
     !isGateTime(row.requestedAt) || !Array.isArray(row.sends) ||
+    (row.adopted !== undefined &&
+      (row.adopted !== true || row.sends.length > 0)) ||
     !Array.isArray(row.duplicates) ||
     (row.canonical !== null && !isGateRun(row.canonical)) ||
     (row.commentId !== null && !isGateNumber(row.commentId))
+  ) return false;
+  const request = row.request as PrivateGateRequestV1<
+    PrivateGateExecutionBindingV1
+  >;
+  if (
+    request.binding.kind === "base"
+      ? !isWorkItemId(row.attributionWorkId) || row.commentId !== null ||
+        row.landing !== undefined
+      : row.attributionWorkId !== undefined
   ) return false;
   let previous = row.requestedAt;
   const passIds = new Set<string>();
@@ -578,29 +750,61 @@ async function isStoredState(
   ) return false;
   if (canonical === null) {
     return row.duplicates.length === 0 && row.receipt === null &&
-      row.commentId === null;
+      row.commentId === null && row.adopted === undefined &&
+      row.unproven === undefined && row.landing === undefined;
   }
-  return row.sends.length > 0 &&
-    (row.receipt === null ? row.commentId === null : isGateReceipt(
-      row.receipt,
-      row.request as PrivateGateRequestV1,
-      canonical,
-    ) && record(row.receipt)?.feedback === undefined);
+  if (row.unproven !== undefined) {
+    const settled = record(row.unproven);
+    return row.receipt === null && row.commentId === null &&
+      row.landing === undefined && settled !== null && isGateTime(settled.at) &&
+      settled.at >= previous &&
+      PRIVATE_GATE_UNPROVEN_REASONS.some((reason) =>
+        reason === settled.reason
+      ) &&
+      (row.adopted === true
+        ? isPrivateGateAdoptableTerminalReason(settled.reason)
+        : row.sends.length > 0);
+  }
+  return (row.sends.length > 0 || row.adopted === true) &&
+    (row.receipt === null
+      ? row.commentId === null && row.adopted === undefined
+      : isGateReceipt(
+        row.receipt,
+        request,
+        canonical,
+      ) && record(row.receipt)?.feedback === undefined) &&
+    (row.landing === undefined ||
+      matchesPrivateGateLanding(
+        row as unknown as PrivateGateStateV1,
+        row.landing,
+      ));
 }
 
 function allowsTransition(
-  before: PrivateGateStateV1 | null,
-  after: PrivateGateStateV1,
+  before: GateState | null,
+  after: GateState,
 ): boolean {
   if (before === null) {
-    return after.sends.length === 0 && after.canonical === null;
+    return after.sends.length === 0 &&
+      (after.adopted === true
+        ? after.receipt !== null || after.unproven !== undefined
+        : after.canonical === null);
   }
   if (
     !sameGateValue(after.request, before.request) ||
+    after.adopted !== before.adopted ||
+    after.attributionWorkId !== before.attributionWorkId ||
+    (before.landing !== undefined &&
+      !sameGateValue(before.landing, after.landing)) ||
+    (before.unproven !== undefined &&
+      (!sameGateValue(after.unproven, before.unproven) ||
+        !sameGateValue(after.canonical, before.canonical))) ||
     after.requestedAt !== before.requestedAt ||
     after.sends.length < before.sends.length ||
     after.sends.length > before.sends.length + 1 ||
-    (after.sends.length > before.sends.length && before.canonical !== null)
+    (after.sends.length > before.sends.length &&
+      (before.canonical !== null ||
+        before.sends.some((send) => send.runId !== null)))
   ) return false;
   for (const [index, old] of before.sends.entries()) {
     const candidate = after.sends[index];
@@ -640,9 +844,7 @@ function allowsTransition(
     ) {
       return false;
     }
-    if (before.commentId !== null && after.commentId !== before.commentId) {
-      return false;
-    }
+    if (before.commentId !== null && after.commentId === null) return false;
   }
   return true;
 }

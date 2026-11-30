@@ -99,9 +99,17 @@ Deno.test("launcher excludes an enrolled repository from fresh trains and keeps 
 });
 
 Deno.test("enrolled launcher retires resumed trains and books the exact applied prefix", async (t) => {
-  for (const alreadyLanded of [false, true]) {
+  for (
+    const { alreadyLanded, dropsBinding } of [
+      { alreadyLanded: false, dropsBinding: false },
+      { alreadyLanded: true, dropsBinding: false },
+      { alreadyLanded: false, dropsBinding: true },
+      { alreadyLanded: true, dropsBinding: true },
+    ]
+  ) {
     await t.step(
-      alreadyLanded ? "applied pending merge" : "open pending merge",
+      (alreadyLanded ? "applied pending merge" : "open pending merge") +
+        (dropsBinding ? " with binding dropped after classification" : ""),
       async () => {
         const tmp = await Deno.makeTempDir({
           prefix: "private-gate-resumed-train-",
@@ -138,7 +146,20 @@ Deno.test("enrolled launcher retires resumed trains and books the exact applied 
           const landing = alreadyLanded
             ? await surface.merge(first.pr, first.head)
             : null;
-          await run(rig, enrolled(surface), { deliveryTrain: world.trainDeps });
+          const retirement = enrolled(surface);
+          if (dropsBinding) {
+            const gate = retirement.privateGate;
+            let firstRead = true;
+            Object.defineProperty(retirement, "privateGate", {
+              get() {
+                const bound = firstRead;
+                firstRead = false;
+                return bound ? gate : undefined;
+              },
+            });
+            retirement.hasAllChecksGreen = () => Promise.resolve(false);
+          }
+          await run(rig, retirement, { deliveryTrain: world.trainDeps });
           const settled = await world.ledger();
           assert.equal(settled.train, null);
           assert.deepEqual(await world.trainRefs(), []);

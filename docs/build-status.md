@@ -2,7 +2,7 @@
 
 ## Private target CI gate (2026-11-30)
 
-The current coordinator owns the foundation and stacked delivery branches. The foundation adds the enrollment contract, tree-only staging, request journal and native run verifier. The delivery change binds enrolled ordinary, launcher and carried merges to current native review and a verified gate. It also wires correction, per-head comments and minute accounting. Installation and the first App-delivered repair require separate owner acceptance. [Foundation PR](https://github.com/ubiquity-sentinel/sentinel/pull/448)
+The foundation and initial delivery changes are on development. The current coordinator owns the follow-up for enrolled targets. The foundation adds the enrollment contract, tree-only staging, request journal and native run verifier. The delivery change binds enrolled ordinary, launcher and carried merges to current native review and a verified gate. It also wires correction, per-head comments and minute accounting. Installation and the first App-delivered repair require separate owner acceptance. [Foundation PR](https://github.com/ubiquity-sentinel/sentinel/pull/448)
 
 ## Staged delivery coverage and issue review (2026-11-30)
 

@@ -7,9 +7,12 @@ import type { RepairStateSnapshotV1 } from "../../src/contracts/state-snapshots.
 import { T0, workRecord } from "../state/helpers.ts";
 import {
   readFinalizedPrivateGateMinutes,
+  verifyLandingWithoutGateReceipt,
   verifyPrivateGateLanding,
 } from "../../ops/private-gate-minutes-finalize.ts";
+import { humanMergeProvenanceRef } from "../../src/repair/human-merge.ts";
 import {
+  type PrivateGateBaseBindingV1,
   type PrivateGateReceiptV1,
   privateGateRef,
   type PrivateGateStateV1,
@@ -129,7 +132,7 @@ Deno.test("private gate month counts completed jobs from all attempts and all ru
           ? Promise.reject(new Error("unbound installation"))
           : open(repository),
     ),
-    { minutes: 2 + 2 + 10 + 3 + 1 + 1, unavailableRepositories: 1 },
+    { minutes: 2 + 2 + 10 + 3 + 1 + 1, unavailableRepositories: 2 },
   );
   assert.deepEqual(reads, [
     "repo",
@@ -172,7 +175,7 @@ Deno.test("private gate month leaves unenrolled usage empty and identifies an un
 Deno.test("private gate usage skips the credentials and network on both profiles with no enrollment", async () => {
   const unavailable = () => assert.fail("read a private credential");
   for (const profile of HOSTED_CONTROLLER_PROFILES) {
-    for (const raw of [undefined, "", "  "]) {
+    for (const raw of [undefined, ""]) {
       assert.deepEqual(
         await readEnrolledPrivateGateMinutes(
           profile,
@@ -195,6 +198,22 @@ Deno.test("private gate usage skips the credentials and network on both profiles
       );
     }
   }
+});
+
+Deno.test("private gate month retains completed run minutes when another attempt is unmeasurable", async () => {
+  const { open } = fixture({
+    "/actions/runs>=2026-11-01": [run(91), run(92), run(93)],
+    "/actions/runs/91/attempts/1/jobs": [job(91, 1, 1, 121)],
+    "/actions/runs/92/attempts/1/jobs": [],
+    "/actions/runs/93/attempts/1/jobs": [job(92, 1, 2, 121)],
+  });
+  assert.deepEqual(
+    await readPrivateGateMonthMinutes("2026-11-01", [GATE], open),
+    {
+      minutes: 3,
+      unavailableRepositories: 1,
+    },
+  );
 });
 
 function state(
@@ -258,7 +277,11 @@ function state(
   };
 }
 
-function gateRun(state: PrivateGateStateV1, id: number, attempts = 1) {
+function gateRun(
+  state: { request: { ref: string } },
+  id: number,
+  attempts = 1,
+) {
   return run(id, attempts, {
     path: WORKFLOW,
     head_branch: state.request.ref,
@@ -266,6 +289,58 @@ function gateRun(state: PrivateGateStateV1, id: number, attempts = 1) {
     event: "workflow_dispatch",
   });
 }
+
+Deno.test("cycle usage attributes shared base runs once and preserves measured partial usage", async () => {
+  const candidate = state("repair-a", "3", 95, "passed");
+  const placeholder = state("repair-a", "4", 97, "passed", [98, 99]);
+  const {
+    workId,
+    pullNumber: _pull,
+    issueNumber: _issue,
+    taskDigest: _digest,
+    head: _head,
+    headRef: _ref,
+    ...workflow
+  } = placeholder.request.binding;
+  const attribution: PrivateGateStateV1<PrivateGateBaseBindingV1> = {
+    ...placeholder,
+    request: { ...placeholder.request, binding: { ...workflow, kind: "base" } },
+    attributionWorkId: workId,
+    receipt: null,
+    commentId: null,
+  };
+  const { open } = fixture({
+    [candidate.request.ref]: [gateRun(candidate, 95)],
+    [attribution.request.ref]: [
+      gateRun(attribution, 97),
+      gateRun(attribution, 98),
+    ],
+    "/actions/runs/95/attempts/1/jobs": [job(95, 1, 1, 60)],
+    "/actions/runs/97/attempts/1/jobs": [job(97, 1, 2, 120)],
+    "/actions/runs/98/attempts/1/jobs": [job(98, 1, 3, 180)],
+  });
+  const measured = await readPrivateGateCycleMinutes({
+    delivered: [{
+      receipt: candidate.receipt!,
+      readRequests: () => Promise.resolve([candidate]),
+    }],
+    attributionRequests: [attribution, attribution],
+    open,
+  });
+  assert.deepEqual(measured.attribution, {
+    requests: 1,
+    runs: 2,
+    minutes: 5,
+    complete: false,
+  });
+  assert.equal(measured.deliveredMinutes, 6);
+  assert.equal(measured.measuredRepairs, 0);
+  assert.equal(measured.duplicateRuns, 1);
+  assert.match(
+    renderPrivateGateMinutesSummary(measured),
+    /Base attribution used at least 2 runs across at least 1 request \(at least 5 estimated minutes\)/,
+  );
+});
 
 Deno.test("private gate cycle counts a delivered repair once with the cost of correction, refresh and duplicate dispatches", async () => {
   const red = state("repair-a", "1", 90, "failed");
@@ -431,7 +506,24 @@ function repairSnapshot(
 }
 
 Deno.test("private gate finalizer counts only newly completed, authenticated App landings", async () => {
-  const passed = state("repair-a", "3", 95, "passed", [96]);
+  const landed = "d".repeat(40) as GitSha;
+  const pinned = (row: PrivateGateStateV1): PrivateGateStateV1 => ({
+    ...row,
+    landing: {
+      reference: {
+        requestKey: row.request.key,
+        runId: row.receipt!.run.id,
+        attempt: row.receipt!.run.attempt,
+      },
+      workId: row.request.binding.workId,
+      pullNumber: row.request.binding.pullNumber,
+      base: row.request.binding.base,
+      head: row.request.binding.head,
+      tree: row.request.binding.tree,
+      mergeSha: landed,
+    },
+  });
+  const passed = pinned(state("repair-a", "3", 95, "passed", [96]));
   const earlier = state("repair-a", "2", 93, "failed");
   const doneEarlier = state("repair-b", "4", 97, "passed");
   const human = state("repair-c", "5", 99, "passed");
@@ -440,8 +532,9 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     ...state("repair-unposted", "9", 104, "passed"),
     commentId: null,
   };
-  const ambiguous = state("repair-e", "7", 102, "passed");
+  const ambiguous = pinned(state("repair-e", "7", 102, "passed"));
   const unknown = state("repair-f", "8", 103, "passed");
+  const untagged = state("repair-untagged", "a", 105, "passed");
   const start = "1".repeat(40) as GitSha;
   const end = "2".repeat(40) as GitSha;
   const readIds: string[] = [];
@@ -452,6 +545,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     repairedWork(ambiguous, "delivery"),
     repairedWork(unposted, "delivery"),
     repairedWork(unknown, "delivery"),
+    repairedWork(untagged, "delivery"),
   ]);
   const now = repairSnapshot(8, [
     repairedWork(passed, "done"),
@@ -461,6 +555,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     repairedWork(ambiguous, "done"),
     repairedWork(unposted, "done"),
     repairedWork(unknown, "done"),
+    repairedWork(untagged, "done"),
   ]);
   const enrollment = {
     target: TARGET,
@@ -469,7 +564,7 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     workflowBlob: HEAD,
     event: "workflow_dispatch" as const,
     dispatchCoversPullRequest: true,
-    exclusiveBaseWriterWindow: true,
+    ciPaths: [],
   };
   const result = await readFinalizedPrivateGateMinutes({
     startHead: start,
@@ -496,18 +591,22 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
       if (workId === unknown.request.binding.workId) {
         return Promise.resolve(portError("unavailable", "restricted"));
       }
-      const row = [human, pending, ambiguous, unposted].find((item) =>
+      const row = [human, pending, ambiguous, unposted, untagged].find((item) =>
         item.request.binding.workId === workId
       );
       assert.ok(row);
       return Promise.resolve(portOk([row]));
     },
-    verifyLanding: (receipt) => {
+    verifyLanding: (receipt, mergeSha) => {
       assert.notEqual(receipt, unposted.receipt);
+      assert.notEqual(receipt, untagged.receipt);
+      assert.equal(mergeSha, landed);
       return receipt.run.id === ambiguous.canonical?.id
         ? Promise.reject(new Error("restricted"))
         : Promise.resolve(receipt === passed.receipt);
     },
+    verifyUncreditedLanding: (_target, row) =>
+      Promise.resolve(row.id === untagged.request.binding.workId),
   });
   assert.deepEqual(readIds, [
     "repair-a",
@@ -516,9 +615,11 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     "repair-e",
     "repair-unposted",
     "repair-f",
+    "repair-untagged",
   ]);
   assert.equal(result.incompleteDeliveries, true);
   assert.equal(result.incompleteRequests, true);
+  assert.equal(result.landedWithoutReceipt, 1);
   assert.deepEqual(result.delivered.map(({ receipt }) => receipt), [
     passed.receipt,
   ]);
@@ -531,7 +632,134 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
     pending,
     ambiguous,
     unposted,
+    untagged,
   ]);
+});
+
+Deno.test("private gate finalizer reports a newer authenticated human landing without gate credit", async () => {
+  const prior = state("repair-human", "3", 95, "passed");
+  const { binding, key } = prior.request;
+  const receipt = prior.receipt!;
+  const sha = "7".repeat(40) as GitSha;
+  const newHead = "8".repeat(40) as GitSha;
+  const actor = "example-maintainer";
+  const pinned = {
+    ...prior,
+    landing: {
+      reference: {
+        requestKey: key,
+        runId: receipt.run.id,
+        attempt: receipt.run.attempt,
+      },
+      workId: binding.workId,
+      base: binding.base,
+      head: binding.head,
+      pullNumber: binding.pullNumber,
+      tree: binding.tree,
+      mergeSha: sha,
+    },
+  };
+  const work = {
+    ...repairedWork(prior, "done"),
+    evidence: [
+      humanMergeProvenanceRef(binding.pullNumber, newHead, sha, actor),
+    ],
+  };
+  const repo = { id: TARGET.id, full_name: TARGET.fullName, private: true };
+  const pull = {
+    number: binding.pullNumber,
+    merged: true,
+    merged_by: { login: actor },
+    head: { sha: newHead, ref: binding.headRef, repo },
+    base: { ref: binding.baseRef, repo },
+    merge_commit_sha: sha,
+  };
+  const readTarget =
+    (live = pull, commitSha = sha) => (target: typeof TARGET) => {
+      assert.deepEqual(target, TARGET);
+      return Promise.resolve({
+        json: (path: string) =>
+          Promise.resolve(
+            path === `/pulls/${binding.pullNumber}`
+              ? live
+              : path === `/git/commits/${sha}`
+              ? { sha: commitSha }
+              : assert.fail(`unexpected path ${path}`),
+          ),
+      });
+    };
+  const current = "9".repeat(40) as GitSha;
+  const landed = await readFinalizedPrivateGateMinutes({
+    startHead: HEAD,
+    state: {
+      readRepair: () =>
+        Promise.resolve(
+          portOk({
+            status: "found",
+            head: current,
+            snapshot: repairSnapshot(2, [work]),
+            ref: null,
+          }),
+        ),
+      readRepairAt: () =>
+        Promise.resolve(
+          portOk({
+            status: "found",
+            head: HEAD,
+            snapshot: repairSnapshot(1, [repairedWork(prior, "delivery")]),
+            ref: null,
+          }),
+        ),
+    },
+    enrollments: [{
+      target: TARGET,
+      gate: GATE,
+      workflowPath: WORKFLOW,
+      workflowBlob: HEAD,
+      event: "workflow_dispatch",
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    }],
+    listForRepair: () => Promise.resolve(portOk([pinned])),
+    verifyLanding: (row, revision) =>
+      verifyPrivateGateLanding(readTarget(), row, revision),
+    verifyUncreditedLanding: (target, row) =>
+      verifyLandingWithoutGateReceipt(readTarget(), target, row),
+  });
+  assert.deepEqual(landed.delivered, []);
+  assert.equal(landed.landedWithoutReceipt, 1);
+  assert.equal(landed.incompleteDeliveries, false);
+  assert.equal(work.target.head, binding.head);
+
+  for (
+    const notTheLanding of [
+      { ...pull, number: pull.number + 1 },
+      { ...pull, head: { ...pull.head, ref: "unrelated-branch" } },
+      { ...pull, head: { ...pull.head, repo: { ...repo, id: 1 } } },
+      { ...pull, merge_commit_sha: HEAD },
+      { ...pull, merged_by: { login: "another-actor" } },
+    ]
+  ) {
+    assert.equal(
+      await verifyLandingWithoutGateReceipt(
+        readTarget(notTheLanding),
+        TARGET,
+        work,
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    await verifyLandingWithoutGateReceipt(readTarget(pull, HEAD), TARGET, work),
+    false,
+  );
+  assert.equal(
+    await verifyLandingWithoutGateReceipt(readTarget(), TARGET, {
+      ...work,
+      evidence: [],
+    }),
+    false,
+  );
 });
 
 Deno.test("private gate landing binds the App, PR refs and exact landed commit", async () => {
@@ -573,7 +801,7 @@ Deno.test("private gate landing binds the App, PR refs and exact landed commit",
   assert.equal(await check(pull, commit), true);
   assert.equal(
     await check(pull, { ...commit, parents: [commit.parents[0]] }),
-    true,
+    false,
   );
   assert.equal(await check({ ...pull, merged: false }, commit), false);
   assert.equal(

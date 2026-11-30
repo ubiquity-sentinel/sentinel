@@ -95,12 +95,7 @@ jobs:
           if [ "$ci" != green ]; then
             none "launcher $launcher has no green test-local yet (running, red or absent)"
           fi
-          used=$(bash ops/private-actions-minutes.sh "$month" 2>&1) || none "$used"
-          gate_warning='gate monthly Actions minutes estimate is partial'
-          if [[ "$used" == "$gate_warning"$'\n'* ]]; then
-            printf '%s\n' "$gate_warning"
-            used=${used##*$'\n'}
-          fi
+          used=$(bash ops/private-actions-minutes.sh "$month" 2>&1) || none "${used%%$'\n'*}"
           number "$used" 'month-to-date estimated minutes'
           budget="month-to-date billed minutes (estimate): used=$used allowance=$allowance"
           if [ "$used" -ge "$allowance" ]; then

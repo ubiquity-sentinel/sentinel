@@ -5,6 +5,7 @@ import {
   createBackupCiGit,
 } from "../../ops/backup-ci-materialize.ts";
 import { asGitSha } from "../../src/contracts/brands.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import type {
   PrivateGateEnrollmentV1,
   PrivateGateRepositoryV1,
@@ -36,6 +37,7 @@ jobs:
 `;
 const WORKFLOW_ID = 44;
 const PR = 15;
+const allowStage = () => Promise.resolve(portOk(undefined));
 
 function github(repository: PrivateGateRepositoryV1) {
   return `https://github.com/${repository.fullName}.git`;
@@ -48,6 +50,8 @@ interface FixtureOptions {
   candidateFiles?: Record<string, string>;
   loseReply?: boolean;
   race?: boolean;
+  moveDefaultDuringExport?: boolean;
+  remainingMs?: () => number;
 }
 
 async function rig(options: FixtureOptions = {}) {
@@ -114,16 +118,34 @@ async function rig(options: FixtureOptions = {}) {
       env?: Readonly<Record<string, string>>;
     }[] = [];
     const gitCalls: string[][] = [];
+    const gitTimeouts: (number | undefined)[] = [];
     const readbacks: string[] = [];
     const pushErrors: string[] = [];
     let pushes = 0;
+    let movedDefault = false;
     const fixtureGitPort: BackupCiGitV1 = {
       async runGit(args, opts) {
         gitCalls.push(args);
+        gitTimeouts.push(opts.timeoutMs);
         const remote = args.find((arg) =>
           arg === github(TARGET) || arg === github(GATE)
         );
-        if (!remote) return git.runGit(args, opts);
+        if (!remote) {
+          if (
+            options.moveDefaultDuringExport && !movedDefault &&
+            args.includes("fetch") &&
+            args.includes("refs/private-gate/export:refs/private-gate/export")
+          ) {
+            movedDefault = true;
+            const next = await gate.commit({ "README.md": "new gate default" });
+            await fixtureGit(gate.remote, [
+              "update-ref",
+              "refs/heads/bootstrap",
+              next,
+            ]);
+          }
+          return git.runGit(args, opts);
+        }
         remoteCalls.push({ args, env: opts.env });
         const isTarget = remote === github(TARGET);
         assert.equal(
@@ -163,6 +185,7 @@ async function rig(options: FixtureOptions = {}) {
     };
     const staging = createPrivateGateGitV1({
       git: fixtureGitPort,
+      remainingMs: options.remainingMs,
       tempRoot: target.root,
       targetToken: () => Promise.resolve(TARGET_TOKEN),
       gateToken: () => Promise.resolve(GATE_TOKEN),
@@ -213,6 +236,7 @@ async function rig(options: FixtureOptions = {}) {
       readbacks,
       remoteCalls,
       gitCalls,
+      gitTimeouts,
       pushErrors,
       pushes: () => pushes,
       prepare: () => staging.prepare(enrollment, subject, WORKFLOW_ID),
@@ -232,7 +256,7 @@ Deno.test("private gate exports only the exact GitHub merge tree and recovers a 
   try {
     const plan = await fixture.prepare();
     assert(plan.ok, JSON.stringify(plan));
-    const request = plan.value;
+    const { request } = plan.value;
     assert.deepEqual(await fixture.prepare(), plan);
     assert.equal(request.binding.tree, fixture.tree);
     assert.notEqual(
@@ -249,10 +273,14 @@ Deno.test("private gate exports only the exact GitHub merge tree and recovers a 
       ),
     );
 
-    const first = await fixture.staging.stage(fixture.enrollment, request);
+    const first = await fixture.staging.stage(
+      fixture.enrollment,
+      plan.value,
+      allowStage,
+    );
     assert(first.ok, JSON.stringify({ first, pushErrors: fixture.pushErrors }));
     assert.deepEqual(
-      await fixture.staging.stage(fixture.enrollment, request),
+      await fixture.staging.stage(fixture.enrollment, plan.value, allowStage),
       { ok: true, value: undefined },
     );
     assert.equal(fixture.pushes(), 1);
@@ -293,8 +321,12 @@ Deno.test("private gate's create-only lease never replaces an occupied ref", asy
   try {
     const plan = await fixture.prepare();
     assert(plan.ok, JSON.stringify(plan));
-    const { value: request } = plan;
-    const outcome = await fixture.staging.stage(fixture.enrollment, request);
+    const { request } = plan.value;
+    const outcome = await fixture.staging.stage(
+      fixture.enrollment,
+      plan.value,
+      allowStage,
+    );
     assert(!outcome.ok);
     assert.equal(outcome.error.detail, "gate_stage_unproven");
     assert.equal(fixture.pushes(), 1);
@@ -303,10 +335,107 @@ Deno.test("private gate's create-only lease never replaces an occupied ref", asy
       await fixtureGit(fixture.gate.remote, ["rev-parse", ref]),
       fixture.gateDefault,
     );
-    const replay = await fixture.staging.stage(fixture.enrollment, request);
+    const replay = await fixture.staging.stage(
+      fixture.enrollment,
+      plan.value,
+      allowStage,
+    );
     assert(!replay.ok);
     assert.equal(replay.error.detail, "gate_ref_conflict");
     assert.equal(fixture.pushes(), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate gives every staging and proof subprocess the live operation deadline", async () => {
+  let remaining = 5_000;
+  const fixture = await rig({ remainingMs: () => remaining-- });
+  try {
+    const prepared = await fixture.prepare();
+    assert(prepared.ok);
+    assert(fixture.gitTimeouts.length > 0);
+    assert.deepEqual(
+      fixture.gitTimeouts,
+      fixture.gitCalls.map((_, index) => 5_000 - index),
+    );
+    const commands = fixture.gitCalls.length;
+    remaining = 0;
+    const staged = await fixture.staging.stage(
+      fixture.enrollment,
+      prepared.value,
+      allowStage,
+    );
+    assert(!staged.ok);
+    assert.equal(fixture.gitCalls.length, commands);
+    assert.equal(fixture.pushes(), 0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate requalifies a default branch tip that moved during export", async () => {
+  const fixture = await rig({ moveDefaultDuringExport: true });
+  try {
+    const original = await fixture.prepare();
+    assert(original.ok);
+    const outdated = await fixture.staging.stage(
+      fixture.enrollment,
+      original.value,
+      allowStage,
+    );
+    assert(!outdated.ok);
+    assert.equal(outdated.error.detail, "gate_default_tip_changed");
+    assert.equal(fixture.pushes(), 0);
+
+    const refreshed = await fixture.prepare();
+    assert(refreshed.ok);
+    assert.deepEqual(refreshed.value.request, original.value.request);
+    assert.notEqual(
+      refreshed.value.defaultTip.commit,
+      original.value.defaultTip.commit,
+    );
+    assert.deepEqual(
+      await fixture.staging.stage(
+        fixture.enrollment,
+        refreshed.value,
+        allowStage,
+      ),
+      { ok: true, value: undefined },
+    );
+    assert.equal(fixture.pushes(), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+Deno.test("private gate checks live admission after exporting and before creating the stage ref", async () => {
+  const fixture = await rig();
+  try {
+    const plan = await fixture.prepare();
+    assert(plan.ok);
+    let guarded = false;
+    const refused = await fixture.staging.stage(
+      fixture.enrollment,
+      plan.value,
+      () => {
+        guarded = true;
+        assert(fixture.gitCalls.some((args) =>
+          args.includes("fetch") &&
+          args.some((arg) => arg.includes("refs/private-gate/export:"))
+        ));
+        assert.equal(fixture.pushes(), 0);
+        return Promise.resolve(
+          portError("conflict", "edited task after export"),
+        );
+      },
+    );
+    assert(guarded);
+    assert.deepEqual(refused, {
+      ok: false,
+      error: { kind: "conflict", detail: "edited task after export" },
+    });
+    assert.equal(fixture.pushes(), 0);
   } finally {
     await fixture.close();
   }
@@ -332,7 +461,11 @@ Deno.test("private gate rejects the wrong parent order and a base that moved aft
       "refs/heads/development",
       moved.subject.head,
     ]);
-    const stage = await moved.staging.stage(moved.enrollment, result.value);
+    const stage = await moved.staging.stage(
+      moved.enrollment,
+      result.value,
+      allowStage,
+    );
     assert(!stage.ok);
     assert.equal(stage.error.detail, "gate_merge_preview_stale");
     assert.equal(moved.pushes(), 0);
@@ -349,11 +482,17 @@ Deno.test("private gate holds changed CI and workflow re-enrollment separately",
     { "src/malformed\nname": "unsafe path fails closed" },
   ];
   for (const candidateFiles of candidateCases) {
-    const changed = await rig({ candidateFiles });
+    const changed = await rig({
+      candidateFiles: {
+        "src/ordinary.ts": "ordinary change",
+        ...candidateFiles,
+      },
+    });
     try {
       const result = await changed.prepare();
       assert(!result.ok, JSON.stringify(result));
       assert.equal(result.error.detail, "gate_changed_ci");
+      assert.deepEqual(result.error.changedPaths, Object.keys(candidateFiles));
       assert.equal(changed.pushes(), 0);
     } finally {
       await changed.close();
@@ -418,5 +557,62 @@ Deno.test("private gate checks both repo identities and default triggers before 
     } finally {
       await fixture.close();
     }
+  }
+});
+
+Deno.test("private gate base attribution stages the exact base tree independently of a candidate", async () => {
+  const fixture = await rig();
+  try {
+    const planned = await fixture.staging.prepare(
+      fixture.enrollment,
+      fixture.subject,
+      WORKFLOW_ID,
+      "base",
+    );
+    assert(planned.ok);
+    const { request } = planned.value;
+    const baseTree = await fixtureGit(fixture.target.remote, [
+      "rev-parse",
+      `${fixture.subject.base}^{tree}`,
+    ]);
+    assert.equal(request.binding.kind, "base");
+    assert.equal(request.binding.tree, baseTree);
+    assert.notEqual(request.binding.tree, fixture.tree);
+
+    const other = {
+      ...fixture.subject,
+      workId: "another-repair",
+      issueNumber: 23,
+      pullNumber: 24,
+    };
+    const reused = await fixture.staging.prepare(
+      fixture.enrollment,
+      other,
+      WORKFLOW_ID,
+      "base",
+    );
+    assert(reused.ok);
+    assert.deepEqual(reused.value.request, request);
+    assert.deepEqual(
+      await fixture.staging.stage(fixture.enrollment, reused.value, allowStage),
+      { ok: true, value: undefined },
+    );
+    assert.equal(
+      await fixtureGit(fixture.gate.remote, [
+        "rev-parse",
+        `${request.commit}^{tree}`,
+      ]),
+      baseTree,
+    );
+    assert.equal(
+      await fixtureGit(fixture.gate.remote, [
+        "rev-list",
+        "--parents",
+        request.commit,
+      ]),
+      request.commit,
+    );
+  } finally {
+    await fixture.close();
   }
 });

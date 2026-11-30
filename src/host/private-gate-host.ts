@@ -36,6 +36,7 @@ import { classifyGitHubRateLimit } from "../github/rate-limit.ts";
 import { parseIssueWire, parsePullWire } from "../github/wire.ts";
 import { issueAuthorAdmitted } from "../repair/issue-admission.ts";
 import type { GitRunnerV1 } from "../state/mod.ts";
+import { recordPrivateGateLanding } from "../state/private-gate-landing.ts";
 import { GitPrivateGateStore } from "../state/private-gate-store.ts";
 import { SENTINEL_APP_ID, SENTINEL_APP_SLUG } from "./hosted-app-grant.ts";
 import { isLocalRepairIssue } from "./local-github.ts";
@@ -100,10 +101,7 @@ export function readPrivateGateHostSettingsV1(
   );
   for (const error of registry.errors) console.warn(error);
   const tokens = profile.privateGate &&
-      registry.enrollments.some((entry) =>
-        entry.dispatchCoversPullRequest &&
-        entry.exclusiveBaseWriterWindow === true
-      )
+      registry.enrollments.some((entry) => entry.dispatchCoversPullRequest)
     ? consumePrivateGateTokenFileV1(optional(PRIVATE_GATE_TOKEN_FILE_ENV))
     : null;
   return { profile, registry, gateToken: (id) => tokens?.[String(id)] };
@@ -125,9 +123,6 @@ export function createPrivateGateHostV1(
     if (enrollment === "invalid") {
       return held("private gate enrollment invalid");
     }
-    if (enrollment.exclusiveBaseWriterWindow !== true) {
-      return held("private gate exclusive base-writer window unconfirmed");
-    }
     if (!enrollment.dispatchCoversPullRequest) {
       return held("private gate dispatch coverage is unqualified");
     }
@@ -139,15 +134,17 @@ export function createPrivateGateHostV1(
     if (!gateToken || gateToken === targetToken) {
       return held("private gate credential unavailable");
     }
-    store ??= new GitPrivateGateStore({
+    const remainingMs = () => input.deadline - input.clock.now();
+    const journal = store ??= new GitPrivateGateStore({
       scratchDir: `${input.scratch}/private-gate`,
       remoteUrl: `https://github.com/${input.profile.repository}.git`,
       runner: input.stateRunner,
+      remainingMs,
     });
     const targetScope = input.targetInstallationId ?? repository.installationId;
 
     const boundedHttp: HttpTransportV1 = (request) => {
-      const remaining = input.deadline - input.clock.now();
+      const remaining = remainingMs();
       if (remaining <= 0) throw new Error("private gate deadline elapsed");
       return input.http({
         ...request,
@@ -228,6 +225,7 @@ export function createPrivateGateHostV1(
               ),
             tempRoot: input.scratch,
             path: input.trustedPath,
+            remainingMs,
           }),
       );
     const validate = async (subject: PrivateGateSubjectV1) => {
@@ -242,7 +240,7 @@ export function createPrivateGateHostV1(
     };
     const coordinator = createPrivateGateController({
       enrollment,
-      store,
+      store: journal,
       git: {
         prepare: async (...args) => (await loadGateGit()).prepare(...args),
         stage: async (...args) => (await loadGateGit()).stage(...args),
@@ -263,6 +261,13 @@ export function createPrivateGateHostV1(
             subject,
             input.mode === "verify" ? "verify" : mode,
           ),
+        evaluateBase: (subject, mode) =>
+          coordinator.evaluateBase(
+            subject,
+            input.mode === "verify" ? "verify" : mode,
+          ),
+        recordLanding: (landing) =>
+          recordPrivateGateLanding(journal, enrollment, landing),
       },
       readChecks: async (head) => {
         const read = await client.readChecks(head, undefined, {

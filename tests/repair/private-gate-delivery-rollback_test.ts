@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
+import { privateGateMergeIntentKey } from "../../src/repair/keys.ts";
 import { SHA1, SHA3 } from "../state/helpers.ts";
 import { check, ciFirstRig, taskRecord } from "./ci-first-rig.ts";
 
@@ -75,6 +76,26 @@ Deno.test({
       const priorModule = await import(
         new URL(`file://${dir}/tests/repair/ci-first-rig.ts`).href
       ) as { ciFirstRig: typeof ciFirstRig };
+      const priorIntents = await import(
+        new URL(`file://${dir}/src/contracts/work-record-intent.ts`).href
+      ) as typeof import("../../src/contracts/work-record-intent.ts");
+      const receipt = unsettled.reviews[0];
+      const intent = {
+        kind: "merge",
+        key: privateGateMergeIntentKey(7, SHA3, {
+          requestKey: "a".repeat(64),
+          runId: 81,
+          attempt: 1,
+        }),
+        startedAt: unsettled.updatedAt,
+        branch: taskRecord(unsettled).target.branch,
+        expectedHead: SHA3,
+        observedBase: SHA1,
+        pr: 7,
+        requestId: receipt.requestId,
+        resultId: receipt.resultId,
+      };
+      assert.deepEqual(priorIntents.parseIntent(intent, "$intent"), intent);
       const { rig: prior, setChecks } = await priorModule.ciFirstRig(
         "private-gate-rollback-reader",
         options,

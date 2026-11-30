@@ -63,12 +63,13 @@ export function consumePrivateGateTokenFileV1(
 }
 
 /** Billing, delivery verification, and gate production use separate grants. */
-export type PrivateGateTokenModeV1 = "read" | "verify" | "write";
+export type PrivateGateTokenModeV1 = "read" | "verify" | "write" | "landing";
 
 const permissionsByMode = {
   read: { actions: "read" },
   verify: { actions: "read", contents: "read" },
   write: { actions: "write", contents: "write", workflows: "write" },
+  landing: { contents: "read", pull_requests: "read" },
 } as const;
 
 const api = "https://api.github.com";
@@ -87,15 +88,15 @@ export async function mintPrivateGateAppTokenV1(
   now: () => number = Date.now,
 ): Promise<string | null> {
   const { gate, target } = enrollment;
-  const installation = profile.selfInstallationId;
+  let installation = profile.selfInstallationId;
   const gateName = gate.fullName.toLowerCase();
+  const repository = mode === "landing" ? target : gate;
   if (
     !profile.privateGate || installation === null ||
-    enrollment.exclusiveBaseWriterWindow !== true ||
     !gateName.startsWith(`${profile.selfTokenOwner.toLowerCase()}/`) ||
     gateName === profile.repository.toLowerCase() ||
     gateName === target.fullName.toLowerCase() || gate.id === target.id ||
-    !Number.isSafeInteger(gate.id) || gate.id <= 0
+    !Number.isSafeInteger(repository.id) || repository.id <= 0
   ) return null;
 
   try {
@@ -112,13 +113,36 @@ export async function mintPrivateGateAppTokenV1(
     })).finally(() => deadline.dispose());
     if (!jwt.ok) return null;
 
+    if (mode === "landing") {
+      const metadata = await http({
+        method: "GET",
+        url: `${api}/repos/${target.fullName}/installation`,
+        headers: tokenHeaders(jwt.value),
+        body: null,
+      });
+      if (metadata.status !== 200) return null;
+      const grant = JSON.parse(metadata.bodyText) as {
+        id?: unknown;
+        app_id?: unknown;
+        account?: { login?: unknown };
+      };
+      const owner = grant?.account?.login;
+      if (
+        typeof grant?.id !== "number" || !Number.isSafeInteger(grant.id) ||
+        grant.id <= 0 || grant.app_id !== SENTINEL_APP_ID ||
+        typeof owner !== "string" ||
+        owner.toLowerCase() !== target.fullName.split("/")[0].toLowerCase()
+      ) return null;
+      installation = grant.id;
+    }
+
     const permissions: Readonly<Record<string, "read" | "write">> =
       permissionsByMode[mode];
     const minted = await http({
       method: "POST",
       url: `${api}/app/installations/${installation}/access_tokens`,
       headers: tokenHeaders(jwt.value),
-      body: JSON.stringify({ repository_ids: [gate.id], permissions }),
+      body: JSON.stringify({ repository_ids: [repository.id], permissions }),
     });
     if (minted.status !== 201) return null;
     const grant = JSON.parse(minted.bodyText) as {
@@ -154,8 +178,9 @@ export async function mintPrivateGateAppTokenV1(
       listing?.total_count !== 1 || !Array.isArray(listing.repositories) ||
       listing.repositories.length !== 1
     ) return null;
-    const repository = listing.repositories[0];
-    return sameGateRepository(repository, gate, "complete") ? token : null;
+    return sameGateRepository(listing.repositories[0], repository, "complete")
+      ? token
+      : null;
   } catch {
     return null;
   }

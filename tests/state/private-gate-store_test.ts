@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { asGitSha } from "../../src/contracts/brands.ts";
 import {
+  type PrivateGateBaseBindingV1,
   type PrivateGateBindingV1,
   privateGateKey,
   privateGateRef,
@@ -194,6 +196,64 @@ Deno.test("private gate journal grants only one CAS on identical concurrent disp
   });
 });
 
+Deno.test("private gate journal push requires the exact prior ref even after a late deletion or rewind", async (t) => {
+  for (const change of ["delete", "rewind"] as const) {
+    await t.step(change, async () => {
+      await withJournal(async ({ makeStore, runner, repo, env }) => {
+        const store = makeStore();
+        const initial = await rowFor();
+        const admitted = {
+          ...initial,
+          sends: [{ passId: "pass-1", at: 20, runId: null }],
+        };
+        assert.deepEqual(await store.write(null, initial), APPLIED);
+        const initialHead = await gitRun(
+          repo.bare,
+          ["rev-parse", PRIVATE_GATE_STATE_REF],
+          env,
+        );
+        assert(initialHead.ok);
+        assert.deepEqual(
+          await store.write(await revision(store, initial), admitted),
+          APPLIED,
+        );
+        const expected = await revision(store, admitted);
+        const raced = makeStore({
+          async runGit(args, opts) {
+            if (args[0] === "push") {
+              const update = change === "delete"
+                ? ["update-ref", "-d", PRIVATE_GATE_STATE_REF]
+                : [
+                  "update-ref",
+                  PRIVATE_GATE_STATE_REF,
+                  initialHead.stdout.trim(),
+                ];
+              assert((await gitRun(repo.bare, update, env)).ok);
+            }
+            // A receive pack that has the original history may accept a plain
+            // fast-forward or recreate a deleted ref. Keep that history local.
+            return runner.runGit(
+              args.filter((arg) => arg !== "--depth=1"),
+              opts,
+            );
+          },
+        });
+        const acknowledged = {
+          ...admitted,
+          sends: [{ ...admitted.sends[0], runId: 85 }],
+        };
+        assert.deepEqual(await raced.write(expected, acknowledged), CONFLICT);
+        const result = await store.read(initial.request.key);
+        assert(result.ok);
+        assert.deepEqual(
+          result.value.value,
+          change === "delete" ? null : initial,
+        );
+      });
+    });
+  }
+});
+
 Deno.test("private gate journal recovers a lost push response only from its exact commit and holds unreadable readback", async () => {
   await withJournal(async ({ makeStore, runner }) => {
     const initial = await rowFor();
@@ -225,6 +285,28 @@ Deno.test("private gate journal recovers a lost push response only from its exac
       value: "ambiguous",
     });
     await revision(makeStore(), admitted);
+  });
+});
+
+Deno.test("private gate journal applies the remaining deadline to every Git subprocess", async () => {
+  await withJournal(async ({ runner, repo, root }) => {
+    let remaining = 750;
+    const timeout: (number | undefined)[] = [];
+    const store = new GitPrivateGateStore({
+      scratchDir: `${root}/bounded-gate`,
+      remoteUrl: repo.remoteUrl,
+      remainingMs: () => remaining,
+      runner: {
+        runGit(args, options) {
+          timeout.push(options.timeoutMs);
+          remaining = 0;
+          return runner.runGit(args, options);
+        },
+      },
+    });
+    const row = await rowFor();
+    assert.equal((await store.read(row.request.key)).ok, false);
+    assert.deepEqual(timeout, [750]);
   });
 });
 
@@ -274,6 +356,188 @@ Deno.test("private gate journal isolates corrupt rows and reads only the selecte
   });
 });
 
+Deno.test("private gate journal indexes base attribution separately from candidate delivery", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const candidate = await rowFor();
+    const {
+      base,
+      baseRef,
+      target,
+      gate,
+      workflowId,
+      workflowPath,
+      workflowBlob,
+      event,
+      expectedJobs,
+      tree,
+      workId,
+    } = candidate.request.binding;
+    const binding: PrivateGateBaseBindingV1 = {
+      kind: "base",
+      base,
+      baseRef,
+      target,
+      gate,
+      workflowId,
+      workflowPath,
+      workflowBlob,
+      event,
+      expectedJobs,
+      tree,
+    };
+    const key = await privateGateKey(binding);
+    const attribution: PrivateGateStateV1<PrivateGateBaseBindingV1> = {
+      ...candidate,
+      request: {
+        version: 1,
+        binding,
+        key,
+        ref: privateGateRef(key),
+        commit: SHA3,
+      },
+      receipt: null,
+      attributionWorkId: workId,
+    };
+    assert.deepEqual(await store.write(null, candidate), APPLIED);
+    assert.deepEqual(await store.write(null, attribution), APPLIED);
+    const read = await store.read(key);
+    assert(read.ok && read.value.revision !== null);
+    assert.deepEqual(read.value.value, attribution);
+    assert.equal(
+      (await store.write(read.value.revision, {
+        ...attribution,
+        attributionWorkId: "other-work",
+      })).ok,
+      false,
+    );
+    assert.deepEqual(await store.listForRepair(target.id, workId), {
+      ok: true,
+      value: [candidate],
+    });
+    assert.deepEqual(await store.listAttributionForRepair(target.id, workId), {
+      ok: true,
+      value: [attribution],
+    });
+    const hits = await store.listForTree(target.id, workflowBlob, tree);
+    assert(hits.ok);
+    assert.deepEqual(new Set(hits.value), new Set([attribution, candidate]));
+    assert.deepEqual(await store.listForTree(target.id, workflowBlob, SHA2), {
+      ok: true,
+      value: [],
+    });
+  });
+});
+
+Deno.test("private gate journal binds an immutable landing to its exact passed receipt", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    const { request } = initial;
+    const run = { id: 81, runNumber: 11, attempt: 1 };
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const pending = {
+      ...initial,
+      sends: [{ passId: "send", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), pending),
+      APPLIED,
+    );
+    const proof = {
+      ...pending,
+      canonical: run,
+      receipt: {
+        version: 1,
+        request,
+        run,
+        outcome: "passed",
+        jobs: [{
+          id: 55,
+          name: "validate",
+          runnerId: 7,
+          conclusion: "success",
+        }],
+        url: privateGateRunUrl(request, run),
+      },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, pending), proof),
+      APPLIED,
+    );
+    const expected = await revision(store, proof);
+    const {
+      base,
+      head,
+      tree,
+      workId,
+      pullNumber,
+      target,
+      gate,
+      workflowPath,
+      workflowBlob,
+      event,
+    } = request.binding;
+    const landing = {
+      reference: {
+        requestKey: request.key,
+        runId: run.id,
+        attempt: run.attempt,
+      },
+      workId,
+      pullNumber,
+      base,
+      head,
+      tree,
+      mergeSha: asGitSha("a".repeat(40)),
+    };
+    for (
+      const invalid of [
+        { ...landing, tree: head },
+        { ...landing, base: head },
+        { ...landing, workId: "different-issue" },
+        { ...landing, reference: { ...landing.reference, attempt: 2 } },
+      ]
+    ) {
+      assert.equal(
+        (await store.write(expected, { ...proof, landing: invalid })).ok,
+        false,
+      );
+    }
+
+    const { recordPrivateGateLanding } = await import(
+      "../../src/state/private-gate-landing.ts"
+    );
+    const enrollment = {
+      target,
+      gate,
+      workflowPath,
+      workflowBlob,
+      event,
+      dispatchCoversPullRequest: true,
+      ciPaths: [],
+    };
+    assert.deepEqual(
+      await recordPrivateGateLanding(store, enrollment, landing),
+      { ok: true, value: undefined },
+    );
+    const applied = await revision(makeStore(), { ...proof, landing });
+    assert.deepEqual(
+      await recordPrivateGateLanding(makeStore(), enrollment, landing),
+      { ok: true, value: undefined },
+    );
+    assert.equal(await revision(makeStore(), { ...proof, landing }), applied);
+    assert.equal(
+      (await recordPrivateGateLanding(makeStore(), enrollment, {
+        ...landing,
+        mergeSha: asGitSha("b".repeat(40)),
+      })).ok,
+      false,
+    );
+    assert.equal((await store.write(applied, proof)).ok, false);
+  });
+});
+
 Deno.test("private gate journal keeps the dispatch acknowledgements and immutable settled attempt", async () => {
   await withJournal(async ({ makeStore, repo, env, root }) => {
     const store = makeStore();
@@ -308,17 +572,17 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
       ...acknowledged,
       sends: [...acknowledged.sends, { passId: "pass-2", at: 30, runId: null }],
     };
-    assert.deepEqual(
-      await store.write(await revision(store, acknowledged), retry),
-      APPLIED,
+    assert.equal(
+      (await store.write(await revision(store, acknowledged), retry)).ok,
+      false,
     );
     const received = {
-      ...retry,
+      ...acknowledged,
       canonical: run,
       receipt,
     };
     assert.deepEqual(
-      await store.write(await revision(store, retry), received),
+      await store.write(await revision(store, acknowledged), received),
       APPLIED,
     );
     const expected = await revision(store, received);

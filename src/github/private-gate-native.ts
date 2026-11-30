@@ -1,6 +1,8 @@
 import { type GitSha, isGitSha } from "../contracts/brands.ts";
 import {
   type PrivateGateBindingV1,
+  type PrivateGateDefaultTipV1,
+  type PrivateGateExecutionBindingV1,
   privateGateKey,
   privateGateRef,
   type PrivateGateRequestV1,
@@ -20,20 +22,21 @@ export function gateWorkflowPath(path: string): boolean {
 }
 
 export async function requirePrivateGateRequest(
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<void> {
   const { binding } = request;
   if (
     request.version !== 1 || !gatePositiveId(binding.workflowId) ||
-    !gatePositiveId(binding.pullNumber) ||
-    !gatePositiveId(binding.issueNumber) ||
+    (binding.kind !== "base" &&
+      (!gatePositiveId(binding.pullNumber) ||
+        !gatePositiveId(binding.issueNumber) ||
+        !isGitSha(binding.head))) ||
     binding.target.id === binding.gate.id ||
     binding.event !== "workflow_dispatch" ||
     !gateWorkflowPath(binding.workflowPath) ||
     ![
       request.commit,
       binding.base,
-      binding.head,
       binding.tree,
       binding.workflowBlob,
     ]
@@ -43,7 +46,8 @@ export async function requirePrivateGateRequest(
       typeof name === "string" && name.trim() !== ""
     ) ||
     new Set(binding.expectedJobs).size !== binding.expectedJobs.length ||
-    request.key !== await privateGateKey(binding) ||
+    (request.generation !== undefined && !gatePositiveId(request.generation)) ||
+    request.key !== await privateGateKey(binding, request.generation) ||
     request.ref !== privateGateRef(request.key)
   ) gateFailure("run_mismatch");
 }
@@ -78,7 +82,7 @@ async function readCommit(
 async function requireWorkflowBlob(
   scope: PrivateGateRepoRead,
   root: GitSha,
-  binding: PrivateGateBindingV1,
+  binding: PrivateGateExecutionBindingV1,
 ): Promise<void> {
   let current = root;
   const parts = binding.workflowPath.split("/");
@@ -113,14 +117,17 @@ async function requireWorkflowBlob(
 export async function requireGateGitBinding(
   target: PrivateGateRepoRead,
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
 ): Promise<void> {
   const { binding } = request;
   const [base, staged] = await Promise.all([
     readCommit(target, binding.base),
     readCommit(gate, request.commit),
   ]);
-  if (staged.parents.length !== 0 || staged.tree !== binding.tree) {
+  if (
+    staged.parents.length !== 0 || staged.tree !== binding.tree ||
+    (binding.kind === "base" && base.tree !== binding.tree)
+  ) {
     gateFailure("commit_mismatch");
   }
   await Promise.all([
@@ -129,18 +136,52 @@ export async function requireGateGitBinding(
   ]);
 }
 
-export async function requireGateStagedRef(
+export async function requireGateDefaultTip(
   gate: PrivateGateRepoRead,
-  request: PrivateGateRequestV1,
+  expected: PrivateGateDefaultTipV1,
 ): Promise<void> {
+  const repository = gateObject(await gate.json(""));
+  if (
+    !isGitSha(expected.commit) ||
+    !sameGateRepository(repository, gate.repository, "complete") ||
+    repository.default_branch !== expected.branch
+  ) gateFailure("default_tip_changed");
   const row = gateObject(
-    await gate.json(`/git/ref/heads/${gatePath(request.ref)}`),
+    await gate.json(`/git/ref/heads/${gatePath(expected.branch)}`),
   );
+  const commit = gateObject(row.object);
+  if (
+    row.ref !== `refs/heads/${expected.branch}` || commit.type !== "commit" ||
+    commit.sha !== expected.commit
+  ) gateFailure("default_tip_changed");
+}
+
+export async function readGateStagedRef(
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+): Promise<"absent" | "exact"> {
+  const response = await gate.request(
+    "GET",
+    `/git/ref/heads/${gatePath(request.ref)}`,
+  );
+  if (response.status === 404) return "absent";
+  if (response.status !== 200) gateFailure("github_unavailable");
+  const row = gateObject(gate.responseJson(response));
   const object = gateObject(row.object);
   if (
     row.ref !== `refs/heads/${request.ref}` || object.type !== "commit" ||
     object.sha !== request.commit
   ) gateFailure("ref_mismatch");
+  return "exact";
+}
+
+export async function requireGateStagedRef(
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+): Promise<void> {
+  if (await readGateStagedRef(gate, request) !== "exact") {
+    gateFailure("ref_mismatch");
+  }
 }
 
 export async function requireGateOpenPull(
@@ -172,13 +213,14 @@ export function gateInstant(value: unknown): number | null {
 export interface NativePrivateGateRun {
   identity: PrivateGateRunV1;
   createdAt: number;
+  commit: GitSha;
   status: unknown;
   conclusion: unknown;
 }
 
 export function parseNativeGateRun(
   input: unknown,
-  request: PrivateGateRequestV1,
+  request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   requireBoundHead = true,
 ): NativePrivateGateRun {
   const { binding } = request;
@@ -203,6 +245,7 @@ export function parseNativeGateRun(
       attempt: row.run_attempt,
     },
     createdAt,
+    commit: row.head_sha,
     status: row.status,
     conclusion: row.conclusion,
   };

@@ -68,6 +68,7 @@ import {
   ATTEMPT_DETAIL_INCOMPLETE,
   ATTEMPT_TRANSIENT_DECAY_MS,
   IMPLEMENTATION_RECEIPT_FAILURE_DETAILS,
+  REPEAT_FAILURE_PARK_THRESHOLD,
 } from "../src/repair/attempt-policy.ts";
 import { sameRepository } from "./hosted-autonomy-policy.ts";
 import {
@@ -80,7 +81,7 @@ import {
 } from "../src/repair/passport-work-trial.ts";
 
 /** Identical consecutive outcomes that park a record (see module doc). */
-export const REPEAT_FAILURE_PARK_THRESHOLD = 3;
+export { REPEAT_FAILURE_PARK_THRESHOLD };
 
 /** A transient-class streak must span the attempt policy's decay window. */
 export const REPEAT_FAILURE_TRANSIENT_SPAN_MS = ATTEMPT_TRANSIENT_DECAY_MS;

@@ -158,14 +158,7 @@ export function privateGateDefaultTriggersV1(
 }
 
 function allowsDispatch(value: unknown): boolean {
-  if (value === null) return true;
-  if (!mapping(value)) return false;
-  if (Object.keys(value).length === 0) return true;
-  return Object.keys(value).length === 1 && mapping(value.inputs) &&
-    Object.values(value.inputs).every((input) =>
-      mapping(input) &&
-      (input.required !== true || Object.hasOwn(input, "default"))
-    );
+  return value === null || (mapping(value) && Object.keys(value).length === 0);
 }
 
 function readOnly(permissions: unknown): boolean {

@@ -8,6 +8,8 @@ import type {
 
 export const PRIVATE_GATE_ENROLLMENT_VARIABLE =
   "SENTINEL_PRIVATE_GATE_ENROLLMENT";
+export const PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR =
+  "Invalid private gate enrollment document. Private target merges are on hold.";
 
 /** Older workflow grants cannot expose enrollment to a newer controller. */
 export function readPrivateGateEnrollmentEnvV1(): string | undefined {
@@ -25,6 +27,7 @@ export function readPrivateGateEnrollmentEnvV1(): string | undefined {
 export interface PrivateGateRegistryV1 {
   readonly enrollments: readonly PrivateGateEnrollmentV1[];
   readonly errors: readonly string[];
+  readonly documentFault: boolean;
   lookup(
     repository: { owner: string; name: string },
   ): PrivateGateEnrollmentV1 | "invalid" | null;
@@ -73,8 +76,7 @@ function parseTarget(
   const jobs = raw.expectedJobs === undefined
     ? undefined
     : strings(raw.expectedJobs);
-  const paths = raw.ciPaths === undefined ? undefined : strings(raw.ciPaths);
-  const exclusiveBaseWriterWindow = raw.exclusiveBaseWriterWindow;
+  const paths = strings(raw.ciPaths);
   if (
     !target || !gate || target.id === gate.id ||
     target.fullName === gate.fullName ||
@@ -88,10 +90,8 @@ function parseTarget(
     ) ||
     !isGitSha(raw.workflowBlob) || raw.event !== "workflow_dispatch" ||
     typeof raw.dispatchCoversPullRequest !== "boolean" ||
-    (exclusiveBaseWriterWindow !== undefined &&
-      typeof exclusiveBaseWriterWindow !== "boolean") ||
     jobs === null || jobs?.length === 0 || paths === null ||
-    paths?.some((p) =>
+    paths.some((p) =>
       p.startsWith("/") || p.includes("\\") ||
       p.split("/").some((v) => !v || v === "." || v === "..")
     )
@@ -103,11 +103,8 @@ function parseTarget(
     workflowBlob: raw.workflowBlob,
     event: raw.event,
     dispatchCoversPullRequest: raw.dispatchCoversPullRequest,
-    ...(exclusiveBaseWriterWindow === undefined
-      ? {}
-      : { exclusiveBaseWriterWindow }),
     ...(jobs === undefined ? {} : { expectedJobs: jobs }),
-    ...(paths === undefined ? {} : { ciPaths: paths }),
+    ciPaths: paths,
   };
 }
 
@@ -118,15 +115,19 @@ export function readPrivateGateEnrollmentV1(
 ): PrivateGateRegistryV1 {
   const entries = new Map<string, PrivateGateEnrollmentV1 | "invalid">();
   const errors = new Set<string>();
+  let documentFault = false;
   const result = (): PrivateGateRegistryV1 => ({
     enrollments: [...entries.values()].filter((
       entry,
     ): entry is PrivateGateEnrollmentV1 => entry !== "invalid"),
     errors: [...errors],
+    documentFault,
     lookup: ({ owner, name }) =>
-      entries.get(`${owner}/${name}`.toLowerCase()) ?? null,
+      documentFault
+        ? "invalid"
+        : entries.get(`${owner}/${name}`.toLowerCase()) ?? null,
   });
-  if (!raw?.trim()) return result();
+  if (!raw) return result();
   if (profile.privateGate !== true) {
     errors.add("private gate enrollment refused on public controller");
     return result();
@@ -138,7 +139,8 @@ export function readPrivateGateEnrollmentV1(
     input = null;
   }
   if (input?.version !== 1 || !Array.isArray(input.targets)) {
-    errors.add("invalid private gate enrollment document");
+    documentFault = true;
+    errors.add(PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR);
     return result();
   }
   const resources = new Map<string, string>();

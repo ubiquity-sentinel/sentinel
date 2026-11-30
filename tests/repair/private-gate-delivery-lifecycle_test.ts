@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { parseMatrixModelRequestV1 } from "../../src/contracts/matrix-model.ts";
-import { portOk } from "../../src/contracts/ports.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
 import type {
   PrivateGateDecisionV1,
+  PrivateGateDeliveryPortV1,
+  PrivateGateLandingV1,
   PrivateGateMergeProofV1,
   PrivateGateReceiptV1,
   PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
-import { mergeIntentKey } from "../../src/repair/keys.ts";
+import {
+  mergeIntentKey,
+  privateGateMergeIntentReference,
+} from "../../src/repair/keys.ts";
 import { buildPrompt } from "../../src/repair/model-port-prompt.ts";
 import { completedReceipt } from "./loop-review-fixtures.ts";
 import { REPO, SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
@@ -68,6 +73,9 @@ function enroll(
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ) => PrivateGateDecisionV1,
+  recordLanding: NonNullable<PrivateGateDeliveryPortV1["recordLanding"]> = () =>
+    Promise.resolve(portOk(undefined)),
+  evaluateBase?: PrivateGateDeliveryPortV1["evaluateBase"],
 ) {
   const calls: { mode: "advance" | "verify"; subject: PrivateGateSubjectV1 }[] =
     [];
@@ -81,8 +89,14 @@ function enroll(
             calls.push({ subject, mode });
             return Promise.resolve(response(subject, mode));
           },
+          recordLanding,
+          ...(evaluateBase === undefined ? {} : { evaluateBase }),
         }
         : undefined,
+  });
+  Object.assign(rig.github, {
+    readCommitParents: () => Promise.resolve(portOk([SHA1, SHA3])),
+    readCommitTree: () => Promise.resolve(portOk(SHA4)),
   });
   return { calls, setConnected: (value: boolean) => connected = value };
 }
@@ -93,6 +107,31 @@ const ready = {
   reviewed: true,
   reviewRounds: 1,
 } as const;
+
+Deno.test("exhausted unproven private gates persist an owner stop for that repair", async () => {
+  const { rig } = await ciFirstRig("gate-unproven-park", {
+    ...ready,
+    checks: noCi(),
+  });
+  enroll(rig, () => ({
+    kind: "parked",
+    reason: "unproven gate attempts exhausted",
+  }));
+  try {
+    await rig.entry();
+    const work = taskRecord(await rig.snapshot());
+    assert.equal(work.nextStep, "blocked");
+    assert.match(
+      work.blocker?.message ?? "",
+      /unproven gate attempts exhausted/,
+    );
+    assert.equal(work.intent, null);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(rig.model.requests.length, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
 
 Deno.test("private gate resumes the launcher's V1 merge intent and delivers with no started target check", async () => {
   const { rig, record, writes } = await ciFirstRig("gate-launcher-intent", {
@@ -164,7 +203,11 @@ Deno.test("private gate resumes the launcher's V1 merge intent and delivers with
       "advance",
       "verify",
     ]);
-    assert.deepEqual(proof, { workId: record.id, tree: SHA4 });
+    assert.deepEqual(proof, {
+      workId: record.id,
+      tree: SHA4,
+      reference: { requestKey: "b".repeat(64), runId: 4, attempt: 1 },
+    });
     const subject = enrollment.calls[0]!.subject;
     assert.deepEqual(enrollment.calls[1]!.subject, subject);
     assert.equal(subject.taskDigest, review.taskAcceptance?.taskDigest);
@@ -174,6 +217,48 @@ Deno.test("private gate resumes the launcher's V1 merge intent and delivers with
     assert.equal(rig.github.candidatePullRequests.get(7)?.state, "merged");
     assert.equal((await rig.snapshot()).releaseRequests.length, 1);
     assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("a lost gate landing CAS retains the bound intent and resumes without a second merge", async () => {
+  const { rig } = await ciFirstRig("gate-landing-cas", {
+    ...ready,
+    checks: noCi(),
+  });
+  const landed: PrivateGateLandingV1[] = [];
+  enroll(
+    rig,
+    (subject) => ({ kind: "passed", receipt: receipt(subject, "passed") }),
+    (proof) => {
+      landed.push(proof);
+      return Promise.resolve(
+        landed.length === 1
+          ? portError("conflict", "fixture CAS lost")
+          : portOk(undefined),
+      );
+    },
+  );
+  try {
+    await rig.entry();
+    const waiting = taskRecord(await rig.snapshot());
+    assert.equal(waiting.intent?.kind, "merge");
+    assert.deepEqual(
+      privateGateMergeIntentReference(waiting.intent!.key, 7, SHA3),
+      {
+        requestKey: "b".repeat(64),
+        runId: 4,
+        attempt: 1,
+      },
+    );
+    assert.equal((await rig.snapshot()).releaseRequests.length, 0);
+    rig.clock.advance(CHECK_POLL_MS);
+    await rig.entry();
+    assert.equal(landed.length, 2);
+    assert.deepEqual(landed[0], landed[1]);
+    assert.equal(rig.github.calls.filter((call) => call === "merge").length, 1);
+    assert.equal((await rig.snapshot()).releaseRequests.length, 1);
   } finally {
     await rig.ctx.cleanup();
   }
@@ -298,7 +383,7 @@ Deno.test("private gate preserves a red target job when another job and status u
     const result = await rig.entry();
     assert.equal(result.status, "idle", JSON.stringify(result));
     assert.equal(rig.github.calls.includes("merge"), false);
-    assert.equal(enrollment.calls.length, 0, "the real red already decides");
+    assert.deepEqual(enrollment.calls.map(({ mode }) => mode), ["verify"]);
     assert.match(
       taskRecord(await rig.snapshot()).blocker?.message ?? "",
       /validate/,
@@ -313,10 +398,20 @@ Deno.test("private gate can retry a verified red candidate without native base C
     ...ready,
     checks: noCi(),
   });
-  const enrollment = enroll(rig, (subject) => ({
-    kind: "failed",
-    receipt: receipt(subject, "failed", "validation fixture failed"),
-  }));
+  const baseModes: string[] = [];
+  const enrollment = enroll(
+    rig,
+    (subject) => ({
+      kind: "failed",
+      receipt: receipt(subject, "failed", "validation fixture failed"),
+    }),
+    undefined,
+    (subject, mode) => {
+      assert.equal(subject.base, SHA1);
+      baseModes.push(mode);
+      return Promise.resolve({ kind: "passed" });
+    },
+  );
   try {
     const before = await rig.snapshot();
     const result = await rig.entry();
@@ -327,6 +422,7 @@ Deno.test("private gate can retry a verified red candidate without native base C
     ]);
     assert.equal(rig.model.requests.length, 1);
     const request = rig.model.requests[0]!;
+    assert.deepEqual(baseModes, ["advance", "verify"]);
     assert.equal(request.checkoutBase, SHA3);
     assert.equal(request.base, SHA1);
     assert.equal(request.reviewFindings?.[0]?.origin, "private_gate");
@@ -347,6 +443,46 @@ Deno.test("private gate can retry a verified red candidate without native base C
     assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
+  for (const kind of ["failed", "waiting"] as const) {
+    await t.step(kind, async () => {
+      const { rig } = await ciFirstRig("gate-base-attribution-hold", {
+        ...ready,
+        checks: noCi(),
+      });
+      const modes: string[] = [];
+      enroll(
+        rig,
+        (subject) => ({ kind: "failed", receipt: receipt(subject, "failed") }),
+        undefined,
+        (subject, mode) => {
+          assert.equal(subject.base, SHA1);
+          modes.push(mode);
+          return Promise.resolve(
+            kind === "failed"
+              ? { kind }
+              : { kind, reason: "base gate unproven" },
+          );
+        },
+      );
+      try {
+        const before = modelCharges(await rig.snapshot());
+        await rig.entry();
+        const snapshot = await rig.snapshot();
+        assert.deepEqual(modelCharges(snapshot), before);
+        assert.equal(rig.model.requests.length, 0);
+        assert.deepEqual(modes, ["advance"]);
+        assert.equal(
+          taskRecord(snapshot).wait?.reason,
+          kind === "failed" ? "backoff" : "ci_pending",
+        );
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
   }
 });
 
@@ -472,6 +608,36 @@ Deno.test("private gate refreshes a moved base before requesting another gate", 
   }
 });
 
+Deno.test("an enrolled red head refreshes a moved base without cycling through correction", async () => {
+  const { rig, refreshes } = await ciFirstRig("gate-red-head-moved-base", {
+    ...ready,
+    baseTip: SHA2,
+    checks: {
+      [SHA1]: [check("validate", SHA1, "success")],
+      [SHA3]: [check("validate", SHA3, "failure")],
+    },
+    refreshTo: { [SHA3]: SHA4 },
+  });
+  const enrollment = enroll(
+    rig,
+    () => ({ kind: "waiting", reason: "pending" }),
+  );
+  try {
+    const result = await rig.entry();
+    assert.equal(result.status, "idle", JSON.stringify(result));
+    assert.equal(refreshes.length, 1);
+    assert.equal(refreshes[0]?.expectedBase, SHA2);
+    const updated = taskRecord(await rig.snapshot());
+    assert.equal(updated.target.base, SHA2);
+    assert.equal(updated.target.head, SHA4);
+    assert.equal(rig.github.calls.includes("merge"), false);
+    assert.equal(rig.model.requests.length, 0);
+    assert.equal(enrollment.calls.length, 0);
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
 Deno.test("private gate rolls forward the same published head and accounting after a V1 wait", async () => {
   const { rig, writes } = await ciFirstRig("gate-v1-wait", {
     ...ready,
@@ -558,7 +724,7 @@ Deno.test("private gate qualifies the base before the changed-CI hold", async ()
   const enrollment = enroll(rig, (_subject, mode) => {
     assert.equal(mode, "verify", "CI changes must never stage");
     return qualified
-      ? { kind: "changed_ci" }
+      ? { kind: "changed_ci", paths: [".github/workflows/ci.yml"] }
       : { kind: "waiting", reason: "gate_workflow_blob_changed" };
   });
   try {
@@ -573,6 +739,9 @@ Deno.test("private gate qualifies the base before the changed-CI hold", async ()
       "verify",
       "verify",
     ]);
+    const parked = taskRecord(await rig.snapshot());
+    assert.deepEqual(parked.ownerLanding?.paths, [".github/workflows/ci.yml"]);
+    assert.equal(parked.wait?.reason, "manual");
     assert.equal(rig.github.calls.includes("merge"), false);
   } finally {
     await rig.ctx.cleanup();

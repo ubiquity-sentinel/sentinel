@@ -25,40 +25,20 @@ export interface PrivateGateCommentAuthor {
 
 type GateComment = { id: number; body: string };
 
-export async function publishPrivateGateComment(
+function commentScope(
   target: PrivateGateRepoRead,
-  gate: PrivateGateRepoRead,
   request: PrivateGateRequestV1,
-  receipt: PrivateGateReceiptV1,
-  knownId: number | null,
   author: PrivateGateCommentAuthor,
-  beforeWrite: () => Promise<void>,
-): Promise<number> {
-  await requirePrivateGateRequest(receipt.request);
+) {
   if (
     !gatePositiveId(author.id) || !author.login.endsWith("[bot]") ||
-    (author.appId !== undefined && !gatePositiveId(author.appId)) ||
-    (knownId !== null && !gatePositiveId(knownId)) ||
-    receipt.version !== 1 || receipt.request.key !== request.key ||
-    receipt.request.commit !== request.commit ||
-    (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
-    receipt.url !== privateGateRunUrl(request, receipt.run)
+    (author.appId !== undefined && !gatePositiveId(author.appId))
   ) gateFailure("comment_mismatch");
-
   const { binding } = request;
   const issue = `/issues/${binding.pullNumber}`;
   const issueUrl = PRIVATE_GATE_API + target.root + issue;
   const marker =
     `<!-- sentinel-private-gate:v1:${binding.target.id}:${binding.pullNumber}:${binding.head} -->`;
-  const body = [
-    marker,
-    "",
-    `Sentinel private CI gate ${receipt.outcome}.`,
-    "",
-    `Tested base \`${binding.base}\``,
-    `Tree \`${binding.tree.slice(0, 12)}\``,
-    `[Gate run](${receipt.url})`,
-  ].join("\n");
 
   function owned(value: unknown): GateComment | null {
     const row = gateObject(value);
@@ -78,6 +58,67 @@ export async function publishPrivateGateComment(
     ) gateFailure("comment_mismatch");
     return { id: row.id, body: row.body };
   }
+  return { issue, marker, owned };
+}
+
+function commentPath(id: number): string {
+  return `/issues/comments/${id}`;
+}
+
+export async function privateGateCommentDeleted(
+  target: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+  id: number,
+  author: PrivateGateCommentAuthor,
+): Promise<boolean> {
+  if (!gatePositiveId(id)) gateFailure("comment_mismatch");
+  const { issue, owned } = commentScope(target, request, author);
+  const response = await target.request("GET", commentPath(id));
+  if (response.status === 200) {
+    if (owned(target.responseJson(response))?.id !== id) {
+      gateFailure("comment_mismatch");
+    }
+    return false;
+  }
+  if (response.status !== 404) gateFailure("github_unavailable");
+  if ((await target.pages(issue + "/comments")).some((row) => owned(row))) {
+    gateFailure("comment_mismatch");
+  }
+  return true;
+}
+
+export async function publishPrivateGateComment(
+  target: PrivateGateRepoRead,
+  gate: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+  receipt: PrivateGateReceiptV1,
+  knownId: number | null,
+  author: PrivateGateCommentAuthor,
+  beforeWrite: () => Promise<void>,
+  replaces?: number,
+): Promise<number> {
+  await requirePrivateGateRequest(receipt.request);
+  if (
+    (knownId !== null && !gatePositiveId(knownId)) ||
+    (replaces !== undefined &&
+      (!gatePositiveId(replaces) || knownId !== null)) ||
+    receipt.version !== 1 || receipt.request.key !== request.key ||
+    receipt.request.commit !== request.commit ||
+    (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
+    receipt.url !== privateGateRunUrl(request, receipt.run)
+  ) gateFailure("comment_mismatch");
+
+  const { binding } = request;
+  const { issue, marker, owned } = commentScope(target, request, author);
+  const body = [
+    marker,
+    "",
+    `Sentinel private CI gate ${receipt.outcome}.`,
+    "",
+    `Tested base \`${binding.base}\``,
+    `Tree \`${binding.tree.slice(0, 12)}\``,
+    `[Gate run](${receipt.url})`,
+  ].join("\n");
 
   async function live() {
     await Promise.all([
@@ -99,8 +140,11 @@ export async function publishPrivateGateComment(
     gateFailure("comment_mismatch");
   }
   let comment = standing[0];
-  const commentPath = (id: number) => `/issues/comments/${id}`;
   if (comment !== undefined) {
+    if (
+      replaces !== undefined &&
+      (comment.id === replaces || comment.body !== body)
+    ) gateFailure("comment_mismatch");
     const observed = owned(await target.json(commentPath(comment.id)));
     if (observed?.id !== comment.id || observed.body !== comment.body) {
       gateFailure("comment_mismatch");

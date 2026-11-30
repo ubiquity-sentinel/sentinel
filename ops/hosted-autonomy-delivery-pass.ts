@@ -42,7 +42,6 @@ import {
   HOSTED_AUTONOMY_SPENT_MOVED_BASE_MERGE,
   latestAuthorizingReceipt,
   parkedStep,
-  preMergeGate,
   spentDelivered,
   spentDeliveryAdmissible,
   spentOnTip,
@@ -87,8 +86,10 @@ import {
   runDeliveryTrains,
 } from "./hosted-autonomy-delivery-train.ts";
 import {
-  authorizePrivateGateMerge,
   privateGateMergeIntent,
+  privateGateOwnerHandoff,
+  readLauncherMergeAuthorization,
+  settleHostedPrivateGateLanding,
 } from "./hosted-autonomy-private-gate.ts";
 
 export async function runHostedDeliveryPass(
@@ -431,6 +432,20 @@ async function deliveryPass(
     let revision: string | null = null;
     let foreignProof: HostedDeliveryProof | null = null;
     if (!self && pull.merged) {
+      if (scope.surface.privateGate !== undefined) {
+        const landing = await settleHostedPrivateGateLanding(
+          scope,
+          record,
+          pull,
+        );
+        if (landing === "unavailable" || landing === "off_tip") {
+          actions.push(`delivery:${record.id}:private_gate_landing_${landing}`);
+          continue;
+        }
+        if (landing === "without_receipt") {
+          actions.push(`delivery:${record.id}:landed_without_gate_receipt`);
+        }
+      }
       foreignProof = await resolveHostedDelivery(
         context,
         record,
@@ -477,6 +492,11 @@ async function deliveryPass(
       }
       let evidence: string | undefined;
       let proofLine: string | null = null;
+      let privateGateRead:
+        | Awaited<
+          ReturnType<typeof readLauncherMergeAuthorization>
+        >
+        | null = null;
       if (carried) {
         const gate = await carriedMergeGate({
           context,
@@ -497,37 +517,44 @@ async function deliveryPass(
         proofLine = carriedMergeAction(record, gate.proof);
         spentMerge = true;
       } else {
-        const gate = await preMergeGate({
-          context,
-          scope,
-          record,
-          receipt,
-          pull,
-          baseTip,
-          tipGreen,
-        });
-        if (gate.refusal === "clock_invalid") {
-          return skipped("clock_invalid", observedHead, actions);
+        const gate = await readLauncherMergeAuthorization(
+          {
+            context,
+            scope,
+            record,
+            review: receipt,
+            pull,
+            baseTip,
+            tipGreen,
+          },
+          (peer) =>
+            eligible(peer) && !strictGateway(peer) && !trains.held.has(peer.id),
+        );
+        if (gate.kind === "ordinary") {
+          if (gate.refusal === "clock_invalid") {
+            return skipped("clock_invalid", observedHead, actions);
+          }
+          if (gate.refusal !== null) {
+            actions.push(`delivery:${record.id}:${gate.refusal}`);
+            continue;
+          }
+          spentMerge = gate.spent;
+        } else {
+          if (gate.kind === "refused" && gate.reason === "clock_invalid") {
+            return skipped("clock_invalid", observedHead, actions);
+          }
+          privateGateRead = gate;
         }
-        if (gate.refusal !== null) {
-          actions.push(`delivery:${record.id}:${gate.refusal}`);
-          continue;
-        }
-        spentMerge = gate.spent;
       }
-      if (scope.surface.privateGate !== undefined) {
-        const gate = await authorizePrivateGateMerge({
-          context,
-          scope,
-          record,
-          review: receipt,
-        });
+      if (privateGateRead !== null) {
+        const gate = privateGateRead;
         if (hostedPassDeadlineReached(context)) return defer();
         if (gate.kind !== "authorized") {
           actions.push(`delivery:${record.id}:${gate.reason}`);
         }
         if (
-          record.intent !== null || gate.kind === "refused" ||
+          (record.intent !== null && gate.kind !== "owner") ||
+          gate.kind === "refused" ||
           (gate.kind === "runtime" && !parked)
         ) continue;
         const now = deps.clock.now();
@@ -537,7 +564,9 @@ async function deliveryPass(
         let ready: HostedAutonomyRecordV1;
         try {
           ready = gate.kind === "authorized"
-            ? privateGateMergeIntent(record, receipt, now)
+            ? privateGateMergeIntent(record, receipt, gate.reference, now)
+            : gate.kind === "owner"
+            ? privateGateOwnerHandoff(record, gate.paths, now)
             : advanceToDelivery(record, now);
         } catch {
           actions.push(`delivery:${record.id}:private_gate_intent_invalid`);
@@ -557,7 +586,9 @@ async function deliveryPass(
               row.id === record.id ? ready : row
             ),
           },
-          `delivery:${record.id}:private_gate_runtime_${handoff}`,
+          gate.kind === "owner"
+            ? `delivery:${record.id}:private_gate_owner_landing`
+            : `delivery:${record.id}:private_gate_runtime_${handoff}`,
           null,
         );
       }
