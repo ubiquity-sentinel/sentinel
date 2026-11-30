@@ -1,21 +1,21 @@
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import { routeIncludedCandidateToBaseSatisfaction } from "./candidate-base-satisfaction.ts";
 import { isIssueCandidateHeld } from "./issue-candidate-markers.ts";
 import { candidateBranch, pullRequestIntentKey } from "./keys.ts";
 import { candidatePublicationProof } from "./loop-candidate-review-publication.ts";
 import { sameRepositoryIdentity } from "./loop-records.ts";
+import { persistWork } from "./loop-state.ts";
 import { readReviewTaskStatement } from "./loop-task-context.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
   StepResultV1,
 } from "./loop-types.ts";
+import { markTerminalBlocked } from "./transitions.ts";
 
 /**
  * Called only after reconciliation of a saved create proves no pull exists.
- * Inclusion is an observation of the base, with independent task acceptance
- * delegated to the same native base-satisfaction path as any other candidate.
+ * Park an included head and retire its obsolete create intent.
  */
 export async function reconcileCandidateAlreadyOnBase(
   deps: RepairCycleDepsV1,
@@ -33,7 +33,8 @@ export async function reconcileCandidateAlreadyOnBase(
     candidateState?.publishedHead !== head ||
     intent?.kind !== "pull_request" || intent.branch !== branch ||
     intent.expectedHead !== head || intent.observedBase !== base ||
-    intent.key !== pullRequestIntentKey(head, retiredOwnPr)
+    intent.key !== pullRequestIntentKey(head, retiredOwnPr) ||
+    intent.pr !== null || intent.requestId !== null || intent.resultId !== null
   ) return null;
 
   const deadline = context.bounds.runDeadline;
@@ -102,17 +103,22 @@ export async function reconcileCandidateAlreadyOnBase(
   ) {
     return null;
   }
-  if (deps.clock.now() >= deadline) {
+  const now = deps.clock.now();
+  if (now >= deadline) {
     return {
       kind: "margin",
       detail: "candidate base observation crossed run deadline",
     };
   }
-  return await routeIncludedCandidateToBaseSatisfaction(
+  return persistWork(
     deps,
     context,
-    record,
-    proof.ready,
-    tip,
+    markTerminalBlocked(
+      record,
+      "other",
+      "reviewed candidate is already included in the base",
+      now,
+    ),
+    context.head ?? undefined,
   );
 }

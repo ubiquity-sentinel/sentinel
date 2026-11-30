@@ -5,7 +5,6 @@
  * when a window expires. A timed-out window has bounded retries. Ranking never
  * steps a held record (`baseReviewHeld` in `isWaiting`).
  */
-import type { GitSha } from "../contracts/brands.ts";
 import {
   findReservationV1,
   type RepairStateSnapshotV1,
@@ -16,70 +15,7 @@ import {
   ATTEMPT_TRANSIENT_DECAY_MS,
   DEFAULT_ATTEMPT_EQUIVALENCE_POLICY_V1,
 } from "./attempt-policy.ts";
-import { candidateBranch, implementationIntentKey } from "./keys.ts";
-
-const CANDIDATE_BASE_REVIEW_PREFIX = "artifact:candidate-base-review/v1/";
-
-export interface CandidateBaseReviewMarker {
-  producer: string;
-  candidateAdmission: string;
-  attemptKey: string;
-  readyDigest: string;
-  /** A prior observer verified that the target base contains the candidate. */
-  includedBase?: GitSha;
-}
-
-export function candidateBaseReviewMarkerRef(
-  marker: CandidateBaseReviewMarker,
-): string {
-  return CANDIDATE_BASE_REVIEW_PREFIX + [
-    marker.producer,
-    marker.candidateAdmission,
-    marker.attemptKey,
-    marker.readyDigest,
-    ...(marker.includedBase === undefined ? [] : [marker.includedBase]),
-  ].join("/");
-}
-
-/** Retain the original candidate and both durable attempt identities. */
-export function candidateBaseReviewMarker(
-  record: WorkRecordV1,
-): CandidateBaseReviewMarker | null {
-  const { base, branch, candidateState, head, pr } = record.target;
-  const preserved = candidateState?.preserved;
-  const published = candidateState?.publishedHead;
-  if (
-    record.source.kind !== "issue" || record.related.issueNumber === null ||
-    record.source.id !== String(record.related.issueNumber) ||
-    (pr !== null && published == null) ||
-    branch !== candidateBranch(record.id) ||
-    head === null || head === base ||
-    !preserved || preserved.base !== base || preserved.head !== head
-  ) return null;
-  const refs = record.evidence.filter((entry) =>
-    entry.kind === "review_receipt" &&
-    entry.ref.startsWith(CANDIDATE_BASE_REVIEW_PREFIX)
-  );
-  if (refs.length !== 1) return null;
-  const match =
-    /^([0-9a-f]{64})\/([0-9a-f]{64})\/([0-9a-f]{64})\/([0-9a-f]{64})(?:\/([0-9a-f]{40}))?$/
-      .exec(refs[0]!.ref.slice(CANDIDATE_BASE_REVIEW_PREFIX.length));
-  if (match === null) return null;
-  const [, producer, candidateAdmission, attemptKey, readyDigest, included] =
-    match;
-  if (included !== undefined && (pr !== null || published !== head)) {
-    return null;
-  }
-  return preserved.operationKey === implementationIntentKey(producer)
-    ? {
-      producer,
-      candidateAdmission,
-      attemptKey,
-      readyDigest,
-      ...(included === undefined ? {} : { includedBase: included as GitSha }),
-    }
-    : null;
-}
+import { candidateBranch } from "./keys.ts";
 
 export function noChangeIssue(record: WorkRecordV1): boolean {
   return record.source.kind === "issue" &&
@@ -110,10 +46,6 @@ function exactNoChangeFailure(record: WorkRecordV1): boolean {
  */
 export const BASE_REVIEW_NOT_ESTABLISHED =
   "base review did not establish already-satisfied task acceptance";
-export const CANDIDATE_BASE_REVIEW_NOT_CONFIRMED =
-  "independent base review did not confirm the candidate's satisfied task";
-export const CANDIDATE_BASE_REVIEW_OPEN_PR =
-  "independent base review confirmed satisfaction and the open PR requires a PR-bound closure verdict";
 
 /** How long a no-change record waits for its base review before parking. */
 export const BASE_REVIEW_HOLD_MS = 24 * 60 * 60 * 1000;
@@ -202,21 +134,13 @@ export function baseReviewHeld(record: WorkRecordV1): boolean {
         intent.key.startsWith("base-review:")));
 }
 
-/** Existing hold deadline, including the V1 compatibility hold after transfer. */
-export function baseReviewDeadline(record: WorkRecordV1): number | null {
-  if (record.wait === null) return null;
-  return record.wait.until ??
-    (candidateBaseReviewMarker(record) === null
-      ? null
-      : record.wait.since + BASE_REVIEW_HOLD_MS);
-}
-
+/** True once a hold's finite bound has passed (an open-ended hold never). */
 export function baseReviewHoldExpired(
   record: WorkRecordV1,
   now: number,
 ): boolean {
-  const deadline = baseReviewDeadline(record);
-  return deadline !== null && now >= deadline;
+  return record.wait !== null && record.wait.until !== null &&
+    now >= record.wait.until;
 }
 
 /**
@@ -281,35 +205,7 @@ export function baseReviewOrigin(
   record: WorkRecordV1,
   snapshot: RepairStateSnapshotV1,
 ): string | null {
-  if (record.nextStep === "done") return null;
-  const candidate = candidateBaseReviewMarker(record);
-  if (candidate !== null) {
-    const producer = findReservationV1(snapshot, candidate.producer);
-    const review = findReservationV1(snapshot, candidate.candidateAdmission);
-    const scoped = (charge: typeof producer) =>
-      charge !== undefined && charge.taskId === record.id &&
-      charge.repository.owner === record.repository.owner &&
-      charge.repository.name === record.repository.name &&
-      charge.repository.installationId === record.repository.installationId &&
-      charge.settledAt !== null &&
-      (charge.outcome === "submitted" || charge.outcome === "ambiguous");
-    const intent = record.intent;
-    return record.nextStep === "work" &&
-        ((intent === null && record.wait?.reason === "manual" &&
-          record.wait.until === null) ||
-          (intent?.kind === "issue_closure" &&
-            record.wait?.reason === "backoff" &&
-            intent.key.startsWith(`base-review:${candidate.producer}:`))) &&
-        scoped(producer) && producer?.head === record.target.base &&
-        (producer.purpose === "implementation" ||
-          producer.purpose === "retry") &&
-        scoped(review) && review?.head === record.target.head &&
-        review.purpose === "review_request" &&
-        review.attempt <= record.counters.reviewRounds
-      ? candidate.producer
-      : null;
-  }
-  if (!noChangeIssue(record)) return null;
+  if (!noChangeIssue(record) || record.nextStep === "done") return null;
   const intent = record.intent;
   let origin: string | null = null;
   const parked = baseReviewTimeoutPark(record);

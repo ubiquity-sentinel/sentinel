@@ -21,7 +21,6 @@ import {
   reconcileCandidateAttempt,
   reconcileOutgoingCandidateAttempt,
 } from "./candidate-review-attempt-recovery.ts";
-import { routeCandidateToBaseSatisfaction } from "./candidate-base-satisfaction.ts";
 import {
   candidateCorrectionAnchor,
   candidateReviewAttempt,
@@ -155,24 +154,16 @@ async function finishCandidateReview(
     }
     return candidateReviewDeferred("candidate review requires correction");
   }
-  if (disposition.kind === "already_satisfied") {
-    if (counted !== record) {
-      return persistWork(deps, settled, counted, settled.head ?? undefined);
-    }
-    return routeCandidateToBaseSatisfaction(deps, settled, record, ready);
-  }
   if (disposition.kind !== "accept") {
     // A sealed result with no accepting task verdict cannot establish a
     // changed repair. Retain the proof and park it for owner disposition.
+    const reason = disposition.kind === "already_satisfied"
+      ? "changed candidate review found the task already satisfied on its base"
+      : disposition.reason;
     return persistWork(
       deps,
       settled,
-      markBlocked(
-        counted,
-        semanticRefusalKind(disposition.reason),
-        disposition.reason,
-        now,
-      ),
+      markBlocked(counted, semanticRefusalKind(reason), reason, now),
       settled.head ?? undefined,
     );
   }

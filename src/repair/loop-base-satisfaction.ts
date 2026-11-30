@@ -4,7 +4,7 @@ import {
   allReservationsV1,
   findReservationV1,
 } from "../contracts/state-snapshots.ts";
-import { type GitHubPort, portError, portOk } from "../contracts/ports.ts";
+import { type GitHubPort, portError } from "../contracts/ports.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   BASE_REVIEW_BASE_REPAIR_RED,
@@ -21,14 +21,10 @@ import { baseRepairNoChangeNext } from "./base-repair-no-change.ts";
 import {
   BASE_REVIEW_HOLD_MS,
   BASE_REVIEW_NOT_ESTABLISHED,
-  baseReviewDeadline,
   baseReviewDue,
   baseReviewHoldExpired,
   baseReviewOrigin,
   baseReviewTimeoutDetail,
-  CANDIDATE_BASE_REVIEW_NOT_CONFIRMED,
-  CANDIDATE_BASE_REVIEW_OPEN_PR,
-  candidateBaseReviewMarker,
   holdNoChange,
   MAX_NO_CHANGE_BASE_REVIEWS,
   noChangeOutcomes,
@@ -55,7 +51,6 @@ import type {
   StepResultV1,
 } from "./loop-types.ts";
 import { markBlocked, markDone } from "./transitions.ts";
-import { qualifyCandidateBaseReviewOrigin } from "./candidate-base-satisfaction.ts";
 
 /** Optional host capability is in-memory only; no contract/stdout variant. */
 export type BaseTaskReviewGitHubV1 = GitHubPort & {
@@ -98,8 +93,6 @@ export async function resumeBaseSatisfaction(
   if (!record) return null;
   attempted.add(record.id);
   const origin = baseReviewOrigin(record, context.snapshot)!;
-  const candidate = candidateBaseReviewMarker(record);
-  const numbered = candidate !== null && record.target.pr !== null;
   const cooling = await checkGithubCooldown(
     deps,
     record.repository,
@@ -134,40 +127,10 @@ export async function resumeBaseSatisfaction(
       if (settled.kind !== "progress") return settled;
       return { kind: "progress" };
     }
-    if (numbered && record.intent.resultId !== null) {
-      return persistWork(
-        deps,
-        context,
-        park(
-          record,
-          "open PR requires a verified PR-bound closure",
-          deps.clock.now(),
-        ),
-      );
-    }
-    // A lost answer cannot authorize another paid turn for this input.
-    if (
-      (numbered || candidate?.includedBase !== undefined) &&
-      record.intent.resultId === null &&
-      charge?.outcome !== "confirmed_not_submitted"
-    ) {
-      return baseReviewHoldExpired(record, deps.clock.now())
-        ? persistWork(
-          deps,
-          context,
-          park(record, CANDIDATE_BASE_REVIEW_NOT_CONFIRMED, deps.clock.now()),
-        )
-        : {
-          kind: "deferred",
-          detail: "independent base review has no durable verdict",
-        };
-    }
   }
   // A hold written before the bound existed gets its full window now; every
   // hold then ends here once its bound passes without a completed review.
-  if (
-    candidate === null && record.wait !== null && record.wait.until === null
-  ) {
+  if (record.wait !== null && record.wait.until === null) {
     const now = deps.clock.now();
     return persistWork(deps, context, {
       ...record,
@@ -197,38 +160,15 @@ export async function resumeBaseSatisfaction(
           ),
         );
       }
-      const closureBase = record.intent.observedBase;
-      const taskDigest = parseBaseReviewEvidenceRef(proof.ref)?.taskDigest;
-      const qualification = candidate?.includedBase === undefined
-        ? portOk(undefined)
-        : closureBase === null || taskDigest === undefined
-        ? portError("invalid", "included candidate closure proof unavailable")
-        : await qualifyCandidateBaseReviewOrigin(
-          deps,
-          record,
-          candidate,
-          closureBase,
-          taskDigest,
-          context.bounds.runDeadline,
-        );
-      const closed = qualification.ok
-        ? await port.close({
-          record,
-          ref: proof.ref,
-          deadline: context.bounds.runDeadline,
-        }).catch(() =>
-          portError("unavailable", "base closure outcome unavailable")
-        )
-        : qualification;
+      const closed = await port.close({
+        record,
+        ref: proof.ref,
+        deadline: context.bounds.runDeadline,
+      }).catch(() =>
+        portError("unavailable", "base closure outcome unavailable")
+      );
       if (closed.ok) {
         return persistWork(deps, context, markDone(record, deps.clock.now()));
-      }
-      if (candidate !== null && closed.error.kind === "invalid") {
-        return persistWork(
-          deps,
-          context,
-          park(record, CANDIDATE_BASE_REVIEW_NOT_CONFIRMED, deps.clock.now()),
-        );
       }
       if (closed.error.kind !== "conflict" && closed.error.kind !== "invalid") {
         return expired
@@ -274,13 +214,10 @@ export async function resumeBaseSatisfaction(
   if (base === null) {
     return { kind: "deferred", detail: "base review current base unavailable" };
   }
-  const currentBase = candidate === null
-    ? { ...record, target: { ...record.target, base } }
-    : record;
+  const currentBase = { ...record, target: { ...record.target, base } };
   const inspected = await port.inspect({
     record: currentBase,
     deadline: latestStartAt,
-    ...(candidate === null ? {} : { base }),
   }).catch(() => portError("unavailable", "base review task unavailable"));
   if (!inspected.ok) {
     // A base-repair issue's no-change hold whose exact base has a completed
@@ -309,19 +246,6 @@ export async function resumeBaseSatisfaction(
       kind: "deferred",
       detail: "base review waits for current task and green CI",
     };
-  }
-  if (candidate !== null) {
-    const qualification = await qualifyCandidateBaseReviewOrigin(
-      deps,
-      record,
-      candidate,
-      base,
-      inspected.value.digest,
-      latestStartAt,
-    );
-    if (!qualification.ok) {
-      return { kind: "deferred", detail: qualification.error.detail };
-    }
   }
   if (deps.clock.now() >= latestStartAt) {
     return { kind: "deferred", detail: "base review start deadline reached" };
@@ -378,7 +302,7 @@ export async function resumeBaseSatisfaction(
     wait: {
       reason: "backoff",
       since: now,
-      until: baseReviewDeadline(record) ?? now + BASE_REVIEW_HOLD_MS,
+      until: record.wait?.until ?? now + BASE_REVIEW_HOLD_MS,
     },
     counters: { ...record.counters, reviewRounds: round },
     intent: {
@@ -444,15 +368,6 @@ export async function resumeBaseSatisfaction(
     binding.issueNumber !== record.related.issueNumber ||
     binding.taskDigest !== inspected.value.digest
   ) {
-    if (candidate !== null) {
-      return persistAfterSettlement(
-        deps,
-        context.bounds,
-        replaceWorkMutation(
-          park(held, CANDIDATE_BASE_REVIEW_NOT_CONFIRMED, deps.clock.now()),
-        ),
-      );
-    }
     return {
       kind: "state_error",
       detail: "base review result binding unavailable",
@@ -472,24 +387,10 @@ export async function resumeBaseSatisfaction(
   const result = outcome.value.result;
   // The review answered that work is still needed at this exact base.
   const workNeeded = baseResultWorkNeeded(result, binding);
-  const outcomes = candidate === null
-    ? noChangeOutcomes(fresh.snapshot, record)
-    : 0;
+  const outcomes = noChangeOutcomes(fresh.snapshot, record);
   const at = withProof.updatedAt;
-  if (numbered) {
-    const detail = baseResultSatisfied(result, binding)
-      ? CANDIDATE_BASE_REVIEW_OPEN_PR
-      : CANDIDATE_BASE_REVIEW_NOT_CONFIRMED;
-    return persistAfterSettlement(
-      deps,
-      context.bounds,
-      replaceWorkMutation(park(withProof, detail, at)),
-    );
-  }
   const next = baseResultSatisfied(result, binding)
     ? withProof
-    : candidate !== null
-    ? park(withProof, CANDIDATE_BASE_REVIEW_NOT_CONFIRMED, at)
     : !workNeeded
     ? park(withProof, BASE_REVIEW_NOT_ESTABLISHED, at)
     : outcomes < MAX_NO_CHANGE_BASE_REVIEWS
