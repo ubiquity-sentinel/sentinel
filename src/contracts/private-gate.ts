@@ -128,6 +128,8 @@ export interface PrivateGateReceiptV1<
   request: PrivateGateRequestV1<Binding>;
   run: PrivateGateRunV1;
   outcome: "passed" | "failed";
+  /** Authenticated workflow conclusion when it differs from the verified jobs. */
+  aggregateConclusion?: string | null;
   jobs: readonly PrivateGateJobV1[];
   /** GitHub HTML URL independently bound to the gate repository and run ID. */
   url: string;

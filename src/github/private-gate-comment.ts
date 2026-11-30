@@ -127,7 +127,9 @@ export async function publishPrivateGateComment(
         gate,
         request,
         receipt.run,
-        receipt.outcome === "passed" ? "success" : "failure",
+        receipt.aggregateConclusion === undefined
+          ? (receipt.outcome === "passed" ? "success" : "failure")
+          : receipt.aggregateConclusion,
       ),
     ]);
   }

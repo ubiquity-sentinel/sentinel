@@ -1177,3 +1177,105 @@ Deno.test("private gate refuses conflicting comment IDs, App identity, duplicate
     assert(calls.every(({ method }) => method === "GET"));
   }
 });
+
+Deno.test("private gate uses executed jobs for its outcome and preserves the exact aggregate for the comment", async (t) => {
+  const exact = await request();
+  for (
+    const [workflow, failed] of [
+      ["cancelled", true],
+      ["success", true],
+      ["timed_out", false],
+    ] as const
+  ) {
+    await t.step(workflow, async () => {
+      let conclusion = String(workflow);
+      const state: { standing: ReturnType<typeof commentWire> | null } = {
+        standing: null,
+      };
+      const { remote, calls } = fixture(exact, ({ url, method, body }) => {
+        if (
+          [GATE_SCOPE + ATTEMPT, `${GATE_SCOPE}/actions/runs/${RUN.id}`]
+            .includes(url.pathname)
+        ) return json(runWire(exact.ref, { conclusion }));
+        if (url.pathname === GATE_SCOPE + ATTEMPT + "/jobs") {
+          return json({
+            total_count: 2,
+            jobs: [
+              jobWire(exact.ref, 11, "validate", {
+                conclusion: failed ? "failure" : "success",
+              }),
+              failed
+                ? jobWire(exact.ref, 12, "test", {
+                  conclusion: "cancelled",
+                  runner_id: null,
+                  steps: [],
+                })
+                : jobWire(exact.ref, 12, "test"),
+            ],
+          });
+        }
+        if (url.pathname === COMMENT_LIST) {
+          if (method === "GET") {
+            return json(state.standing ? [state.standing] : []);
+          }
+          state.standing = commentWire(JSON.parse(body ?? "{}").body);
+          return json(state.standing, 201);
+        }
+        if (url.pathname === COMMENT && method === "GET") {
+          return json(state.standing);
+        }
+      });
+
+      const result = await remote.verify(exact, RUN);
+      assert.equal(result.kind, failed ? "failed" : "passed");
+      assert.equal(result.receipt.aggregateConclusion, workflow);
+      conclusion = "failure";
+      assert.equal(
+        (await remote.publishComment(exact, result.receipt, null, allowWrite))
+          .ok,
+        false,
+      );
+      assert(!calls.some(({ method }) => method === "POST"));
+      conclusion = workflow;
+      assert.deepEqual(
+        await remote.publishComment(exact, result.receipt, null, allowWrite),
+        { ok: true, value: COMMENT_ID },
+      );
+      assert.match(
+        state.standing?.body ?? "",
+        new RegExp(`gate ${result.kind}\\.`),
+      );
+    });
+  }
+});
+
+Deno.test("private gate waits on job listing errors and retries the same attempt", async (t) => {
+  const exact = await request();
+  const jobsPath = GATE_SCOPE + ATTEMPT + "/jobs";
+  for (const shape of ["transport", "incomplete pages", "later server error"]) {
+    await t.step(shape, async () => {
+      let healthy = false;
+      const { remote, calls } = fixture(exact, ({ url }) => {
+        if (url.pathname !== jobsPath || healthy) return;
+        if (shape === "transport") {
+          throw new Error("fixture lost jobs response");
+        }
+        if (url.searchParams.get("page") === "2") return json({}, 502);
+        const jobs = [jobWire(exact.ref)];
+        const headers = shape === "later server error"
+          ? { link: `<https://api.github.com${jobsPath}?page=2>; rel="next"` }
+          : undefined;
+        return json({ total_count: 2, jobs }, 200, headers);
+      });
+      assert.equal((await remote.verify(exact, RUN)).kind, "waiting");
+      assert(
+        !calls.some(({ url }) =>
+          url.pathname === `${GATE_SCOPE}/actions/runs/${RUN.id}`
+        ),
+      );
+      healthy = true;
+      assert.equal((await remote.verify(exact, RUN)).kind, "passed");
+      assert(!calls.some(({ method }) => method !== "GET"));
+    });
+  }
+});

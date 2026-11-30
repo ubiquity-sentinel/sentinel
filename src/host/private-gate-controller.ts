@@ -864,12 +864,13 @@ function terminalReceipt(
   ) return "invalid";
   // The verifier can supply fresh private diagnostics to the correction, but
   // logs never enter the durable sidecar or any publication.
-  const { version, outcome, jobs, url } = result.receipt;
+  const { version, outcome, aggregateConclusion, jobs, url } = result.receipt;
   return {
     version,
     request,
     run,
     outcome,
+    ...(aggregateConclusion === undefined ? {} : { aggregateConclusion }),
     jobs: jobs.map(({ id, name, runnerId, conclusion }) => ({
       id,
       name,

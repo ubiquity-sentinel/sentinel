@@ -684,6 +684,9 @@ export function isGateReceipt(
     !sameGateValue(receipt.request, request) ||
     !sameGateValue(receipt.run, run) ||
     (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
+    (receipt.aggregateConclusion !== undefined &&
+      receipt.aggregateConclusion !== null &&
+      typeof receipt.aggregateConclusion !== "string") ||
     receipt.url !== privateGateRunUrl(request, run) ||
     // Job diagnostic content belongs only in the live correction feedback.
     (receipt.feedback !== undefined && typeof receipt.feedback !== "string") ||
