@@ -350,16 +350,14 @@ export async function prepareImplementationStart(
     return await gateExistingHeadContinuation(deps, context, record);
   }
 
-  // The issue value is read BEFORE the reservation (and after the initial
-  // gate): an unavailable issue returns a wait with ZERO reservation/model and
-  // never an ambiguous unsent model intent. The value is kept for the model
-  // invocation below.
+  // Check the live issue before reserving a model start.
   const observation = await observeIssueForModel(deps, record);
-  if (
-    correctingUnpublished &&
-    (observation.kind === "not_admitted" || observation.kind === "unavailable")
-  ) return { kind: "deferred", detail: "correction source issue unavailable" };
+  const correctionSourceUnavailable = {
+    kind: "deferred",
+    detail: "correction source issue unavailable",
+  } as const;
   if (observation.kind === "not_admitted") {
+    if (correctingUnpublished) return correctionSourceUnavailable;
     // Owner directive 2026-11-17: an issue whose author Sentinel does not
     // work for starts nothing: parked before any reservation, uncharged.
     return persistWork(
@@ -372,6 +370,7 @@ export async function prepareImplementationStart(
     );
   }
   if (observation.kind === "unavailable") {
+    if (correctingUnpublished) return correctionSourceUnavailable;
     // A source observed closed or absent is terminal: retire it with the
     // existing source-closed blocker BEFORE the conflict-resolution start
     // (this read happens before the charged admission below), instead of

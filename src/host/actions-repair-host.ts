@@ -558,10 +558,10 @@ export async function runActionsRepairHost(
   let ownerSuccessorPorts: OwnerSuccessorReviewPorts | undefined;
   const composeProductionGithub = (config: RepositoryConfigV1): GitHubPort => {
     const common: HostedAppGitHubInput = {
-      controllerRevision: controllerSha,
-      priorIssuePublicationIdentity: ACTIONS_LOGIN,
       queueMode,
       backupCi,
+      controllerRevision: controllerSha,
+      priorIssuePublicationIdentity: ACTIONS_LOGIN,
       invocationId: nativeReviewOwner ? execution.id : crypto.randomUUID(),
       ...(nativeReviewOwner
         ? { ownerExecution: execution, ownerCustody: custodyFor() }
