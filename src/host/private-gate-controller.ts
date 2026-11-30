@@ -152,14 +152,6 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       );
     }
 
-    if (kind === "base") {
-      const previous = await this.reuseBaseReceipt(request);
-      if (!previous.ok) return waiting(previous.error.detail);
-      if (previous.value !== null) {
-        const live = await this.deps.validate(subject);
-        return live.ok ? previous.value : waiting(live.error.detail);
-      }
-    }
     return this.processRequests(subject, mode, plan.value);
   }
 
@@ -182,15 +174,24 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         receipt === null || canonical === null ||
         !sameGateWorkflow(binding, tested) || binding.tree !== tested.tree
       ) continue;
+      // A durably saved result can be superseded by an earlier run becoming
+      // visible or by a new attempt. A separate base request can establish the
+      // verdict when the saved run no longer owns it.
+      const current = await this.readRuns(state);
+      if (!current.ok || !sameGateValue(current.value.canonical, canonical)) {
+        return portOk(null);
+      }
       const observed = await remote.verify(state.request, canonical);
-      if (observed.kind !== "passed" && observed.kind !== "failed") continue;
+      if (observed.kind !== "passed" && observed.kind !== "failed") {
+        return portOk(null);
+      }
       if (
         !sameGateValue(
           terminalReceipt(observed, state.request, canonical),
           receipt,
         )
       ) {
-        continue;
+        return portOk(null);
       }
       if (reused !== null && reused.kind !== observed.kind) {
         return portError(
@@ -226,8 +227,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         if (revision !== null) {
           return waiting("private gate request state is malformed");
         }
-        return mode === "advance"
-          ? await this.startRequest(subject, plan)
+        const mayReuse = generation === 0 && request.binding.kind === "base";
+        return mode === "advance" || mayReuse
+          ? await this.openRequest(subject, plan, mode, mayReuse)
           : waiting("private gate request is absent");
       }
       if (!isGitSha(revision) || !sameGateValue(value.request, request)) {
@@ -257,11 +259,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     return waiting("private gate generation state is unavailable");
   }
 
-  private async startRequest(
+  private async openRequest(
     subject: PrivateGateSubjectV1,
     plan: PrivateGatePlanV1,
+    mode: Mode,
+    mayReuse: boolean,
   ): Promise<GateDecision> {
-    const { clock, pass, remote, validate } = this.deps;
+    const { clock, pass, remote, store, validate } = this.deps;
     const { request } = plan;
     const requestedAt = clock.now();
     if (!isGateTime(requestedAt) || requestedAt < pass.startedAt) {
@@ -290,6 +294,23 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     if (
       staged.value === "absent" && canonical === null && duplicates.length === 0
     ) {
+      if (mayReuse) {
+        const previous = await this.reuseBaseReceipt(request);
+        if (!previous.ok) return waiting(previous.error.detail);
+        if (previous.value !== null) {
+          const live = await validate(subject);
+          if (!live.ok) return waiting(live.error.detail);
+          const current = await store.read(request.key);
+          if (!current.ok) return waiting(current.error.detail);
+          if (current.value.value !== null || current.value.revision !== null) {
+            return waiting(
+              "private gate base request appeared during receipt reuse",
+            );
+          }
+          return previous.value;
+        }
+      }
+      if (mode === "verify") return waiting("private gate request is absent");
       const started = await this.save(null, initial);
       return started.ok
         ? await this.send(subject, started.value, plan)
@@ -301,6 +322,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return waiting(
         "private gate request journal is missing and adoption is unproven",
       );
+    }
+    if (mode === "verify") {
+      return waiting("private gate orphan run awaits durable settlement");
     }
     const result = await remote.verify(request, canonical);
     if (

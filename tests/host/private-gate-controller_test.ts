@@ -934,3 +934,85 @@ Deno.test("private gate tests the base once across repairs and reuses an exact t
     },
   );
 });
+
+Deno.test("private gate reconciles a late earlier base run before using a saved verdict", async (t) => {
+  const current = { ...SUBJECT, base: asGitSha("e".repeat(40)) };
+
+  for (
+    const prior of [
+      "current attribution",
+      "earlier attribution",
+      "candidate receipt",
+    ] as const
+  ) {
+    await t.step(prior, async () => {
+      const rig = new Fixture();
+      const subject = prior === "current attribution" ? current : SUBJECT;
+      const execute = (pass: string) =>
+        prior === "candidate receipt"
+          ? rig.pass(pass).evaluate(subject, "advance")
+          : rig.pass(pass).evaluateBase(subject, "advance");
+
+      rig.nextRun = null;
+      assert.equal(
+        (await execute("first-send-unacknowledged")).kind,
+        "waiting",
+      );
+      const request = rig.request();
+      rig.now += REVIEW_BOUND_MS;
+      rig.nextRun = RUN_2;
+      rig.verdicts.set(RUN_2.id, "passed");
+      assert.equal((await execute("retry-acknowledged")).kind, "waiting");
+      assert.equal((await execute("settle-green")).kind, "passed");
+      assert.deepEqual(rig.state(request.key).canonical, RUN_2);
+
+      if (prior === "current attribution") {
+        const alternate = { id: 72, runNumber: 12, attempt: 1 };
+        rig.nextRun = alternate;
+        rig.verdicts.set(alternate.id, "passed");
+        assert.equal(
+          (await rig.pass("alternate-candidate").evaluate(current, "advance"))
+            .kind,
+          "waiting",
+        );
+        assert.equal(
+          (await rig.pass("settle-alternate").evaluate(current, "advance"))
+            .kind,
+          "passed",
+        );
+      }
+
+      rig.runs.set(request.ref, [RUN_1, RUN_2]);
+      rig.verdicts.set(RUN_1.id, "failed");
+      const sends = rig.sends.length;
+      const observed = await rig.pass("read-late-earlier").evaluateBase(
+        current,
+        "verify",
+      );
+      assert.equal(observed.kind, "waiting");
+      assert.equal(rig.sends.length, sends);
+
+      if (prior === "current attribution") {
+        assert.deepEqual(
+          await rig.pass("reconcile-exact").evaluateBase(current, "advance"),
+          { kind: "failed" },
+        );
+        assert.deepEqual(rig.state(request.key).canonical, RUN_1);
+        assert.equal(rig.state(request.key).receipt?.outcome, "failed");
+        assert.equal(rig.sends.length, sends);
+      } else {
+        rig.nextRun = { id: 73, runNumber: 13, attempt: 1 };
+        assert.equal(
+          (await rig.pass("bind-independent-base").evaluateBase(
+            current,
+            "advance",
+          )).kind,
+          "waiting",
+        );
+        assert.equal(rig.sends.length, sends + 1);
+        assert.notEqual(rig.request().ref, request.ref);
+        assert.equal(rig.request().binding.kind, "base");
+      }
+    });
+  }
+});
