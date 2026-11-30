@@ -25,6 +25,7 @@ import {
   reviewReceiptId,
 } from "../../src/repair/keys.ts";
 import { runRepairCycle } from "../../src/repair/loop.ts";
+import { scopeLocalRepairIssues } from "../../src/host/local-github.ts";
 import { SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
 import { check } from "./ci-first-rig.ts";
 import { APP, queueRig } from "./delivery-queue-rig.ts";
@@ -632,6 +633,8 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
       "external push",
       "owner wait",
       "edited task",
+      "opted-out issue",
+      "unreadable opt-out",
       "unreadable branch",
     ] as const
   ) {
@@ -645,6 +648,7 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
       );
       const lowPull = rig.github.pulls.get(pullNumber(LOW))!;
       const original = lane.requests[0]!.subject;
+      let unfilteredUnavailable = change === "unreadable opt-out";
       if (change === "closed pull") {
         const read = rig.github.readPullRequest.bind(rig.github);
         rig.github.readPullRequest = async (number) => {
@@ -677,6 +681,30 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
           next.ok && next.value.status === "applied",
           JSON.stringify(next),
         );
+      } else if (
+        change === "opted-out issue" || change === "unreadable opt-out"
+      ) {
+        const read = rig.github.readIssue.bind(rig.github);
+        const optedOut = async (issueNumber: number) => {
+          const current = await read(issueNumber);
+          return issueNumber === LOW && current.ok && current.value !== null
+            ? portOk({ ...current.value, labels: ["Sentinel:Skip"] })
+            : current;
+        };
+        Object.assign(rig.github, {
+          readIssue: optedOut,
+          readUnfilteredIssue: (issueNumber: number) =>
+            unfilteredUnavailable
+              ? Promise.resolve(
+                portError(
+                  "unavailable",
+                  "fixture unfiltered issue unavailable",
+                ),
+              )
+              : optedOut(issueNumber),
+        });
+        scopeLocalRepairIssues(rig.github);
+        assert.deepEqual(await rig.github.readIssue(LOW), portOk(null));
       } else {
         const read = rig.github.readIssue.bind(rig.github);
         rig.github.readIssue = async (issue) => {
@@ -704,6 +732,12 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
         assert.equal(lane.requests[0]!.retired, undefined);
         assert.equal(lane.requests.length, 1);
         rig.github.readRef = read;
+      }
+      if (change === "unreadable opt-out") {
+        await rig.drive(2, { launcher: true });
+        assert.equal(lane.requests[0]!.retired, undefined);
+        assert.equal(lane.requests.length, 1);
+        unfilteredUnavailable = false;
       }
       for (
         let cycle = 0;

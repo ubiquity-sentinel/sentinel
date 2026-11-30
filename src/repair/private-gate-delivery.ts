@@ -448,10 +448,14 @@ async function privateGateCandidateMoved(
   ) {
     return true;
   }
-  const issueRead = await deps.github.readIssue(owner.issueNumber);
+  // Admission can hide an opted-out issue. Use the authenticated raw read
+  // when available so an absent or unreadable observation stays unresolved.
+  const issueRead =
+    await (deps.github.readUnfilteredIssue?.(owner.issueNumber) ??
+      deps.github.readIssue(owner.issueNumber));
   const issue = issueRead.ok ? issueRead.value : null;
   if (issue === null || issue.number !== owner.issueNumber) return false;
-  if (issue.state === "closed") return true;
+  if (issue.state === "closed" || !isLocalRepairIssue(issue)) return true;
   const text = {
     issueNumber: issue.number,
     title: issue.title,
