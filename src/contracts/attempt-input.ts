@@ -14,7 +14,8 @@
  *   fresh implementation with no candidate yet);
  * - `findingsDigest`: the latest persisted review findings the attempt must
  *   address (domain `sentinel.memory.attempt-findings.v1` over the sorted
- *   bounded `{severity, path, message}` triples; `[]` when none);
+ *   bounded finding rows, including an explicit private gate origin when
+ *   present; `[]` when none);
  * - `controllerSha`: the runtime revision (a new revision is changed evidence,
  *   exactly as for the failure fingerprint).
  *
@@ -33,6 +34,7 @@
 import { createHash } from "node:crypto";
 import type { GitSha, WorkItemId } from "./brands.ts";
 import { canonicalStringify } from "./canonical.ts";
+import type { ModelCorrectionFindingV1 } from "./ports-model.ts";
 import {
   expectArray,
   expectCount,
@@ -76,11 +78,7 @@ export interface AttemptInputV1 {
   lastRefusedAtMs: number | null;
 }
 
-export interface AttemptReviewFindingV1 {
-  severity: string;
-  path: string | null;
-  message: string;
-}
+export type AttemptReviewFindingV1 = ModelCorrectionFindingV1;
 
 function sha256Canonical(value: unknown): string {
   return createHash("sha256").update(canonicalStringify(value), "utf8")
@@ -105,6 +103,7 @@ export function attemptFindingsDigestV1(
     severity: finding.severity,
     path: finding.path,
     message: finding.message,
+    ...(finding.origin === undefined ? {} : { origin: finding.origin }),
   }));
   rows.sort((left, right) => {
     const a = canonicalStringify(left);

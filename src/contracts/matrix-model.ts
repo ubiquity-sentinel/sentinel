@@ -8,6 +8,7 @@ import type {
   ModelRunReceiptV1,
   ModelRunRequestV1,
 } from "./ports.ts";
+import type { ModelCorrectionFindingV1 } from "./ports-model.ts";
 import { parseEvidenceRef, parseRepositoryIdentity } from "./shared.ts";
 import {
   expectArray,
@@ -50,9 +51,9 @@ import {
 export function parseFinding(
   input: unknown,
   path: string,
-): { severity: string; path: string | null; message: string } {
+): ModelCorrectionFindingV1 {
   const obj = expectRecord(input, path);
-  expectExactKeys(obj, FINDING_KEYS, path);
+  expectExactKeysWithOptional(obj, FINDING_KEYS, ["origin"], path);
   return {
     severity: expectNonEmptyString(obj.severity, `${path}.severity`, 64),
     path: expectNullable(
@@ -65,6 +66,13 @@ export function parseFinding(
       `${path}.message`,
       MAX_ERROR_CHARS,
     ),
+    ...(obj.origin === undefined ? {} : {
+      origin: expectEnum(
+        obj.origin,
+        ["private_gate"] as const,
+        `${path}.origin`,
+      ),
+    }),
   };
 }
 

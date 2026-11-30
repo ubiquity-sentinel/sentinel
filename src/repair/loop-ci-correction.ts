@@ -20,6 +20,7 @@
  */
 import { ownBaseRed } from "./base-repair.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
+import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   attributeFailedChecks,
@@ -306,7 +307,7 @@ export async function confirmCiCorrection(
 ): Promise<
   | {
     kind: "confirmed";
-    finding: { severity: string; path: string | null; message: string };
+    finding: ModelCorrectionFindingV1;
   }
   | StepResultV1
 > {

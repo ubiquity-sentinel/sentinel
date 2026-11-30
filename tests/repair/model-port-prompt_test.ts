@@ -1,6 +1,7 @@
 /** Cohesive prompt cases for the unchanged model-port facade. */
 import assert from "node:assert/strict";
 import { asWorkItemId } from "../../src/contracts/brands.ts";
+import { PRIVATE_GATE_CORRECTION_TAG } from "../../src/repair/ci-correction-policy.ts";
 import { CodexImplementationPort } from "../../src/repair/model-port.ts";
 import { REPO, SHA1, SHA3 } from "../state/helpers.ts";
 import { CHECKOUT, FakeCodexSession } from "./model-port-helpers.ts";
@@ -8,6 +9,8 @@ import { CHECKOUT, FakeCodexSession } from "./model-port-helpers.ts";
 Deno.test(
   "runtime prompt: a correction carries the exact unresolved review findings",
   async () => {
+    const finding = PRIVATE_GATE_CORRECTION_TAG +
+      "Colon-separated matching corrupts URL queries.";
     const session = new FakeCodexSession();
     const port = new CodexImplementationPort({
       openSession: () => Promise.resolve(session),
@@ -33,7 +36,7 @@ Deno.test(
         {
           severity: "P2",
           path: "src/github/text.ts",
-          message: "Colon-separated matching corrupts URL queries.",
+          message: finding,
         },
         { severity: "P1", path: null, message: "Second finding." },
       ],
@@ -46,14 +49,15 @@ Deno.test(
     const threadStart = session.sent.find(
       (frame) => frame.method === "thread/start",
     );
-    const prompt = JSON.stringify(threadStart?.params ?? {});
+    const prompt = (threadStart?.params as { baseInstructions: string })
+      .baseInstructions;
     assert.ok(
       prompt.includes("Unresolved findings of the review that rejected"),
       "the correction prompt names the rejection",
     );
     assert.ok(prompt.includes("[P2] src/github/text.ts"));
     assert.ok(
-      prompt.includes("Colon-separated matching corrupts URL queries."),
+      prompt.includes(`- [P2] src/github/text.ts: ${finding}`),
     );
     assert.ok(prompt.includes("[P1] (no file)"));
   },

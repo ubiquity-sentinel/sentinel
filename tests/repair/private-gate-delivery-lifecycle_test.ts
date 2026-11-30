@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { parseMatrixModelRequestV1 } from "../../src/contracts/matrix-model.ts";
 import { portOk } from "../../src/contracts/ports.ts";
 import type {
   PrivateGateDecisionV1,
@@ -9,7 +10,7 @@ import type {
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import { mergeIntentKey } from "../../src/repair/keys.ts";
-import { renderCorrectionFeedback } from "../../src/repair/review-feedback.ts";
+import { buildPrompt } from "../../src/repair/model-port-prompt.ts";
 import { completedReceipt } from "./loop-review-fixtures.ts";
 import { REPO, SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
 import {
@@ -328,10 +329,16 @@ Deno.test("private gate can retry a verified red candidate without native base C
     const request = rig.model.requests[0]!;
     assert.equal(request.checkoutBase, SHA3);
     assert.equal(request.base, SHA1);
-    const feedback = renderCorrectionFeedback(request.reviewFindings ?? []);
-    assert.match(feedback, /validation fixture failed/);
-    assert.match(feedback, /untrusted diagnostic data/);
-    assert.doesNotMatch(feedback, /passed on its base/);
+    assert.equal(request.reviewFindings?.[0]?.origin, "private_gate");
+    const cellRequest = parseMatrixModelRequestV1(
+      JSON.parse(JSON.stringify(request)),
+      "$.request",
+    );
+    assert.deepEqual(cellRequest.reviewFindings, request.reviewFindings);
+    const prompt = buildPrompt(cellRequest, false);
+    assert.match(prompt, /validation fixture failed/);
+    assert.match(prompt, /untrusted diagnostic data/);
+    assert.doesNotMatch(prompt, /passed on its base/);
     const after = await rig.snapshot();
     assert.equal(taskRecord(after).target.head, SHA4);
     assert.equal(taskRecord(after).target.pr, 7);

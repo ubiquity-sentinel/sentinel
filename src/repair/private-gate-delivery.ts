@@ -1,5 +1,6 @@
 /** Gate admission for a reviewed, published issue candidate on an enrolled target. */
 import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
+import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
 import type {
   PrivateGateDeliveryPortV1,
   PrivateGateMergeProofV1,
@@ -415,7 +416,9 @@ export async function gateReviewedDelivery(
 }
 
 /** Existing CI correction finding with log text carried as bounded, untrusted data. */
-export function privateGateCorrectionFinding(receipt: PrivateGateReceiptV1) {
+export function privateGateCorrectionFinding(
+  receipt: PrivateGateReceiptV1,
+): ModelCorrectionFindingV1 {
   const names = receipt.jobs.filter((job) => job.conclusion === "failure")
     .slice(0, MAX_CI_CORRECTION_CHECKS)
     .map((job) => trustedCheckName(job.name)).join(", ");
@@ -438,6 +441,7 @@ export function privateGateCorrectionFinding(receipt: PrivateGateReceiptV1) {
   return {
     severity: "P1",
     path: null,
+    origin: "private_gate",
     message: tail.length === 0
       ? capChars(header, MAX_CORRECTION_FINDING_CHARS)
       : header + open + tail + close,
