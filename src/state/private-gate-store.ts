@@ -1,0 +1,530 @@
+import {
+  type GitSha,
+  isGitSha,
+  isSha256Hex,
+  isWorkItemId,
+} from "../contracts/brands.ts";
+import {
+  canonicalStringify,
+  canonicalStringifySha256,
+} from "../contracts/canonical.ts";
+import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
+import {
+  privateGateKey,
+  privateGateRef,
+  type PrivateGateRequestV1,
+  type PrivateGateRunV1,
+  type PrivateGateStateV1,
+  type PrivateGateStoreV1,
+} from "../contracts/private-gate.ts";
+import {
+  type GitStateStoreOptions,
+  type OpContext,
+  randomHex,
+  STATE_COMMIT_ENV,
+  StateGitTransport,
+} from "./state-git.ts";
+import { parseStateTreeListing } from "./state-repair-tier-layout.ts";
+
+/** Only the protected private controller composes this store. */
+export const PRIVATE_GATE_STATE_REF = "refs/heads/sentinel-state/private-gate";
+
+interface StoredRow {
+  /** The exact blob read for this request. */
+  revision: GitSha | null;
+  value: PrivateGateStateV1 | null;
+}
+
+/** Only the requested file is decoded. A damaged peer cannot poison this row. */
+export class GitPrivateGateStore extends StateGitTransport
+  implements PrivateGateStoreV1 {
+  constructor(options: Omit<GitStateStoreOptions, "role">) {
+    super({ ...options, role: "repair" });
+  }
+
+  read(requestId: string): Promise<PortResultV1<StoredRow>> {
+    if (!isSha256Hex(requestId)) {
+      return Promise.resolve(portError("invalid", "invalid gate request id"));
+    }
+    return this.withOpDir(async (op) => {
+      const opened = await this.open(op);
+      return opened.ok ? this.readRow(op, opened.value, requestId) : opened;
+    });
+  }
+
+  async write(
+    expectedRevision: GitSha | null,
+    row: PrivateGateStateV1,
+  ): ReturnType<PrivateGateStoreV1["write"]> {
+    const requestId = row?.request?.key;
+    if (
+      !isSha256Hex(requestId) ||
+      (expectedRevision !== null && !isGitSha(expectedRevision))
+    ) {
+      return portError("invalid", "invalid gate state update");
+    }
+    let body: string;
+    try {
+      if (!await isStoredState(row, requestId)) {
+        return portError("invalid", "invalid gate state update");
+      }
+      body = `${canonicalStringify(row)}\n`;
+    } catch {
+      return portError("invalid", "invalid gate state payload");
+    }
+    const { target, workId } = row.request.binding;
+    const repair = await repairPath(target.id, workId);
+    return this.withOpDir(async (op) => {
+      const head = await this.open(op);
+      if (!head.ok) return head;
+      const prior = await this.readRow(op, head.value, requestId);
+      if (!prior.ok) return prior;
+      if (prior.value.revision !== expectedRevision) {
+        return portOk("conflict");
+      }
+      if (!allowsTransition(prior.value.value, row)) {
+        return portError("invalid", "invalid gate state transition");
+      }
+      const candidate = await this.commit(op, head.value, [
+        requestPath(requestId),
+        `${repair}/${requestId}.json`,
+      ], body);
+      if (!candidate.ok) return candidate;
+      const fresh = await this.lookup(op);
+      if (!fresh.ok) return fresh;
+      if (fresh.value !== head.value) {
+        return portOk("conflict");
+      }
+
+      // The candidate has the exact prior ref as its sole parent. A plain
+      // fast-forward push loses to any concurrent replacement of that parent.
+      await this.git(op, [
+        "push",
+        "origin",
+        `${candidate.value}:${PRIVATE_GATE_STATE_REF}`,
+      ]);
+      const after = await this.lookup(op);
+      if (!after.ok) return portOk("ambiguous");
+      if (after.value === candidate.value) {
+        return portOk("applied");
+      }
+      // Only our unique, read-back commit grants an effect. Even identical
+      // bytes from another writer cannot grant this caller admission.
+      return after.value === head.value
+        ? portOk("ambiguous")
+        : portOk("conflict");
+    });
+  }
+
+  /** Advisory accounting reads only the exact delivered repair's journal. */
+  async listForRepair(
+    targetId: number,
+    workId: string,
+  ): Promise<PortResultV1<readonly PrivateGateStateV1[]>> {
+    if (!isGateNumber(targetId) || !isWorkItemId(workId)) {
+      return portError("invalid", "invalid gate repair address");
+    }
+    const path = await repairPath(targetId, workId);
+    return await this.withOpDir(async (op) => {
+      const head = await this.open(op);
+      if (!head.ok) return head;
+      if (head.value === null) return portOk([]);
+      const listed = await this.git(op, [
+        "ls-tree",
+        "-r",
+        head.value,
+        "--",
+        path,
+      ]);
+      if (!listed.ok) return this.gitFailure("unavailable", "ls-tree", listed);
+      const entries = parseStateTreeListing(listed.stdout);
+      if (!entries.ok) return entries;
+      const rows: PrivateGateStateV1[] = [];
+      for (const entry of entries.value) {
+        const match = /^([a-f0-9]{64})\.json$/.exec(
+          entry.path.slice(path.length + 1),
+        );
+        if (
+          !entry.path.startsWith(`${path}/`) || match === null ||
+          !isGitSha(entry.sha)
+        ) {
+          return portError("invalid", "gate repair journal entry is malformed");
+        }
+        const primary = await this.readRow(op, head.value, match[1]);
+        if (!primary.ok) return primary;
+        const value = primary.value.value;
+        if (
+          primary.value.revision !== entry.sha || value === null ||
+          value.request.binding.target.id !== targetId ||
+          value.request.binding.workId !== workId
+        ) {
+          return portError(
+            "invalid",
+            "gate repair journal does not match its request",
+          );
+        }
+        rows.push(value);
+      }
+      return portOk(rows);
+    });
+  }
+
+  private async open(op: OpContext): Promise<PortResultV1<GitSha | null>> {
+    for (
+      const args of [
+        ["init", "-q"],
+        ["remote", "add", "origin", this.remoteUrl],
+      ]
+    ) {
+      const result = await this.git(op, args);
+      if (!result.ok) {
+        return portError("unavailable", "gate state initialization failed");
+      }
+    }
+    const head = await this.lookup(op);
+    if (!head.ok || head.value === null) return head;
+    const fetched = await this.git(op, [
+      "fetch",
+      "-q",
+      "--no-tags",
+      "--no-auto-gc",
+      "--depth=1",
+      "origin",
+      PRIVATE_GATE_STATE_REF,
+    ]);
+    if (!fetched.ok) {
+      return this.gitFailure(this.classifyGitError(fetched), "fetch", fetched);
+    }
+    const actual = await this.git(op, ["rev-parse", "FETCH_HEAD"]);
+    if (!actual.ok) return this.gitFailure("unavailable", "rev-parse", actual);
+    return actual.stdout.trim() === head.value
+      ? head
+      : portError("conflict", "gate state changed during fetch");
+  }
+
+  private async lookup(op: OpContext): Promise<PortResultV1<GitSha | null>> {
+    const read = await this.git(op, [
+      "ls-remote",
+      "origin",
+      PRIVATE_GATE_STATE_REF,
+    ]);
+    if (!read.ok) {
+      return this.gitFailure(this.classifyGitError(read), "ls-remote", read);
+    }
+    const parsed = this.parseLsRemote(read.stdout, PRIVATE_GATE_STATE_REF);
+    return parsed.status === "invalid"
+      ? portError("invalid", "gate state ref is malformed")
+      : portOk(parsed.status === "absent" ? null : parsed.head as GitSha);
+  }
+
+  private async readRow(
+    op: OpContext,
+    head: GitSha | null,
+    requestId: string,
+  ): Promise<PortResultV1<StoredRow>> {
+    if (head === null) return portOk({ revision: null, value: null });
+    const path = requestPath(requestId);
+    const tree = await this.git(op, ["ls-tree", head, "--", path]);
+    if (!tree.ok) return this.gitFailure("unavailable", "ls-tree", tree);
+    const entries = parseStateTreeListing(tree.stdout);
+    if (!entries.ok) return entries;
+    if (entries.value.length === 0) {
+      return portOk({ revision: null, value: null });
+    }
+    const [entry] = entries.value;
+    if (
+      entries.value.length !== 1 || entry.path !== path || !isGitSha(entry.sha)
+    ) {
+      return portError(
+        "invalid",
+        "gate request file has a malformed tree entry",
+      );
+    }
+    const read = await this.git(
+      op,
+      ["cat-file", "blob", entry.sha],
+      undefined,
+      {
+        rawOutput: true,
+      },
+    );
+    if (!read.ok) return this.gitFailure("unavailable", "cat-file", read);
+    try {
+      if (read.stdoutBytes === undefined) {
+        return portError("invalid", "gate request file has no blob bytes");
+      }
+      const body = new TextDecoder("utf-8", { fatal: true }).decode(
+        read.stdoutBytes,
+      );
+      const value: unknown = JSON.parse(body);
+      if (
+        body !== `${canonicalStringify(value)}\n` ||
+        !await isStoredState(value, requestId)
+      ) {
+        return portError("invalid", "gate request state failed validation");
+      }
+      return portOk({
+        revision: entry.sha,
+        value: value as PrivateGateStateV1,
+      });
+    } catch {
+      return portError("invalid", "gate request file is malformed");
+    }
+  }
+
+  private async commit(
+    op: OpContext,
+    head: GitSha | null,
+    paths: readonly string[],
+    body: string,
+  ): Promise<PortResultV1<GitSha>> {
+    if (head !== null) {
+      const prior = await this.git(op, ["read-tree", head]);
+      if (!prior.ok) return this.gitFailure("unavailable", "read-tree", prior);
+    }
+    const blob = await this.git(
+      op,
+      ["hash-object", "-w", "--stdin"],
+      undefined,
+      { stdin: new TextEncoder().encode(body) },
+    );
+    const revision = blob.stdout.trim();
+    if (!blob.ok || !isGitSha(revision)) {
+      return portError("unavailable", "gate request blob could not be staged");
+    }
+    const added = await this.git(op, [
+      "update-index",
+      "--add",
+      ...paths.flatMap((path) => ["--cacheinfo", `100644,${revision},${path}`]),
+    ]);
+    if (!added.ok) return this.gitFailure("unavailable", "update-index", added);
+    const tree = await this.git(op, ["write-tree"]);
+    const treeId = tree.stdout.trim();
+    if (!tree.ok || !isGitSha(treeId)) {
+      return portError("unavailable", "gate state tree could not be written");
+    }
+    const result = await this.git(op, [
+      "commit-tree",
+      treeId,
+      ...(head === null ? [] : ["-p", head]),
+      "-m",
+      `sentinel private gate state\n\nnonce: ${randomHex(32)}`,
+    ], STATE_COMMIT_ENV);
+    const commit = result.stdout.trim();
+    return result.ok && isGitSha(commit)
+      ? portOk(commit)
+      : portError("unavailable", "gate state commit could not be written");
+  }
+}
+
+function requestPath(requestId: string): string {
+  return `v1/requests/${requestId}.json`;
+}
+
+async function repairPath(targetId: number, workId: string): Promise<string> {
+  return `v1/repairs/${targetId}/${await canonicalStringifySha256(workId)}`;
+}
+
+export function sameGateValue(left: unknown, right: unknown): boolean {
+  try {
+    return canonicalStringify(left) === canonicalStringify(right);
+  } catch {
+    return false;
+  }
+}
+
+export function isGateNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export function isGateTime(value: unknown): value is number {
+  return value === 0 || isGateNumber(value);
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function gateRepository(value: unknown): boolean {
+  const repo = record(value);
+  return repo !== null && isGateNumber(repo.id) &&
+    typeof repo.fullName === "string" &&
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.fullName);
+}
+
+export function isGateRun(value: unknown): value is PrivateGateRunV1 {
+  const run = record(value);
+  return run !== null && isGateNumber(run.id) && isGateNumber(run.runNumber) &&
+    isGateNumber(run.attempt);
+}
+
+export async function isGateRequest(
+  value: unknown,
+  key?: string,
+): Promise<boolean> {
+  const request = record(value);
+  const binding = record(request?.binding);
+  return request !== null && request.version === 1 && binding !== null &&
+    isSha256Hex(request.key) && (key === undefined || request.key === key) &&
+    request.ref === privateGateRef(request.key) && isGitSha(request.commit) &&
+    gateRepository(binding.target) && gateRepository(binding.gate) &&
+    isWorkItemId(binding.workId) && isGateNumber(binding.pullNumber) &&
+    isGateNumber(binding.issueNumber) &&
+    isSha256Hex(binding.taskDigest) && isGitSha(binding.base) &&
+    isGitSha(binding.head) && isGitSha(binding.tree) &&
+    nonempty(binding.baseRef) && nonempty(binding.headRef) &&
+    isGateNumber(binding.workflowId) && nonempty(binding.workflowPath) &&
+    isGitSha(binding.workflowBlob) && binding.event === "workflow_dispatch" &&
+    Array.isArray(binding.expectedJobs) && binding.expectedJobs.length > 0 &&
+    binding.expectedJobs.every(nonempty) &&
+    new Set(binding.expectedJobs).size === binding.expectedJobs.length &&
+    await privateGateKey(
+        binding as unknown as PrivateGateRequestV1["binding"],
+      ) ===
+      request.key;
+}
+
+export function isGateReceipt(
+  value: unknown,
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+): boolean {
+  const receipt = record(value);
+  if (
+    receipt?.version !== 1 ||
+    !sameGateValue(receipt.request, request) ||
+    !sameGateValue(receipt.run, run) ||
+    (receipt.outcome !== "passed" && receipt.outcome !== "failed") ||
+    typeof receipt.url !== "string" ||
+    receipt.url.toLowerCase() !==
+      `https://github.com/${request.binding.gate.fullName}/actions/runs/${run.id}`
+        .toLowerCase() ||
+    // Job diagnostic content belongs only in the live correction feedback.
+    (receipt.feedback !== undefined && typeof receipt.feedback !== "string") ||
+    !Array.isArray(receipt.jobs) ||
+    receipt.jobs.length !== request.binding.expectedJobs.length
+  ) return false;
+  const jobs = new Set(request.binding.expectedJobs);
+  const ids = new Set<number>();
+  let failures = 0;
+  for (const value of receipt.jobs) {
+    const job = record(value);
+    if (
+      job === null || !isGateNumber(job.id) || ids.has(job.id) ||
+      typeof job.name !== "string" || !jobs.delete(job.name) ||
+      !isGateNumber(job.runnerId) ||
+      (job.conclusion !== "success" && job.conclusion !== "failure")
+    ) return false;
+    ids.add(job.id);
+    if (job.conclusion === "failure") failures++;
+  }
+  return receipt.outcome === "passed" ? failures === 0 : failures > 0;
+}
+
+async function isStoredState(
+  value: unknown,
+  key: string,
+): Promise<boolean> {
+  const row = record(value);
+  if (
+    row?.version !== 1 || !await isGateRequest(row.request, key) ||
+    !isGateTime(row.requestedAt) || !Array.isArray(row.sends) ||
+    !Array.isArray(row.duplicates) ||
+    (row.canonical !== null && !isGateRun(row.canonical)) ||
+    (row.commentId !== null && !isGateNumber(row.commentId))
+  ) return false;
+  let previous = row.requestedAt;
+  const passIds = new Set<string>();
+  for (const value of row.sends) {
+    const send = record(value);
+    if (
+      send === null || !nonempty(send.passId) || passIds.has(send.passId) ||
+      !isGateTime(send.at) || send.at < previous ||
+      (send.runId !== null && !isGateNumber(send.runId))
+    ) return false;
+    previous = send.at;
+    passIds.add(send.passId);
+  }
+  const canonical = row.canonical;
+  if (
+    row.duplicates.some((id) => !isGateNumber(id) || id === canonical?.id) ||
+    new Set(row.duplicates).size !== row.duplicates.length
+  ) return false;
+  if (canonical === null) {
+    return row.duplicates.length === 0 && row.receipt === null &&
+      row.commentId === null;
+  }
+  return row.sends.length > 0 &&
+    (row.receipt === null ? row.commentId === null : isGateReceipt(
+      row.receipt,
+      row.request as PrivateGateRequestV1,
+      canonical,
+    ) && record(row.receipt)?.feedback === undefined);
+}
+
+function allowsTransition(
+  before: PrivateGateStateV1 | null,
+  after: PrivateGateStateV1,
+): boolean {
+  if (before === null) {
+    return after.sends.length === 0 && after.canonical === null;
+  }
+  if (
+    !sameGateValue(after.request, before.request) ||
+    after.requestedAt !== before.requestedAt ||
+    after.sends.length < before.sends.length ||
+    after.sends.length > before.sends.length + 1 ||
+    (after.sends.length > before.sends.length &&
+      (before.canonical !== null ||
+        before.sends.some((send) => send.runId !== null)))
+  ) return false;
+  for (const [index, old] of before.sends.entries()) {
+    const candidate = after.sends[index];
+    if (
+      candidate.passId !== old.passId || candidate.at !== old.at ||
+      (old.runId !== null && candidate.runId !== old.runId)
+    ) return false;
+  }
+  const { canonical: earlier } = before;
+  const { canonical: current } = after;
+  if (earlier !== null) {
+    if (current === null || current.runNumber > earlier.runNumber) return false;
+    if (current.id === earlier.id) {
+      if (
+        current.runNumber !== earlier.runNumber ||
+        current.attempt < earlier.attempt
+      ) {
+        return false;
+      }
+    } else if (
+      current.runNumber === earlier.runNumber ||
+      !after.duplicates.includes(earlier.id)
+    ) {
+      return false;
+    }
+  }
+  if (
+    before.duplicates.some((id) =>
+      id !== current?.id && !after.duplicates.includes(id)
+    )
+  ) {
+    return false;
+  }
+  if (sameGateValue(before.canonical, after.canonical)) {
+    if (
+      before.receipt !== null && !sameGateValue(before.receipt, after.receipt)
+    ) {
+      return false;
+    }
+    if (before.commentId !== null && after.commentId !== before.commentId) {
+      return false;
+    }
+  }
+  return true;
+}
