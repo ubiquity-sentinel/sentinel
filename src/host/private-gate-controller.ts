@@ -256,6 +256,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: Mode,
     saved: SavedRequest,
+    closed: readonly SavedRequest[],
   ): Promise<GateDecision | undefined> {
     const { remote } = this.deps;
     const runs = await readPrivateGateRuns(remote, saved.value);
@@ -271,7 +272,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       saved,
       canonical,
       duplicates,
-      [],
+      closed,
       result,
     );
   }
@@ -281,13 +282,19 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     mode: Mode,
     closed: readonly SavedRequest[],
   ): Promise<GateDecision | undefined> {
-    for (const earlier of closed) {
+    for (const [index, earlier] of closed.entries()) {
       const current = await this.deps.store.read(earlier.value.request.key);
       if (!current.ok) return waiting(current.error.detail);
       if (current.value.revision !== earlier.revision) {
         return waiting("private gate earlier generation changed");
       }
-      const reconciled = await this.reconcileClosed(subject, mode, earlier);
+      // Any newly proved pass must recheck its own strictly earlier prefix.
+      const reconciled = await this.reconcileClosed(
+        subject,
+        mode,
+        earlier,
+        closed.slice(0, index),
+      );
       if (reconciled !== undefined) return reconciled;
     }
   }
@@ -326,7 +333,12 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       }
       const saved = { revision, value };
       if (value.unproven !== undefined) {
-        const reconciled = await this.reconcileClosed(subject, mode, saved);
+        const reconciled = await this.reconcileClosed(
+          subject,
+          mode,
+          saved,
+          closed,
+        );
         if (reconciled !== undefined) return reconciled;
         if (
           generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ||
@@ -340,7 +352,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       const { canonical, duplicates } = runs.value;
       if (canonical === null) {
         return mode === "advance" && duplicates.length === 0
-          ? await this.send(subject, saved, plan)
+          ? await this.send(subject, saved, plan, closed)
           : waiting("private gate exact run is absent");
       }
       if (value.sends.length === 0 && value.adopted !== true) {
@@ -415,7 +427,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (reconciled !== undefined) return reconciled;
       const started = await this.save(null, initial, true);
       return started.ok
-        ? await this.send(subject, started.value, plan)
+        ? await this.send(subject, started.value, plan, closed)
         : waiting(started.error.detail);
     }
     if (
@@ -471,6 +483,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     plan: PrivateGatePlanV1,
+    closed: readonly SavedRequest[],
   ): Promise<GateDecision> {
     const { enrollment, git, remote, pass, clock, validate } = this.deps;
     const { value, revision } = saved;
@@ -487,13 +500,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         return waiting("private gate clock precedes this pass");
       }
       const reason = "dispatch_unobservable";
-      const closed = await this.save(revision, {
+      const settled = await this.save(revision, {
         ...value,
         unproven: { at, reason },
       });
-      return closed.ok
-        ? unprovenDecision(closed.value.value, reason)
-        : waiting(closed.error.detail);
+      return settled.ok
+        ? unprovenDecision(settled.value.value, reason)
+        : waiting(settled.error.detail);
     }
 
     const current = await validate(subject);
@@ -567,6 +580,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         admitted.value,
         canonical,
         duplicates,
+        closed,
       );
     }
     if (!dispatched.ok || !isGateNumber(dispatched.value)) {
@@ -635,7 +649,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     saved: SavedRequest,
     canonical: PrivateGateRunV1,
     duplicates: readonly number[],
-    closed: readonly SavedRequest[] = [],
+    closed: readonly SavedRequest[],
     proved?: GateResult,
   ): Promise<GateDecision> {
     const { validate, remote, store, clock } = this.deps;
