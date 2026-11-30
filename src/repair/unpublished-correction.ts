@@ -1,24 +1,45 @@
 import type { GitSha } from "../contracts/brands.ts";
 import { canonicalStringifySha256 } from "../contracts/canonical.ts";
-import { issueCandidateKey } from "../contracts/issue-candidate-review.ts";
+import {
+  type IssueCandidateBindingV1,
+  issueCandidateKey,
+} from "../contracts/issue-candidate-review.ts";
 import type { ModelRunRequestV1 } from "../contracts/ports.ts";
 import { reviewTaskStatementDigest } from "../contracts/review-task-acceptance.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   candidateCorrectionAnchor,
+  clearCandidateCorrection,
+  isIssueCandidateHeld,
   isIssueCandidateMode,
   pendingIssueCandidatePreservation,
 } from "./issue-candidate-markers.ts";
 import { candidateBranch } from "./keys.ts";
+import { checkGithubCooldown, OPERATION_MARGIN_MS } from "./loop-bounds.ts";
 import { candidateCorrectionFindings } from "./loop-candidate-review.ts";
 import { isOwnCandidatePull } from "./loop-candidate-review-publication.ts";
 import { configFor } from "./loop-records.ts";
-import type { RepairCycleDepsV1 } from "./loop-types.ts";
+import { persistWork } from "./loop-state.ts";
+import { readReviewTaskStatement } from "./loop-task-context.ts";
+import type {
+  LoopContextV1,
+  RepairCycleDepsV1,
+  StepResultV1,
+} from "./loop-types.ts";
 import type { CorrectionFindingV1 } from "./review-feedback.ts";
 
 type UnpublishedCorrectionV1 =
   | { kind: "none" | "unavailable" | "stale" }
-  | { kind: "ready"; findings: CorrectionFindingV1[] };
+  | {
+    kind: "ready";
+    binding: IssueCandidateBindingV1;
+    findings: CorrectionFindingV1[];
+  };
+
+const CORRECTION_EVIDENCE_UNAVAILABLE = {
+  kind: "deferred",
+  detail: "unpublished candidate correction evidence unavailable",
+} as const;
 
 function hasPreservedCorrectionHead(
   record: WorkRecordV1,
@@ -34,10 +55,10 @@ function hasPreservedCorrectionHead(
 async function verifyPublishedCorrectionHead(
   deps: RepairCycleDepsV1,
   record: WorkRecordV1,
-  head: GitSha,
 ): Promise<boolean> {
   const { pr, branch } = record.target;
-  if (branch === null) return false;
+  const head = record.target.candidateState?.publishedHead ?? null;
+  if (branch === null || head === null) return false;
   if (pr === null) {
     // The task can change after the exact push has been acknowledged.
     // Continue the managed branch only after proving no PR owns it.
@@ -54,8 +75,9 @@ async function verifyPublishedCorrectionHead(
       !isOwnCandidatePull(deps, record, config, read.value)
     ) return false;
   }
-  const ref = await deps.github.readRef(`refs/heads/${branch}`);
-  return ref.ok && ref.value?.sha === head;
+  const branchRef = `refs/heads/${branch}`;
+  const ref = await deps.github.readRef(branchRef);
+  return ref.ok && ref.value?.ref === branchRef && ref.value.sha === head;
 }
 
 /** The planner reads the durable verdict before admitting a corrective turn. */
@@ -107,14 +129,94 @@ export async function readUnpublishedCorrection(
       findings.length === 0 ||
       await canonicalStringifySha256(findings) !== anchor.feedbackDigest
     ) return { kind: "unavailable" };
+    // A numbered PR still owns the published predecessor while the rejected
+    // successor is held off-branch for correction.
     if (
-      record.target.candidateState?.publishedHead === anchor.head &&
-      !await verifyPublishedCorrectionHead(deps, record, anchor.head)
+      (record.target.pr !== null ||
+        record.target.candidateState?.publishedHead === anchor.head) &&
+      !await verifyPublishedCorrectionHead(deps, record)
     ) return { kind: "unavailable" };
     const restored = await review.restore(record);
-    return restored.ok ? { kind: "ready", findings } : { kind: "unavailable" };
+    return restored.ok
+      ? { kind: "ready", binding, findings }
+      : { kind: "unavailable" };
   } catch {
     return { kind: "unavailable" };
+  }
+}
+
+export function reconcileUnpublishedCorrection(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  correction: UnpublishedCorrectionV1,
+): Promise<StepResultV1> | StepResultV1 | null {
+  if (correction.kind === "stale") {
+    return persistWork(
+      deps,
+      context,
+      clearCandidateCorrection(record, deps.clock.now()),
+    );
+  }
+  if (
+    correction.kind === "unavailable" ||
+    (correction.kind === "none" && isIssueCandidateHeld(record))
+  ) return CORRECTION_EVIDENCE_UNAVAILABLE;
+  return null;
+}
+
+/** Recheck live inputs after restoration and dispatch preparation. */
+export async function guardUnpublishedCorrectionAdmission(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  record: WorkRecordV1,
+  correction: UnpublishedCorrectionV1,
+  maxDurationMs: number,
+): Promise<StepResultV1 | null> {
+  if (correction.kind !== "ready") return null;
+  const cooling = await checkGithubCooldown(
+    deps,
+    record.repository,
+    context.bounds,
+  );
+  if (cooling.kind !== "ok") return cooling;
+  try {
+    if (
+      record.target.pr !== null &&
+      !await verifyPublishedCorrectionHead(deps, record)
+    ) return CORRECTION_EVIDENCE_UNAVAILABLE;
+    const task = await readReviewTaskStatement(deps, record);
+    if (task === null || typeof task === "string") {
+      return {
+        kind: "deferred",
+        detail: "correction source issue unavailable",
+      };
+    }
+    const now = deps.clock.now();
+    if (
+      task.issueNumber !== correction.binding.issueNumber ||
+      task.digest !== correction.binding.taskDigest
+    ) {
+      return persistWork(
+        deps,
+        context,
+        clearCandidateCorrection(record, now),
+        context.head ?? undefined,
+      );
+    }
+    if (
+      now >= context.bounds.modelCutoff ||
+      now + maxDurationMs + OPERATION_MARGIN_MS > context.bounds.runDeadline
+    ) {
+      return {
+        kind: "deferred",
+        detail:
+          "implementation start is past the model cutoff or no longer fits the run bounds",
+      };
+    }
+    return null;
+  } catch {
+    return CORRECTION_EVIDENCE_UNAVAILABLE;
   }
 }
 

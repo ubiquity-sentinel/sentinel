@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
 import { deriveReservationId } from "../../src/budget/mod.ts";
-import { asGitSha } from "../../src/contracts/brands.ts";
+import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { canonicalStringifySha256 } from "../../src/contracts/canonical.ts";
+import {
+  issueCandidateKey,
+  type IssueCandidateReadyV1,
+  type IssueCandidateReviewPortV1,
+  type IssueCandidateReviewStoreV1,
+} from "../../src/contracts/issue-candidate-review.ts";
 import { matrixCellIdV1, matrixDigestV1 } from "../../src/contracts/matrix.ts";
+import {
+  type GitHubPullRequestV1,
+  portError,
+  portOk,
+} from "../../src/contracts/ports.ts";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
+import { reviewResultDigest } from "../../src/github/review-result-parser.ts";
 import {
   createGitBundleExporter,
   createGitBundleImporter,
@@ -21,13 +34,17 @@ import {
   implementationIntentKey,
 } from "../../src/repair/keys.ts";
 import { createRunBounds, loadRepairContext } from "../../src/repair/loop.ts";
+import { candidateCorrectionFindings } from "../../src/repair/loop-candidate-review.ts";
 import { STALE_IMPLEMENTATION_INTENT_TTL_MS } from "../../src/repair/loop-eligibility.ts";
 import { settleFailedImplementation } from "../../src/repair/loop-implementation-result.ts";
+import { readyExecution } from "../github/codex-review-transport-helpers.ts";
+import { exactOpenPr } from "../repair/loop-candidate-fixtures.ts";
 import { gitRun, reservation } from "../state/helpers.ts";
 import {
   activeIntent,
   ACTUAL,
   DEADLINE,
+  freshIssue,
   issueRow,
   LAUNCHER,
   makeRig,
@@ -385,3 +402,230 @@ Deno.test("a stale unpublished correction grant is retired without losing its he
     await rig.cleanup();
   }
 });
+
+const PUBLISHED = asGitSha("2".repeat(40));
+const SUCCESSOR = asGitSha("3".repeat(40));
+const NUMBERED_PULL = 7;
+const PUBLISHER = "ubiquity-sentinel[bot]";
+const PRIOR_PUBLISHER = "github-actions[bot]";
+
+const observations: {
+  name: string;
+  pull?: Partial<GitHubPullRequestV1> | "unavailable";
+  ref?: GitSha | "unavailable" | "different" | null;
+  publicationDuringRestore?: "closed" | "moved";
+  missingPredecessor?: true;
+  alreadyPublished?: true;
+  admit?: true;
+}[] = [
+  { name: "closed pull", pull: { state: "closed" } },
+  { name: "merged pull", pull: { state: "merged", mergeSha: SUCCESSOR } },
+  { name: "moved branch", ref: SUCCESSOR },
+  {
+    name: "pull head moved to the rejected successor",
+    pull: { head: SUCCESSOR },
+  },
+  { name: "wrong pull number", pull: { number: NUMBERED_PULL + 1 } },
+  { name: "wrong pull branch", pull: { headRef: "other-branch" } },
+  { name: "foreign pull", pull: { author: "someone" } },
+  { name: "different issue association", pull: { body: "Resolves #1" } },
+  { name: "unavailable pull", pull: "unavailable" },
+  { name: "unavailable branch", ref: "unavailable" },
+  { name: "absent branch", ref: null },
+  { name: "different ref readback", ref: "different" },
+  { name: "missing recorded predecessor", missingPredecessor: true },
+  { name: "closed during restore", publicationDuringRestore: "closed" },
+  { name: "branch moved during restore", publicationDuringRestore: "moved" },
+  { name: "exact open pull and predecessor", admit: true },
+  {
+    name: "exact numbered prior publisher and predecessor",
+    pull: { author: PRIOR_PUBLISHER },
+    admit: true,
+  },
+  {
+    name: "exact already-published correction",
+    alreadyPublished: true,
+    admit: true,
+  },
+];
+
+for (const observation of observations) {
+  Deno.test(`numbered unpublished matrix correction - ${observation.name}`, async () => {
+    const issue = issueRow(98210);
+    const rig = await makeRig([issue.number], 1);
+    try {
+      const initial = freshIssue(issue.number, rig.base);
+      const branch = initial.target.branch!;
+      const branchRef = `refs/heads/${branch}`;
+      const rejected = observation.alreadyPublished ? PUBLISHED : SUCCESSOR;
+      const operationKey = implementationIntentKey("a".repeat(64));
+      const binding = {
+        repository: initial.repository,
+        taskId: initial.id,
+        issueNumber: issue.number,
+        taskDigest: await reviewTaskStatementDigest({
+          issueNumber: issue.number,
+          title: issue.title,
+          body: issue.body,
+        }),
+        base: rig.base,
+        head: rejected,
+        tree: asGitSha("4".repeat(40)),
+        controllerRevision: LAUNCHER,
+      };
+      const key = await issueCandidateKey(binding);
+      const requestId = `issue-review:${key}`;
+      const result: IssueCandidateReadyV1["result"] = {
+        verdict: "findings",
+        summary: "The fixture has a blocking finding.",
+        findings: [{
+          priority: 0,
+          title: "Fixture failure",
+          body: "Fix the fixture failure.",
+          path: "candidate.txt",
+          lineStart: 1,
+          lineEnd: 1,
+        }],
+        taskAcceptance: {
+          issueNumber: issue.number,
+          taskDigest: binding.taskDigest,
+          verdict: "fulfilled",
+          evidence: ["Read the fixture patch."],
+        },
+      };
+      const now = rig.clock.now();
+      const ready: IssueCandidateReadyV1 = {
+        version: "v1",
+        kind: "issue_candidate_review",
+        phase: "ready",
+        binding,
+        reservationId: "b".repeat(64),
+        requestId,
+        round: 1,
+        requestedAt: now - 2_000,
+        execution: readyExecution({ invocationId: requestId }),
+        result,
+        resultDigest: await reviewResultDigest(result),
+        completedAt: now - 1_000,
+      };
+      const findings = candidateCorrectionFindings(ready);
+      assert.ok(findings.length > 0);
+      const held = markCandidateCorrection({
+        ...initial,
+        target: {
+          ...initial.target,
+          head: rejected,
+          pr: NUMBERED_PULL,
+          candidateState: {
+            publishedHead: observation.missingPredecessor ? null : PUBLISHED,
+            preserved: {
+              base: rig.base,
+              head: rejected,
+              operationKey,
+              ref: await candidatePreservationRef(
+                initial.repository,
+                initial.id,
+                operationKey,
+              ),
+            },
+          },
+        },
+        counters: { attempts: 2, retries: 1, reviewRounds: 1 },
+      }, {
+        key,
+        base: rig.base,
+        head: rejected,
+        feedbackDigest: await canonicalStringifySha256(findings),
+      }, now);
+      const journal: IssueCandidateReviewStoreV1 = {
+        read: (_repository, attemptKey, phase) =>
+          Promise.resolve(
+            portOk(attemptKey === key && phase === "ready" ? ready : null),
+          ),
+        append: () => assert.fail("matrix admission must not write a verdict"),
+      };
+      Object.assign(rig.store, { issueCandidateReviews: journal });
+      const restored: GitSha[] = [];
+      const review: IssueCandidateReviewPortV1 = {
+        restore(record) {
+          restored.push(record.target.candidateState!.preserved!.head);
+          if (observation.publicationDuringRestore === "closed") {
+            const pull = rig.github.candidatePullRequests.get(NUMBERED_PULL)!;
+            rig.github.candidatePullRequests.set(NUMBERED_PULL, {
+              ...pull,
+              state: "closed",
+            });
+          }
+          if (observation.publicationDuringRestore === "moved") {
+            rig.github.candidateRefs.set(branchRef, SUCCESSOR);
+          }
+          return Promise.resolve(portOk(undefined));
+        },
+        run: () => assert.fail("matrix admission must not start a review"),
+        publish: () =>
+          assert.fail("matrix admission must not publish a review"),
+      };
+      Object.assign(rig.github, {
+        issueCandidateReview: review,
+        publicationIdentity: PUBLISHER,
+        priorIssuePublicationIdentity: PRIOR_PUBLISHER,
+      });
+      rig.github.candidatePullRequests.set(NUMBERED_PULL, {
+        ...exactOpenPr(NUMBERED_PULL, PUBLISHED, branch, rig.base),
+        author: PUBLISHER,
+        body: `Resolves #${issue.number}`,
+        ...observation.pull === "unavailable" ? {} : observation.pull,
+      });
+      if (observation.pull === "unavailable") {
+        rig.github.readPullRequest = () =>
+          Promise.resolve(portError("unavailable", "pull unavailable"));
+      }
+      const liveRef = observation.ref === undefined
+        ? PUBLISHED
+        : observation.ref;
+      if (liveRef === "unavailable" || liveRef === "different") {
+        const readRef = rig.github.readRef.bind(rig.github);
+        rig.github.readRef = (ref) =>
+          ref !== branchRef ? readRef(ref) : Promise.resolve(
+            liveRef === "unavailable"
+              ? portError("unavailable", "branch unavailable")
+              : portOk({ ref: "refs/heads/other-branch", sha: PUBLISHED }),
+          );
+      } else {
+        rig.github.candidateRefs.set(branchRef, liveRef);
+      }
+      const seeded = await rig.store.writeRepair(seedSnapshot([held]), null);
+      assert.ok(seeded.ok && seeded.value.status === "applied");
+      const before = await snapshot(rig);
+
+      const planned = await planMatrixWave(rig.deps, rig.planOptions());
+      const after = await snapshot(rig);
+      const expected = observation.admit ? 1 : 0;
+      assert.deepEqual({
+        grants: planned.plan.cells.length,
+        reservations: after.reservations.length,
+      }, { grants: expected, reservations: expected });
+      assert.equal(planned.attempted, 1);
+      assert.equal(rig.model.requests.length, 0);
+      if (!observation.admit) {
+        assert.deepEqual(after, before);
+        assert.deepEqual(
+          restored,
+          observation.publicationDuringRestore ? [rejected] : [],
+        );
+        return;
+      }
+      assert.ok(rig.github.calls.includes(`readPr:${NUMBERED_PULL}`));
+      assert.ok(rig.github.calls.includes(`readRef:${branchRef}`));
+      assert.deepEqual(restored, [rejected]);
+      const cell = planned.plan.cells[0]!;
+      assert.equal(cell.request.checkoutBase, rejected);
+      assert.deepEqual(cell.request.reviewFindings, findings);
+      assert.equal(after.work[0]?.intent?.requestId, cell.reservationId);
+      assert.equal(after.reservations[0]?.id, cell.reservationId);
+      assert.equal(after.reservations[0]?.outcome, "reserved");
+    } finally {
+      await rig.cleanup();
+    }
+  });
+}

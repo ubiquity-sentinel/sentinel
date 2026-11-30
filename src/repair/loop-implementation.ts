@@ -27,11 +27,7 @@ import {
   identicalAttemptRefusalV1,
 } from "./identical-attempt.ts";
 import { candidateBranch, implementationIntentKey } from "./keys.ts";
-import {
-  candidateCorrectionAnchor,
-  clearCandidateCorrection,
-  isIssueCandidateHeld,
-} from "./issue-candidate-markers.ts";
+import { candidateCorrectionAnchor } from "./issue-candidate-markers.ts";
 import {
   CHECK_POLL_MS,
   checkGithubCooldown,
@@ -110,7 +106,11 @@ import {
   setWait,
   startAttempt,
 } from "./transitions.ts";
-import { readUnpublishedCorrection } from "./unpublished-correction.ts";
+import {
+  guardUnpublishedCorrectionAdmission,
+  readUnpublishedCorrection,
+  reconcileUnpublishedCorrection,
+} from "./unpublished-correction.ts";
 
 // ---------------------------------------------------------------------------
 // Implementation: durable admission, durable intent, then one run.
@@ -412,22 +412,13 @@ export async function prepareImplementationStart(
     record,
     issue,
   );
-  if (unpublishedCorrection.kind === "stale") {
-    return persistWork(
-      deps,
-      context,
-      clearCandidateCorrection(record, deps.clock.now()),
-    );
-  }
-  if (
-    unpublishedCorrection.kind === "unavailable" ||
-    (unpublishedCorrection.kind === "none" && isIssueCandidateHeld(record))
-  ) {
-    return {
-      kind: "deferred",
-      detail: "unpublished candidate correction evidence unavailable",
-    };
-  }
+  const correctionStep = reconcileUnpublishedCorrection(
+    deps,
+    context,
+    record,
+    unpublishedCorrection,
+  );
+  if (correctionStep !== null) return correctionStep;
 
   // A base-repair task's charged CI fixes are capped (owner number pending,
   // `BASE_REPAIR_CI_FIX_CAP`), counted over its issue's every record (each
@@ -711,6 +702,14 @@ export async function prepareImplementationStart(
       ),
     );
   }
+  const correctionGuard = await guardUnpublishedCorrectionAdmission(
+    deps,
+    context,
+    record,
+    unpublishedCorrection,
+    bound.maxDurationMs,
+  );
+  if (correctionGuard !== null) return correctionGuard;
   const reservation = await deps.budget.reserveModelStart({
     ...admission,
     implementationTransition: {
