@@ -32,6 +32,12 @@ import {
 } from "../github/base-review-owner.ts";
 import type { BaseReviewOwnerRegistrationV1 } from "../github/base-review-owner.ts";
 import {
+  type CandidateReviewOwnerRegistrationV1,
+  parseCandidateReviewOwnerArm,
+  parseCandidateReviewOwnerRegistration,
+  parseCandidateReviewOwnerSettled,
+} from "../github/candidate-review-owner.ts";
+import {
   readReviewChannelFile,
   writeReviewChannelFile,
 } from "./review-owner-channel.ts";
@@ -82,9 +88,17 @@ interface OwnedBrokerSuccessorReview
   kind: "owner_successor";
   registration: OwnerSuccessorCustodyRegistration;
 }
+
+interface OwnedBrokerCandidateReview
+  extends Omit<OwnedBrokerBaseReview, "kind" | "registration"> {
+  kind: "candidate";
+  registration: CandidateReviewOwnerRegistrationV1;
+}
+
 type OwnedBrokerEntry =
   | OwnedBrokerReview
   | OwnedBrokerBaseReview
+  | OwnedBrokerCandidateReview
   | OwnedBrokerSuccessorReview;
 
 export class ReviewOwnerCustodyBroker {
@@ -262,9 +276,15 @@ export class ReviewOwnerCustodyBroker {
         .includes(method)
     ) return this.dispatchOwnerSuccessor(method, value);
     if (
-      method === "registerBaseReview" || method === "armBaseReview" ||
-      method === "settledBaseReview"
-    ) return this.dispatchBaseReview(method, value);
+      [
+        "registerBaseReview",
+        "armBaseReview",
+        "settledBaseReview",
+        "registerCandidateReview",
+        "armCandidateReview",
+        "settledCandidateReview",
+      ].includes(method)
+    ) return this.dispatchIssueReview(method, value);
     if (method === "register" || method === "finalized") {
       const registration = parseReviewOwnerRegistration(value);
       if (
@@ -353,6 +373,8 @@ export class ReviewOwnerCustodyBroker {
         typeof params.nativeReviewTargetDigest !== "string" ||
         !/^[0-9a-f]{64}$/.test(params.nativeReviewTargetDigest) ||
         (entry.kind !== "pull_request" && entry.invocationId !== null) ||
+        (entry.kind === "candidate" &&
+          params.invocationId !== entry.registration.intent.requestId) ||
         (entry.kind === "owner_successor" &&
           params.invocationId !==
             entry.registration.review.binding.invocationId)
@@ -475,28 +497,43 @@ export class ReviewOwnerCustodyBroker {
     return response;
   }
 
-  private dispatchBaseReview(method: string, value: unknown): null {
-    if (method === "registerBaseReview") {
-      const registration = parseBaseReviewOwnerRegistration(value);
-      if (registration.ownerRunId !== this.execution.id) {
-        throw new Error("base review custody foreign owner");
-      }
+  private async dispatchIssueReview(
+    method: string,
+    value: unknown,
+  ): Promise<null> {
+    const kind = method.endsWith("CandidateReview") ? "candidate" : "base";
+    if (
+      method === "registerBaseReview" || method === "registerCandidateReview"
+    ) {
+      const registration = kind === "candidate"
+        ? await parseCandidateReviewOwnerRegistration(value)
+        : parseBaseReviewOwnerRegistration(value);
+      const candidate = "intent" in registration ? registration.intent : null;
+      if (
+        registration.ownerRunId !== this.execution.id ||
+        (candidate !== null &&
+          candidate.binding.controllerRevision !== this.execution.revision)
+      ) throw new Error("issue review custody foreign owner");
+      const repository = "intent" in registration
+        ? registration.intent.binding.repository
+        : registration.repository;
+      const requestId = "intent" in registration
+        ? registration.intent.requestId
+        : registration.requestId;
       const target = this.targets.find((item) =>
         canonicalStringify(item.repository) ===
-          canonicalStringify(registration.repository)
+          canonicalStringify(repository)
       );
-      if (!target) throw new Error("base review custody foreign repository");
-      const prior = this.entries.get(registration.requestId);
+      if (!target) throw new Error("issue review custody foreign repository");
+      const prior = this.entries.get(requestId);
       if (prior) {
         if (
-          prior.kind !== "base" ||
+          prior.kind !== kind ||
           canonicalStringify(prior.registration) !==
             canonicalStringify(registration)
-        ) throw new Error("base review custody changed operation");
+        ) throw new Error("issue review custody changed operation");
       } else {
-        this.entries.set(registration.requestId, {
-          kind: "base",
-          registration,
+        const session = {
           target,
           session: null,
           prepared: null,
@@ -509,16 +546,26 @@ export class ReviewOwnerCustodyBroker {
           faulted: false,
           eventTail: Promise.resolve(),
           lastEventCounter: 0,
-        });
+        };
+        this.entries.set(
+          requestId,
+          "intent" in registration
+            ? { ...session, kind: "candidate", registration }
+            : { ...session, kind: "base", registration },
+        );
       }
       return null;
     }
-    const input = method === "armBaseReview"
+    const input = kind === "candidate"
+      ? method === "armCandidateReview"
+        ? parseCandidateReviewOwnerArm(value)
+        : parseCandidateReviewOwnerSettled(value)
+      : method === "armBaseReview"
       ? parseBaseReviewOwnerArm(value)
       : parseBaseReviewOwnerSettled(value);
     const entry = this.entries.get(input.requestId);
-    if (!entry || entry.kind !== "base" || entry.faulted) {
-      throw new Error("base review custody registration unavailable");
+    if (!entry || entry.kind !== kind || entry.faulted) {
+      throw new Error("issue review custody registration unavailable");
     }
     if ("execution" in input) {
       if (
@@ -527,13 +574,13 @@ export class ReviewOwnerCustodyBroker {
         entry.prepared === null ||
         canonicalStringify(input.execution) !==
           canonicalStringify(entry.prepared)
-      ) throw new Error("base review custody prepared identity unavailable");
+      ) throw new Error("issue review custody prepared identity unavailable");
       // Only the trusted publisher calls this after its durable running
       // reservation write and exact readback. The broker owns no state writer.
       entry.armed = true;
     } else {
       if (!entry.processSettled || entry.session !== null) {
-        throw new Error("base review custody unproved close");
+        throw new Error("issue review custody unproved close");
       }
       entry.finalized = true;
     }
@@ -625,6 +672,8 @@ export class ReviewOwnerCustodyBroker {
       {
         requestId: entry.kind === "base"
           ? entry.registration.requestId
+          : entry.kind === "candidate"
+          ? entry.registration.intent.requestId
           : entry.kind === "owner_successor"
           ? entry.registration.review.binding.requestId
           : entry.registration.journal.requestId,

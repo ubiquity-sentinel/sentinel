@@ -6,8 +6,18 @@ import {
   type ReviewAgentJobHeadInput,
 } from "../../ops/agent-jobs-native-review.ts";
 import { gitOk } from "../../ops/agent-jobs-git.ts";
+import {
+  type IssueCandidateIntentV1,
+  issueCandidateKey,
+  type IssueCandidateReadyV1,
+  type IssueCandidateReviewRowV1,
+} from "../../src/contracts/issue-candidate-review.ts";
+import { portError, portOk } from "../../src/contracts/ports.ts";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
+import { CandidateReviewService } from "../../src/github/candidate-review-service.ts";
 import { prioritySeverity } from "../../src/github/review-normalize.ts";
 import type { ReviewResultV1 } from "../../src/github/review-result-contracts.ts";
+import { markCandidateReviewAttempt } from "../../src/repair/issue-candidate-markers.ts";
 import { MAX_CORRECTION_FINDINGS } from "../../src/repair/review-feedback.ts";
 import {
   classifyReviewTerminalDisposition,
@@ -16,10 +26,20 @@ import {
 } from "../../src/repair/review-gate.ts";
 import {
   agentMessage,
+  makeReviewer,
   ScriptedCodexSession,
+  snapshotFixture,
   turnCompleted,
 } from "../github/codex-reviewer-helpers.ts";
-import { reviewReceipt, SHA1, SHA2, T0, workRecord } from "../state/helpers.ts";
+import {
+  reservation,
+  reviewReceipt,
+  SHA1,
+  SHA2,
+  SHA3,
+  T0,
+  workRecord,
+} from "../state/helpers.ts";
 
 const job = {
   id: "review-fixture",
@@ -99,6 +119,368 @@ function nativeSession(result: ReviewResultV1): ScriptedCodexSession {
   };
   return session;
 }
+
+async function issueCandidateReviewFixture(
+  published = false,
+  pr: number | null = null,
+) {
+  const now = Date.now();
+  const snapshot = await snapshotFixture();
+  const statement = {
+    issueNumber: 1,
+    title: "Update the account view",
+    body: "Show the account title.",
+  };
+  const task = {
+    ...statement,
+    digest: await reviewTaskStatementDigest(statement),
+  };
+  const unclaimed = workRecord("issue-candidate-native", {
+    source: { kind: "issue", id: "1", revision: SHA1 },
+    target: {
+      base: snapshot.base,
+      head: snapshot.head,
+      branch: "sentinel/repair/issue-candidate-native",
+      checkpoint: null,
+      pr,
+      candidateState: {
+        preserved: {
+          operationKey: `impl:${"a".repeat(64)}`,
+          base: snapshot.base,
+          head: snapshot.head,
+          ref: `refs/heads/sentinel-candidates/${"b".repeat(64)}`,
+        },
+        publishedHead: published ? snapshot.head : null,
+      },
+    },
+  });
+  const charge = reservation("d".repeat(64), {
+    taskId: unclaimed.id,
+    purpose: "review_request",
+    head: snapshot.head,
+  });
+  const binding = {
+    repository: unclaimed.repository,
+    taskId: unclaimed.id,
+    issueNumber: task.issueNumber,
+    taskDigest: task.digest,
+    base: snapshot.base,
+    head: snapshot.head,
+    tree: SHA2,
+    controllerRevision: SHA3,
+  };
+  const key = await issueCandidateKey(binding);
+  const record = markCandidateReviewAttempt(
+    unclaimed,
+    { key, round: 1 },
+    T0 + 1_000,
+  );
+  const intent: IssueCandidateIntentV1 = {
+    version: "v1",
+    kind: "issue_candidate_review",
+    phase: "intent",
+    binding,
+    requestId: `issue-review:${key}`,
+    reservationId: charge.id,
+    round: 1,
+    requestedAt: T0 + 2_000,
+  };
+  const session = nativeSession({
+    verdict: "clean",
+    summary: "The account title is present.",
+    findings: [],
+    taskAcceptance: {
+      issueNumber: task.issueNumber,
+      taskDigest: task.digest,
+      verdict: "fulfilled",
+      evidence: ["The title renders in the account view."],
+    },
+  });
+  const rows = new Map<string, IssueCandidateReviewRowV1>([[
+    `${key}/intent`,
+    intent,
+  ]]);
+  const events: string[] = [];
+  const readyWrites: IssueCandidateReadyV1[] = [];
+  const controls = {
+    record,
+    loseRunningReadback: false,
+    loseSettlementAck: false,
+    mergePullBeforeStart: false,
+    failReadyWrites: 0,
+    expireOnReadyFailure: false,
+    now,
+  };
+  const service = new CandidateReviewService({
+    repository: record.repository,
+    baseBranch: "main",
+    controllerRevision: SHA3,
+    ownerRunId: "candidate-review-owner",
+    clock: { now: () => controls.now },
+    pauseBeforeRetry: (milliseconds) => {
+      controls.now += milliseconds;
+      return Promise.resolve();
+    },
+    client: {
+      readIssue: () =>
+        Promise.resolve(portOk({
+          number: statement.issueNumber,
+          title: statement.title,
+          body: statement.body,
+          state: "open",
+          author: "fixture-owner",
+          labels: [],
+          createdAt: T0,
+          updatedAt: T0,
+          closedAt: null,
+        })),
+      readCommitTree: (head) => {
+        assert.equal(head, binding.head);
+        return Promise.resolve(portOk(binding.tree));
+      },
+      readPullRequest: (number) => {
+        assert.equal(number, pr);
+        assert.equal(session.opened, 1);
+        return Promise.resolve(portOk({
+          number,
+          title: "Repair account view",
+          body: "Resolves #1",
+          state: controls.mergePullBeforeStart ? "merged" : "open",
+          head: binding.head,
+          base: SHA1,
+          mergeSha: controls.mergePullBeforeStart ? SHA3 : null,
+          headRef: record.target.branch!,
+          baseRef: "main",
+          author: "fixture-owner",
+          createdAt: T0,
+          updatedAt: T0,
+          mergedAt: controls.mergePullBeforeStart ? T0 : null,
+          reviewDecision: "none",
+        }));
+      },
+    },
+    state: {
+      readRepair: () =>
+        Promise.resolve(portOk({
+          status: "found",
+          head: SHA1,
+          ref: null,
+          snapshot: {
+            version: "v1",
+            kind: "repair_state_snapshot",
+            stateHead: null,
+            sequence: 1,
+            updatedAt: T0 + 2_000,
+            incidents: [],
+            evidence: [],
+            work: [controls.record],
+            reservations: [charge],
+            reviews: [],
+            replays: [],
+            releaseRequests: [],
+            githubCooldowns: [],
+            attemptMemory: [],
+            lessons: [],
+          },
+        })),
+      readRelease: () =>
+        Promise.resolve(
+          portOk({ status: "absent", currentHead: null, ref: null }),
+        ),
+    },
+    store: {
+      read: (_repository, address, phase) => {
+        const row = rows.get(`${address}/${phase}`) ?? null;
+        if (phase === "running" && row !== null) {
+          events.push("read running");
+          if (controls.loseRunningReadback) {
+            return Promise.resolve(portOk(null));
+          }
+        }
+        return Promise.resolve(portOk(row));
+      },
+      append: async (row) => {
+        if (row.phase === "ready") {
+          readyWrites.push(row);
+          if (controls.failReadyWrites > 0) {
+            controls.failReadyWrites--;
+            if (controls.expireOnReadyFailure) {
+              controls.now = now + 120_000;
+            }
+            return portError("unavailable", "fixture declined ready write");
+          }
+        }
+        const address = `${await issueCandidateKey(row.binding)}/${row.phase}`;
+        if (rows.has(address)) return portOk("duplicate");
+        rows.set(address, row);
+        events.push(`save ${row.phase}`);
+        return portOk("applied");
+      },
+    },
+    snapshot: { capture: () => Promise.resolve(portOk(snapshot)) },
+    reviewer: makeReviewer(session),
+    restoreCandidate: ({ base, head }) => {
+      assert.deepEqual({ base, head }, {
+        base: binding.base,
+        head: binding.head,
+      });
+      events.push("restore");
+      return Promise.resolve(portOk(undefined));
+    },
+    custody: {
+      registerCandidateReview: () => {
+        events.push("register");
+        return Promise.resolve();
+      },
+      armCandidateReview: () => {
+        assert.equal(session.turnStarts(), 0);
+        events.push("arm");
+        return Promise.resolve();
+      },
+      settledCandidateReview: () => {
+        assert.equal(session.closed, 1);
+        events.push("settled");
+        if (controls.loseSettlementAck) {
+          return Promise.reject(new Error("fixture lost settlement ack"));
+        }
+        return Promise.resolve();
+      },
+    },
+  });
+  const input = {
+    record,
+    intent,
+    task,
+    latestStartAt: now + 60_000,
+    settleBy: now + 120_000,
+  };
+  return { service, input, session, rows, events, controls, readyWrites };
+}
+
+Deno.test("issue candidate native review starts after durable readback and reuses only its exact tree", async () => {
+  const fixture = await issueCandidateReviewFixture();
+  const { service, input, session, rows, events, controls } = fixture;
+  const reviewed = await service.run(input);
+  if (!reviewed.ok) throw new Error(reviewed.error.detail);
+  assert.deepEqual(events, [
+    "restore",
+    "register",
+    "save running",
+    "read running",
+    "arm",
+    "save ready",
+    "settled",
+  ]);
+  assert.equal(
+    reviewed.value.execution.actual.nativeReview?.enteredItemId,
+    "entered-1",
+  );
+  assert.equal(
+    reviewed.value.execution.actual.nativeReview?.exitedItemId,
+    "review-result",
+  );
+  assert.equal(reviewed.value.execution.invocationId, input.intent.requestId);
+  assert.equal(
+    reviewed.value.result.taskAcceptance?.taskDigest,
+    input.task.digest,
+  );
+  assert.deepEqual(await service.run(input), reviewed);
+  assert.equal(session.turnStarts(), 1);
+  const binding = { ...input.intent.binding, tree: SHA1 };
+  const key = await issueCandidateKey(binding);
+  const intent: IssueCandidateIntentV1 = {
+    ...input.intent,
+    binding,
+    requestId: `issue-review:${key}`,
+  };
+  rows.set(`${key}/intent`, intent);
+  const record = markCandidateReviewAttempt(
+    input.record,
+    { key, round: 1 },
+    T0 + 2_000,
+  );
+  controls.record = record;
+  const changed = await service.run({ ...input, record, intent });
+  assert.ok(!changed.ok && changed.error.kind === "conflict");
+  assert.equal(session.turnStarts(), 1);
+});
+
+Deno.test("issue candidate native review can requalify a held head after its branch push", async () => {
+  const { service, input, session } = await issueCandidateReviewFixture(
+    true,
+    77,
+  );
+  assert.equal((await service.run(input)).ok, true);
+  assert.equal(session.turnStarts(), 1);
+});
+
+Deno.test("issue candidate native review holds an exact PR that merged during preparation", async () => {
+  const { service, input, session, controls, events } =
+    await issueCandidateReviewFixture(true, 77);
+  controls.mergePullBeforeStart = true;
+  const refused = await service.run(input);
+  assert.ok(!refused.ok && refused.error.kind === "conflict");
+  assert.equal(session.turnStarts(), 0);
+  assert.deepEqual(events, ["restore", "register"]);
+});
+
+Deno.test("issue candidate native review retains the exact verdict if its broker acknowledgment is lost", async () => {
+  const { service, input, session, controls } =
+    await issueCandidateReviewFixture();
+  controls.loseSettlementAck = true;
+  const reviewed = await service.run(input);
+  assert.equal(reviewed.ok, true);
+  assert.deepEqual(await service.run(input), reviewed);
+  assert.equal(session.turnStarts(), 1);
+});
+
+Deno.test("issue candidate native review retries the same result when the first ready write is declined", async () => {
+  const { service, input, session, controls, readyWrites } =
+    await issueCandidateReviewFixture();
+  controls.failReadyWrites = 1;
+  const reviewed = await service.run(input);
+  if (!reviewed.ok) throw new Error(reviewed.error.detail);
+  assert.deepEqual(readyWrites, [reviewed.value, reviewed.value]);
+  assert.equal(reviewed.value.reservationId, input.intent.reservationId);
+  assert.equal(session.turnStarts(), 1);
+});
+
+Deno.test("issue candidate native review recovers only retained result bytes after an exhausted write deadline", async () => {
+  const { service, input, session, controls, rows, readyWrites } =
+    await issueCandidateReviewFixture();
+  controls.failReadyWrites = 1;
+  controls.expireOnReadyFailure = true;
+  const unavailable = await service.run(input);
+  assert.ok(!unavailable.ok);
+  const running = [...rows.values()].find((row) => row.phase === "running");
+  assert.ok(running !== undefined);
+  const recovered = await service.recover({
+    running,
+    deadline: input.settleBy + 60_000,
+  });
+  assert.ok(recovered.ok && recovered.value !== null);
+  assert.deepEqual(readyWrites, [recovered.value, recovered.value]);
+  assert.deepEqual(await service.run(input), recovered);
+  assert.equal(session.turnStarts(), 1);
+});
+
+Deno.test("issue candidate native review does not arm or restart without running readback", async () => {
+  const { service, input, session, events, controls } =
+    await issueCandidateReviewFixture();
+  controls.loseRunningReadback = true;
+  const denied = await service.run(input);
+  assert.ok(!denied.ok);
+  assert.deepEqual(events, [
+    "restore",
+    "register",
+    "save running",
+    "read running",
+  ]);
+  controls.loseRunningReadback = false;
+  const resumed = await service.run(input);
+  assert.ok(!resumed.ok);
+  assert.equal(session.turnStarts(), 0);
+});
 
 async function expectedBinding(input: ReviewAgentJobHeadInput) {
   return {

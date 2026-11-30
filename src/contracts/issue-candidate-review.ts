@@ -275,6 +275,10 @@ export interface IssueCandidateReviewStoreV1 {
 }
 
 export interface IssueCandidateReviewPortV1 {
+  /** Persist a terminal result retained by the original owner; never starts a review. */
+  recover?(
+    input: { running: IssueCandidateRunningV1; deadline: number },
+  ): Promise<PortResultV1<IssueCandidateReadyV1 | null>>;
   run(input: {
     record: WorkRecordV1;
     intent: IssueCandidateIntentV1;
@@ -288,6 +292,7 @@ export interface IssueCandidateReviewPortV1 {
       ready: IssueCandidateReadyV1;
       task: ReviewTaskStatementV1;
       operationKey: string;
+      deadline?: number;
     },
   ): Promise<PortResultV1<{ reviewId: number; receipt: ReviewReceiptV1 }>>;
   restore(record: WorkRecordV1): Promise<PortResultV1<void>>;
