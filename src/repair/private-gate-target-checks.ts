@@ -8,6 +8,11 @@ import type {
 } from "../contracts/private-gate.ts";
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import { ACTIONS_APP_SLUG } from "../github/never-started-job.ts";
+import {
+  latestChecksByName,
+  type RequiredChecksState,
+  requiredChecksState,
+} from "../github/port-merge-policy.ts";
 import { trustedCheckName } from "./ci-correction-policy.ts";
 import { isGreenConclusion, latestChecks } from "./ci-rejection.ts";
 import { selectMergeGateChecksV1 } from "./merge-gate-checks.ts";
@@ -93,6 +98,27 @@ export function privateGateTargetCheckState(
     };
   }
   return { kind: "ready" };
+}
+
+/** Apply configured requirements after the merge executor verifies the receipt. */
+export function privateGateRequiredChecksState(
+  names: string[],
+  checks: GitHubCheckV1[],
+): RequiredChecksState {
+  if (names.length === 0) return "pass";
+  const latest = latestChecksByName(checks);
+  const required = names.filter((name) => {
+    const check = latest.get(name);
+    if (
+      check === undefined || check.status !== "completed" ||
+      check.conclusion === null || isGreenConclusion(check.conclusion)
+    ) return true;
+    const neverStarted = check.neverStarted === true &&
+      check.conclusion === "failure" && check.app === ACTIONS_APP_SLUG &&
+      check.origin?.kind === "check_run" && check.backup === undefined;
+    return !neverStarted && !supersededBySuccessfulAttempt(check, checks);
+  });
+  return requiredChecksState(required, checks);
 }
 
 /** The trusted journal must return evidence for precisely the subject supplied. */

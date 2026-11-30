@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { BRANCH, ciFirstRig, taskRecord } from "./ci-first-rig.ts";
+import { privateGateMergeIntentKey } from "../../src/repair/keys.ts";
 import type {
+  PrivateGateBindingV1,
+  PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
   PrivateGateReceiptV1,
   PrivateGateSubjectV1,
@@ -124,12 +128,15 @@ function commitRead(
 
 function nativePort(options: {
   tip?: typeof SHA1;
+  headTree?: typeof SHA1;
   landedTree?: typeof SHA1;
   liveRuns?: unknown[];
   liveStatuses?: unknown[];
   editedIssueBody?: string;
   optedOutIssue?: boolean;
-  requiredCheck?: boolean;
+  requiredChecks?: string[];
+  omitGate?: boolean;
+  gateDecision?(subject: PrivateGateSubjectV1): PrivateGateDecisionV1;
   actionsJobs?: Record<number, unknown>;
 } = {}) {
   const latest = options.liveRuns ?? [];
@@ -143,17 +150,23 @@ function nativePort(options: {
     reviewsRead([completion.review]),
     commentsRead([]),
     ...rulesRead(
-      options.requiredCheck
+      options.requiredChecks !== undefined
         ? [statusChecksRuleWire({
           parameters: {
-            required_status_checks: [{ context: "validate" }],
+            required_status_checks: options.requiredChecks.map((context) => ({
+              context,
+            })),
             strict_required_status_checks_policy: false,
           },
         })]
         : [],
-      options.requiredCheck ? [rulesetWire()] : [],
+      options.requiredChecks !== undefined ? [rulesetWire()] : [],
     ),
-    ...checksRead(options.requiredCheck ? latest : [], false, []),
+    ...checksRead(
+      options.requiredChecks !== undefined ? latest : [],
+      false,
+      [],
+    ),
     ...checksRead(latest, true, options.liveStatuses ?? []).map((entry) =>
       entry.urlPart.includes("/check-runs?")
         ? {
@@ -191,7 +204,7 @@ function nativePort(options: {
       repeat: true,
     },
     baseTipRead(options.tip ?? SHA2),
-    commitRead(SHA1, SHA4, [SHA2]),
+    commitRead(SHA1, options.headTree ?? SHA4, [SHA2]),
     commitRead(SHA3, options.landedTree ?? SHA4, [SHA2, SHA1]),
     httpRespond("PUT", MERGE, 200, mergeResponseWire(SHA3)),
   ].map((entry) => ({
@@ -212,10 +225,15 @@ function nativePort(options: {
     evaluate(subject, mode) {
       assert.equal(mode, "verify");
       calls.push(subject);
-      return Promise.resolve({ kind: "passed", receipt: gateReceipt(subject) });
+      return Promise.resolve(
+        options.gateDecision?.(subject) ?? {
+          kind: "passed",
+          receipt: gateReceipt(subject),
+        },
+      );
     },
   };
-  Object.assign(port, { privateGate: gate });
+  if (!options.omitGate) Object.assign(port, { privateGate: gate });
   return { port, transport, calls };
 }
 
@@ -309,7 +327,7 @@ Deno.test("enrolled required contexts substitute only never-started jobs and gen
   ) {
     await t.step(name, async () => {
       const { port, transport } = nativePort({
-        requiredCheck: true,
+        requiredChecks: ["validate"],
         liveRuns: [...runs],
         actionsJobs: jobs,
         liveStatuses: [
@@ -326,6 +344,203 @@ Deno.test("enrolled required contexts substitute only never-started jobs and gen
       if (expected === "merged") assert.equal(output.value.outcome, "merged");
       else assert.equal(blockedReason(output), expected);
       assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
+
+Deno.test("a verified private gate cannot waive an unrelated required context", async (t) => {
+  for (
+    const [name, liveStatuses, expected] of [
+      ["missing", [], "checks_pending"],
+      [
+        "pending",
+        [commitStatusWire({ context: "security", state: "pending" })],
+        "checks_pending",
+      ],
+      [
+        "red",
+        [commitStatusWire({ context: "security", state: "failure" })],
+        "checks_failed",
+      ],
+      [
+        "green",
+        [commitStatusWire({ context: "security", state: "success" })],
+        "merged",
+      ],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport, calls } = nativePort({
+        requiredChecks: ["validate", "security"],
+        liveRuns: [actionsCheck(501)],
+        actionsJobs: { 501: actionsJob(501, { runner_id: 0, steps: [] }) },
+        liveStatuses: [...liveStatuses],
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      assert.equal(calls.length, 1);
+      if (expected === "merged") {
+        assert.ok(result.ok && result.value.outcome === "merged");
+      } else {
+        assert.equal(blockedReason(result), expected);
+      }
+      assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
+
+Deno.test("the repair merge port still enforces target CI when runtime gate wiring is dropped", async (t) => {
+  for (
+    const [name, hint] of [["ordinary", undefined], [
+      "caller proof hint",
+      proof,
+    ]] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport, calls } = nativePort({
+        omitGate: true,
+        requiredChecks: ["validate"],
+        liveRuns: [actionsCheck(501)],
+        actionsJobs: { 501: actionsJob(501, { runner_id: 0, steps: [] }) },
+      });
+      assert.equal(port.privateGate, undefined);
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        hint,
+      );
+      assert.equal(blockedReason(result), "checks_failed");
+      assert.equal(putCount(transport), 0);
+      assert.deepEqual(calls, []);
+    });
+  }
+});
+
+Deno.test("the repair entrypoint holds a never-started head with runtime gate wiring dropped", async () => {
+  const { rig, writes } = await ciFirstRig("private-gate-repair-unbound", {
+    checks: {},
+    nextStep: "delivery",
+    reviewed: true,
+    reviewRounds: 1,
+  });
+  try {
+    const checkRun = actionsCheck(501, { head_sha: SHA3 });
+    const job = actionsJob(501, { head_sha: SHA3, runner_id: 0, steps: [] });
+    const { port, transport } = makePort({
+      script: [
+        ...checksRead([checkRun], true).map((entry) => ({
+          ...entry,
+          urlPart: entry.urlPart.replace(SHA1, SHA3),
+        })),
+        { ...httpRespond("GET", "/actions/jobs/501", 200, job), repeat: true },
+      ],
+    });
+    assert.equal(port.privateGate, undefined);
+    assert.equal("privateGate" in rig.github, false);
+    rig.github.readChecks = port.readChecks.bind(port);
+    let mergeAttempts = 0;
+    rig.github.mergePullRequest = (...args) => {
+      mergeAttempts++;
+      return port.mergePullRequest(...args);
+    };
+    const checkHold = async () => {
+      await rig.entry();
+      assert.equal(taskRecord(await rig.snapshot()).wait?.reason, "ci_pending");
+      assert.equal(mergeAttempts, 0);
+      assert.equal(putCount(transport), 0);
+    };
+    await checkHold();
+    assert.ok(
+      writes.length > 0 &&
+        writes.every((state) => taskRecord(state).intent === null),
+    );
+    assert.ok(
+      transport.requests.some(({ url }) => url.endsWith("/actions/jobs/501")),
+    );
+    const current = await rig.store.readRepair();
+    assert.ok(current.ok && current.value.status === "found");
+    const { head, snapshot } = current.value;
+    const review = snapshot.reviews[0];
+    const intentKey = privateGateMergeIntentKey(7, SHA3, proof.reference);
+    const armed = await rig.store.writeRepair({
+      ...snapshot,
+      sequence: snapshot.sequence + 1,
+      stateHead: head,
+      work: [{
+        ...taskRecord(snapshot),
+        wait: null,
+        intent: {
+          kind: "merge",
+          key: intentKey,
+          startedAt: rig.clock.now(),
+          branch: BRANCH,
+          pr: 7,
+          expectedHead: SHA3,
+          observedBase: SHA1,
+          requestId: review.requestId,
+          resultId: review.resultId,
+        },
+      }],
+    }, head);
+    assert.ok(armed.ok && armed.value.status === "applied");
+    await checkHold();
+  } finally {
+    await rig.ctx.cleanup();
+  }
+});
+
+Deno.test("native never-started jobs require a verified receipt for the exact base, head and tree at the merge write", async (t) => {
+  const bindings: Record<string, Partial<PrivateGateBindingV1> | null> = {
+    "no verified receipt": null,
+    "wrong receipt base": { base: SHA5 },
+    "wrong receipt head": { head: SHA5 },
+    "wrong receipt tree": { tree: SHA5 },
+    "wrong current candidate tree": {},
+    "exact receipt": {},
+  };
+  for (const [name, binding] of Object.entries(bindings)) {
+    await t.step(name, async () => {
+      const { port, transport, calls } = nativePort({
+        headTree: name === "wrong current candidate tree" ? SHA5 : SHA4,
+        requiredChecks: ["validate"],
+        liveRuns: [actionsCheck(501)],
+        actionsJobs: { 501: actionsJob(501, { runner_id: 0, steps: [] }) },
+        gateDecision(subject) {
+          if (binding === null) {
+            return { kind: "waiting", reason: "unavailable" };
+          }
+          const receipt = gateReceipt(subject);
+          return {
+            kind: "passed",
+            receipt: {
+              ...receipt,
+              request: {
+                ...receipt.request,
+                binding: { ...receipt.request.binding, ...binding },
+              },
+            },
+          };
+        },
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      assert.equal(calls.length, 1);
+      if (name === "exact receipt") {
+        assert.ok(result.ok && result.value.outcome === "merged");
+        assert.equal(putCount(transport), 1);
+      } else {
+        assert.equal(blockedReason(result), "checks_pending");
+        assert.equal(putCount(transport), 0);
+      }
     });
   }
 });

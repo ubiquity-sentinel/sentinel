@@ -16,6 +16,12 @@ A failed candidate requires attribution on the base tree before a correction can
 
 The controller checks current admission immediately before it creates the staging ref and again before dispatch. GitHub performs target reads and gate repository writes in separate requests. A task edit, closed pull request or moved ref after the final check can cost one run on the old inputs. Its receipt remains bound to the original task, base, head and tested tree, so the changed subject requires its own authorization.
 
+### Private gate authority at the merge
+
+The owner-landing policy covers `ops/private-gate-minutes.ts` because its total feeds paid-work admission. `ops/hosted-autonomy-main.ts` attaches the maintenance port and `src/host/hosted-runtime-child.ts` forwards enrollment to repair. Both remain ordinary wiring because the protected executors own the CI decision. If either omits the gate port, the existing ordinary lane applies all its native CI requirements. A caller-supplied receipt reference cannot change that lane.
+
+Protected merge code verifies the enrolled receipt against the reviewed task, base, head, exact tree and saved request key, run ID and attempt. Only then can a verified never-started native Actions job satisfy an otherwise blocking configured context. Missing, pending or failed unrelated contexts still hold the merge. A failed Actions job that ran still requires successful execution of a later attempt of that same job. The native executor rechecks the live pull request, issue and base tip before the expected-head merge. Maintenance can persist a handoff to this executor after verification. Retirement of an enrolled train can verify and book a previously applied landing and stops before any new merge.
+
 ### Rollback floor for private gate enrollment
 
 The first healthy installed revision on which a target is enrolled is the rollback floor for the entire deployment while any enrolled row is in flight. Record the launcher, runtime and healthy proof before enrollment. Automatic rollback restores the recorded healthy predecessor. Enrollment starts only after the enrolling revision is healthy, so a later failed install rolls back to that revision or a healthy successor.

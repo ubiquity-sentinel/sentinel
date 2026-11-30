@@ -485,12 +485,13 @@ class RepositoryTrain extends TrainRun {
   async retireForPrivateGate(): Promise<Outcome> {
     const train = this.ledger.train;
     if (train === null) return "done";
-    // A pending merge may already have landed. Reuse its verification and
-    // booking before the member gate refuses any new merge for this target.
+    const retire = () => this.end("dissolved:private_gate_enrolled");
+    // Reconcile an already applied intent, then stop at the existing
+    // pre-merge checkpoint even if a later member read loses the binding.
     if (train.phase === "merging" && train.pendingMerge !== null) {
-      return await mergeTrain(this);
+      return await mergeTrain(this, retire);
     }
-    return await this.end("dissolved:private_gate_enrolled");
+    return await retire();
   }
 }
 

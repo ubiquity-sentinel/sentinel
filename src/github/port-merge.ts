@@ -63,6 +63,10 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       return portError("invalid", "merge request is malformed");
     }
     const merge = parsed.value;
+    // Select the lane once for this operation. A caller's proof cannot supply
+    // the gate port or change an ordinary merge.
+    const privateGate = this.privateGate;
+    const gateProof = privateGate === undefined ? undefined : privateGateProof;
     const queueInput = {
       operation: "merge" as const,
       pullRequest: merge.pullRequestNumber,
@@ -98,7 +102,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
       );
     };
     if (
-      this.privateGate === undefined && this.selfMergeEnabled &&
+      privateGate === undefined && this.selfMergeEnabled &&
       execution?.proof !== null &&
       execution?.proof !== undefined
     ) return native();
@@ -123,7 +127,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         merge,
         pull.value.mergeSha!,
         true,
-        privateGateProof?.tree,
+        gateProof?.tree,
       );
     }
     if (pull.value.state === "closed") {
@@ -135,7 +139,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     if (pull.value.base !== merge.expectedBase) {
       return blocked("base_mismatch", pull.value.head);
     }
-    if (this.privateGate !== undefined && privateGateProof === undefined) {
+    if (privateGate !== undefined && gateProof === undefined) {
       return blocked("checks_pending", pull.value.head);
     }
     // Never merge human-owned/unassigned target work.
@@ -187,7 +191,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     const protections: GitHubEffectiveProtectionsV1 = protectionsRead.ok
       ? protectionsRead.value
       : noEffectiveProtections(pull.value.baseRef);
-    const conditionalSelf = this.privateGate === undefined &&
+    const conditionalSelf = privateGate === undefined &&
       this.selfMergeEnabled &&
       execution !== undefined;
     // 5. The checks the target's own rules require must pass on the exact
@@ -199,7 +203,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     if (checks.value.head !== merge.expectedHead) {
       return blocked("checks_pending", pull.value.head);
     }
-    if (this.privateGate === undefined) {
+    if (privateGate === undefined) {
       const checkState = requiredChecksState(
         protections.requiredCheckNames,
         checks.value.checks,
@@ -319,7 +323,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
     // read only for a squash policy. The reviewed head is still the merge
     // input under the expected-head guard; only the resulting default-branch
     // commit shape differs.
-    const shape = this.privateGate !== undefined
+    const shape = privateGate !== undefined
       ? await this.client.readRepositoryMergeSettings().then((settings) =>
         !settings.ok
           ? settings
@@ -335,14 +339,16 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         closingIssue,
       );
     if (!shape.ok) return shape;
-    if (this.privateGate !== undefined) {
-      const refused = await verifyPrivateGateForNativeMerge(
+    let verifiedTree: GitSha | undefined;
+    if (privateGate !== undefined) {
+      const authorization = await verifyPrivateGateForNativeMerge(
         this.repository,
-        this.privateGate,
-        privateGateProof,
+        privateGate,
+        gateProof,
         merge,
         pull.value,
         semanticTask,
+        protections.requiredCheckNames,
         {
           checks: (head) =>
             this.client.readChecks(head, undefined, { includeAllRuns: true }),
@@ -351,7 +357,10 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
           issue: (number) => this.client.readIssue(number),
         },
       );
-      if (refused !== null) return blocked(refused, pull.value.head);
+      if (typeof authorization === "string") {
+        return blocked(authorization, pull.value.head);
+      }
+      verifiedTree = authorization.tree;
     }
     const tip = await this.client.readRef(`refs/heads/${pull.value.baseRef}`);
     if (!tip.ok) return tip;
@@ -371,7 +380,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         merge,
         merged.value.mergeSha,
         false,
-        privateGateProof?.tree,
+        verifiedTree,
       );
     }
     if (merged.value.status === "ambiguous") {
@@ -393,7 +402,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
           merge,
           check.value.mergeSha!,
           false,
-          privateGateProof?.tree,
+          verifiedTree,
         );
       }
       return portOk({ outcome: "ambiguous", head: null, mergeSha: null });
@@ -411,7 +420,7 @@ export abstract class GitHubPortMerge extends GitHubPortReview {
         merge,
         after.value.mergeSha!,
         true,
-        privateGateProof?.tree,
+        verifiedTree,
       );
     }
     if (after.value.state === "closed") {

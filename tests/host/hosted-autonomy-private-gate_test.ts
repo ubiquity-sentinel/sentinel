@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHostedSourceReads } from "../../ops/hosted-autonomy-source-reads.ts";
-import { issueWire } from "../github/helpers.ts";
+import { checkRunWire, checksPageWire, issueWire } from "../github/helpers.ts";
+import { createHostedAutonomyGitHub } from "../../ops/hosted-autonomy-github.ts";
 import { runHostedDeliveryPass } from "../../ops/hosted-autonomy-delivery-pass.ts";
 import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
 import {
@@ -279,6 +280,114 @@ Deno.test("launcher delivery keeps ordinary CI and performs no extra state write
     ]);
   } finally {
     await Deno.remove(rig.tmp, { recursive: true });
+  }
+});
+
+Deno.test("the launcher still enforces target CI when maintenance gate wiring is dropped", async (t) => {
+  for (const losesBinding of [false, true]) {
+    await t.step(
+      losesBinding ? "dropped during preflight" : "never bound",
+      async () => {
+        const fixture = await enrolledFixture("private-gate-launcher-unbound");
+        const { privateGate, privateGateChecks, ...ordinary } = fixture.surface;
+        assert.ok(privateGate && privateGateChecks);
+        fixture.fixtures.verify = () =>
+          Promise.resolve({ kind: "waiting", reason: "receipt unavailable" });
+        const github = createHostedAutonomyGitHub(
+          "fixture-token",
+          FOREIGN_REPO,
+          undefined,
+          INACTIVE_CI_MINUTES,
+        );
+        const original = globalThis.fetch;
+        const job = {
+          id: 501,
+          name: "validation",
+          head_sha: HEAD,
+          status: "completed",
+          conclusion: "failure",
+          runner_id: 0,
+          steps: [],
+        };
+        const checks: string[] = [];
+        const merges: string[] = [];
+        globalThis.fetch = (input, init) => {
+          const request = input instanceof Request
+            ? input
+            : new Request(input, init);
+          const url = new URL(request.url);
+          if (request.method === "PUT") {
+            merges.push(url.pathname);
+            return Promise.resolve(Response.json({ merged: true, sha: MERGE }));
+          }
+          if (url.pathname.endsWith(`/commits/${HEAD}/check-runs`)) {
+            checks.push(url.pathname);
+            return Promise.resolve(Response.json(checksPageWire([
+              checkRunWire({
+                id: job.id,
+                name: job.name,
+                head_sha: job.head_sha,
+                status: job.status,
+                conclusion: job.conclusion,
+                app: { slug: "github-actions" },
+              }),
+            ])));
+          }
+          if (url.pathname.endsWith(`/actions/jobs/${job.id}`)) {
+            return Promise.resolve(Response.json(job));
+          }
+          if (
+            url.pathname === `/repos/${FOREIGN_REPO.owner}/${FOREIGN_REPO.name}`
+          ) {
+            return Promise.resolve(Response.json({
+              allow_squash_merge: true,
+              allow_merge_commit: true,
+            }));
+          }
+          if (url.pathname.endsWith(`/pulls/${FOREIGN_PR}`)) {
+            return Promise.resolve(Response.json({
+              title: "A reviewed candidate",
+              body: `Resolves #${FOREIGN_TASK.issueNumber}`,
+              head: { sha: HEAD },
+            }));
+          }
+          return Promise.resolve(new Response(null, { status: 404 }));
+        };
+        try {
+          const surface = {
+            ...ordinary,
+            hasAllChecksGreen: github.hasAllChecksGreen,
+            merge: github.merge,
+          };
+          if (losesBinding) {
+            let bound = true;
+            Object.defineProperty(surface, "privateGate", {
+              get() {
+                if (!bound) return undefined;
+                bound = false;
+                return privateGate;
+              },
+            });
+            Object.assign(surface, { privateGateChecks });
+          }
+          const result = await runDelivery(fixture.rig, surface);
+          assert.deepEqual(merges, []);
+          const reason = losesBinding
+            ? "private_gate_wait:receipt unavailable"
+            : "checks_pending";
+          assert.ok(
+            result.actions.includes(`delivery:${FOREIGN_TARGET}:${reason}`),
+          );
+          assert.equal(checks.length, losesBinding ? 0 : 1);
+          assert.equal(fixture.calls.length, losesBinding ? 1 : 0);
+          assert.equal((await fixture.readWork()).intent, null);
+          assert.equal(fixture.rig.writes, 0);
+        } finally {
+          globalThis.fetch = original;
+          await fixture.cleanup();
+        }
+      },
+    );
   }
 });
 

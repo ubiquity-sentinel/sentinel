@@ -4,6 +4,7 @@ const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
   "ops/private-gate-minutes-finalize-host.ts",
   "ops/private-gate-minutes-finalize.ts",
   "ops/private-gate-minutes-main.ts",
+  "ops/private-gate-minutes.ts",
   "ops/private-gate-token.ts",
   "src/contracts/private-gate-enrollment.ts",
   "src/contracts/private-gate.ts",

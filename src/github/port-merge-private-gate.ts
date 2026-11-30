@@ -15,6 +15,7 @@ import {
 import type { RepositoryIdentityV1 } from "../contracts/shared.ts";
 import {
   evaluatePrivateGate,
+  privateGateRequiredChecksState,
   privateGateTargetCheckState,
 } from "../repair/private-gate-target-checks.ts";
 import type { PrivateGateMergeProofV1 } from "../contracts/private-gate.ts";
@@ -30,6 +31,7 @@ export async function verifyPrivateGateForNativeMerge(
   request: MergeRequestV1,
   pull: GitHubPullRequestV1,
   task: ReviewTaskStatementV1 | null | "unavailable",
+  requiredCheckNames: string[],
   reads: {
     checks(sha: GitSha): Promise<PortResultV1<GitHubChecksV1>>;
     tree(sha: GitSha): Promise<PortResultV1<GitSha | null>>;
@@ -37,7 +39,9 @@ export async function verifyPrivateGateForNativeMerge(
     issue(number: number): Promise<PortResultV1<GitHubIssueV1 | null>>;
   },
 ): Promise<
-  "checks_pending" | "checks_failed" | "review_required" | "conflict" | null
+  "checks_pending" | "checks_failed" | "review_required" | "conflict" | {
+    tree: GitSha;
+  }
 > {
   if (
     proof?.reference === undefined || task === null || task === "unavailable"
@@ -59,10 +63,11 @@ export async function verifyPrivateGateForNativeMerge(
     "verify",
     repository,
   );
-  if (
-    evaluated.kind !== "passed" ||
-    evaluated.receipt.request.binding.tree !== proof.tree
-  ) return evaluated.kind === "failed" ? "checks_failed" : "checks_pending";
+  if (evaluated.kind !== "passed") {
+    return evaluated.kind === "failed" ? "checks_failed" : "checks_pending";
+  }
+  const { tree } = evaluated.receipt.request.binding;
+  if (tree !== proof.tree) return "checks_pending";
   const authorization = proof.reference;
   if (
     evaluated.receipt.request.key !== authorization.requestKey ||
@@ -72,7 +77,7 @@ export async function verifyPrivateGateForNativeMerge(
   // The native merge has already proved base ancestry, so the exact target
   // merge tree must equal the current candidate commit's immutable tree.
   const expected = await reads.tree(request.expectedHead);
-  if (!expected.ok || expected.value !== proof.tree) return "checks_pending";
+  if (!expected.ok || expected.value !== tree) return "checks_pending";
   const checks = await reads.checks(request.expectedHead);
   if (!checks.ok || checks.value.head !== request.expectedHead) {
     return "checks_pending";
@@ -80,6 +85,13 @@ export async function verifyPrivateGateForNativeMerge(
   const state = privateGateTargetCheckState(repository, checks.value.checks);
   if (state.kind !== "ready") {
     return state.kind === "failed" ? "checks_failed" : "checks_pending";
+  }
+  const required = privateGateRequiredChecksState(
+    requiredCheckNames,
+    checks.value.checks,
+  );
+  if (required !== "pass") {
+    return required === "failed" ? "checks_failed" : "checks_pending";
   }
   const [freshPull, freshIssue] = await Promise.all([
     reads.pull(pull.number),
@@ -104,5 +116,5 @@ export async function verifyPrivateGateForNativeMerge(
         body: issue.body,
       }) !== task.digest
   ) return "review_required";
-  return null;
+  return { tree };
 }

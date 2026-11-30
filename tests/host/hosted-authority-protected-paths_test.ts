@@ -201,11 +201,23 @@ Deno.test("hosted authority: every private gate authority path requires owner la
     }
     assert.equal(neverMergedChange(SELF, [path]), true, path);
   }
+  for (
+    const path of [
+      "ops/hosted-autonomy-main.ts",
+      "src/host/hosted-runtime-child.ts",
+    ]
+  ) {
+    assert.equal(touchesProtected(selected.protectedPaths, path), false, path);
+    assert.deepEqual(ownerLandingTouch(selected, [path], SELF), {
+      kind: "none",
+    });
+  }
 });
 
 Deno.test("hosted authority: private gate authority edits require an owner merge in ordinary self-repair", async (t) => {
   for (
     const [path, selected] of [
+      ["ops/private-gate-minutes.ts", false],
       ["ops/private-gate-token.ts", false],
       ["src/contracts/private-gate-enrollment.ts", true],
       ["src/github/private-gate-comment.ts", false],

@@ -74,7 +74,6 @@ import type {
 import { OWNER_MERGE_REQUIRED } from "../src/repair/owner-landing.ts";
 import {
   ciSuccessRefusal,
-  protectedPathRefusal,
   sourceAdmissionRefusal,
   touchesTargetProtected,
 } from "./hosted-autonomy-pull-file-gates.ts";
@@ -426,97 +425,6 @@ export async function adoptableSpentMerge(
 ): Promise<boolean> {
   return pull.mergedBy === HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR &&
     await headIsGreen(surface, self, head);
-}
-
-/**
- * Every gate between the pull read and the external merge except the final
- * task re-read and opt-out, in order: the spent gates of a parked record; the
- * reviewed base (a moved base refuses `base_moved` unless the moved-base
- * rule is enabled, which it is not by default, and the spent Gateway record
- * passes it, which also runs the spent gates); the
- * foreign base ref; green required CI on the exact head; and, onto a moved
- * base, green complete CI on the tip itself (read once per repository per
- * pass through `tipGreen`). `spent` is true when the merge is made under the
- * spent rule, so the Gateway record is written with `advanceToDelivery`.
- */
-export async function preMergeGate(input: {
-  context: HostedAutonomyPassContextV1;
-  scope: HostedAutonomyScopeV1;
-  record: HostedAutonomyRecordV1;
-  receipt: ReviewReceiptV1;
-  pull: HostedAutonomyPullV1;
-  baseTip: string;
-  tipGreen: Map<string, boolean>;
-}): Promise<{ refusal: string | null; spent: boolean }> {
-  const { context, scope, record, receipt, pull, baseTip } = input;
-  // A protected-path change is merged only by its repository owner.
-  if (record.ownerLanding !== undefined) {
-    return { refusal: OWNER_MERGE_REQUIRED, spent: false };
-  }
-  const { head, base } = record.target;
-  const surface = scope.surface;
-  if (surface === null || head === null || base === null) {
-    return { refusal: "surface_unreadable", spent: false };
-  }
-  const self = isHostedSelf(record.repository);
-  const parked = parkedStep(record);
-  const moved = baseTip !== base;
-  const gateEnrolled = surface.privateGate !== undefined;
-  if (gateEnrolled && moved) {
-    return { refusal: "base_moved", spent: false };
-  }
-  if (parked || moved) {
-    if (
-      moved &&
-      (!(context.deps.spentMovedBaseMerge ??
-        HOSTED_AUTONOMY_SPENT_MOVED_BASE_MERGE) ||
-        !isGatewayVpsRepository(record.repository) ||
-        !spentDeliveryAdmissible(record, context.snapshot))
-    ) return { refusal: "base_moved", spent: false };
-    const refusal = await spentMergeRefusal(context, scope, record, receipt);
-    if (refusal !== null) return { refusal, spent: false };
-  }
-  if (moved) {
-    const refusal = await movedBaseRefusal(surface, pull, base, baseTip);
-    if (refusal !== null) return { refusal, spent: false };
-  }
-  // A foreign pull must target the exact branch its repository declares as
-  // the delivered base; a mismatched base ref is never merged.
-  if (!self && pull.baseRef !== scope.baseBranch) {
-    return { refusal: "base_mismatch", spent: false };
-  }
-  // Unenrolled delivery requires every expected native check. The private
-  // gate path independently verifies its receipt and any native failures.
-  if (!gateEnrolled && !await headIsGreen(surface, self, head, base)) {
-    return { refusal: "checks_pending", spent: false };
-  }
-  if (moved) {
-    // The tip the merge lands on must itself be complete and green, so a red
-    // development is attributable to the last merge and every merge is gated
-    // on the tip it actually lands on (the pass drops its cached tip at each
-    // merge call, so a later candidate re-reads this CI).
-    let green = input.tipGreen.get(scope.key);
-    if (green === undefined) {
-      green = await headIsGreen(surface, false, baseTip);
-      input.tipGreen.set(scope.key, green);
-    }
-    if (!green) return { refusal: "base_ci_pending", spent: false };
-  }
-  // Last, so only a head about to merge pays for these reads: the source
-  // issue's author (2026-11-17 admission), then the file listing; a head
-  // that changes a CI-executable path also needs its CI rule.
-  const admission = await sourceAdmissionRefusal(surface, record);
-  if (admission !== null) return { refusal: admission, spent: false };
-  const protectedRefusal = await protectedPathRefusal(
-    surface,
-    record.repository,
-    pull.number,
-    { head, base, baseBranch: scope.baseBranch },
-  );
-  if (protectedRefusal !== null) {
-    return { refusal: protectedRefusal, spent: false };
-  }
-  return { refusal: null, spent: parked || moved };
 }
 
 /**
