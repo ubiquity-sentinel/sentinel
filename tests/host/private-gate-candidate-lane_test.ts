@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { portOk } from "../../src/contracts/ports.ts";
 import {
+  PRIVATE_GATE_CANDIDATE_ABSENT,
   type PrivateGateEnrollmentV1,
   type PrivateGateExecutionBindingV1,
   type PrivateGateGitV1,
@@ -12,7 +13,10 @@ import {
   type PrivateGateRunV1,
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
+import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
+import { validatePrivateGateSubjectV1 } from "../../src/host/private-gate-host.ts";
+import { ADMITTED_ISSUE_OWNER } from "../../src/repair/issue-admission.ts";
 import { recordPrivateGateLanding } from "../../src/state/private-gate-landing.ts";
 import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
 import { DenoGitRunner } from "../../src/state/state-git.ts";
@@ -24,7 +28,11 @@ import {
   testGitEnv,
 } from "../state/helpers.ts";
 
-async function exerciseCandidateLane(mode: "compete" | "drain") {
+type AdmissionCase = "readiness" | "claim" | "stage" | "dispatch";
+
+async function exerciseCandidateLane(
+  mode: "compete" | "drain" | AdmissionCase,
+) {
   const root = await Deno.makeTempDir({ prefix: "gate-owner-fixture-" });
   try {
     const repo = await makeRemoteCtx(root, testGitEnv(root));
@@ -53,6 +61,81 @@ async function exerciseCandidateLane(mode: "compete" | "drain") {
       baseRef: "development",
       headRef: `repair/${number}`,
     });
+    const admissionTest = mode !== "compete" && mode !== "drain";
+    let linked = true;
+    let unlinkAtClaim = false;
+    const source = (number: number) => ({
+      issueNumber: number,
+      title: "Fixture issue",
+      body: "Repair fixture example",
+    });
+    const validate = (candidate: PrivateGateSubjectV1) => {
+      if (!admissionTest) return Promise.resolve(portOk(undefined));
+      const date = "2026-01-01T00:00:00Z";
+      const repo = {
+        id: enrollment.target.id,
+        full_name: enrollment.target.fullName,
+        private: true,
+      };
+      const branch = (ref: string, sha: string) => ({
+        ref: `refs/heads/${ref}`,
+        object: { type: "commit", sha },
+      });
+      const reads: Record<string, unknown> = {
+        [`/pulls/${candidate.pullNumber}`]: {
+          number: candidate.pullNumber,
+          title: "Fixture pull request",
+          body: linked || candidate.issueNumber !== 1
+            ? `Resolves #${candidate.issueNumber}`
+            : "Missing issue link",
+          state: "open",
+          draft: false,
+          user: { login: "ubiquity-sentinel[bot]", id: 319834869 },
+          base: { ref: candidate.baseRef, sha: candidate.base, repo },
+          head: { ref: candidate.headRef, sha: candidate.head, repo },
+          created_at: date,
+          updated_at: date,
+          merged_at: null,
+          merge_commit_sha: null,
+        },
+        [`/issues/${candidate.issueNumber}`]: {
+          ...source(candidate.issueNumber),
+          number: candidate.issueNumber,
+          state: "open",
+          user: ADMITTED_ISSUE_OWNER,
+          labels: [],
+          created_at: date,
+          updated_at: date,
+          closed_at: null,
+        },
+        [`/git/ref/heads/${candidate.baseRef}`]: branch(
+          candidate.baseRef,
+          candidate.base,
+        ),
+        [`/git/ref/heads/${candidate.headRef}`]: branch(
+          candidate.headRef,
+          candidate.head,
+        ),
+      };
+      return validatePrivateGateSubjectV1(
+        enrollment.target,
+        candidate,
+        (path) => Promise.resolve(reads[path]),
+      );
+    };
+    const unlinkOwner = async (
+      request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+    ) => {
+      if (
+        request.binding.kind === "base" || request.binding.issueNumber !== 1
+      ) return;
+      const held = await store().readCandidate(
+        enrollment.target.id,
+        request.binding.baseRef,
+      );
+      assert(held.ok && held.value.value?.request.key === request.key);
+      linked = false;
+    };
     const staged = new Set<string>();
     const runs = new Map<string, PrivateGateRunV1>();
     const posts: PrivateGateRequestV1<PrivateGateExecutionBindingV1>[] = [];
@@ -88,6 +171,7 @@ async function exerciseCandidateLane(mode: "compete" | "drain") {
         });
       },
       stage: async (_, plan, guard) => {
+        if (mode === "stage") await unlinkOwner(plan.request);
         const ready = await guard();
         if (ready.ok) staged.add(plan.request.ref);
         return ready;
@@ -107,8 +191,9 @@ async function exerciseCandidateLane(mode: "compete" | "drain") {
         return Promise.resolve(portOk(run));
       },
       dispatch: async (request, guard) => {
+        if (mode === "dispatch") await unlinkOwner(request);
         const ready = await guard();
-        if (!ready.ok) return ready;
+        if (!ready.ok) return { ...ready, notSent: true };
         posts.push(request);
         const id = posts.length + 40;
         runs.set(request.ref, { id, runNumber: id, attempt: 1 });
@@ -143,16 +228,77 @@ async function exerciseCandidateLane(mode: "compete" | "drain") {
       recoverComment: () => Promise.resolve(portOk(null)),
       publishComment: () => Promise.resolve(portOk(91)),
     };
-    const pass = (id: string, row: PrivateGateEnrollmentV1 = enrollment) =>
-      createPrivateGateController({
+    const pass = (id: string, row: PrivateGateEnrollmentV1 = enrollment) => {
+      const journal = store();
+      const readCandidate = journal.readCandidate.bind(journal);
+      journal.readCandidate = async (...args) => {
+        const result = await readCandidate(...args);
+        if (unlinkAtClaim) {
+          unlinkAtClaim = false;
+          linked = false;
+        }
+        return result;
+      };
+      return createPrivateGateController({
         enrollment: row,
         git,
         remote,
-        store: store(),
+        store: journal,
         clock: { now: () => 10_000 },
         pass: { id, startedAt: 10_000 },
-        validate: () => Promise.resolve(portOk(undefined)),
+        validate,
       });
+    };
+
+    if (admissionTest) {
+      const repair = async (number: number) => ({
+        ...subject(number),
+        taskDigest: await reviewTaskStatementDigest(source(number)),
+      });
+      const owner = await repair(1);
+      const peer = await repair(2);
+      const plan = await git.prepare(enrollment, owner, 1);
+      assert(plan.ok);
+      const denial = {
+        kind: "waiting",
+        reason: "private gate pull moved or is no longer open",
+      };
+      if (mode === "readiness") {
+        linked = false;
+        assert.deepEqual(await pass("probe").evaluate(owner, "verify"), denial);
+      } else {
+        assert.deepEqual(await pass("probe").evaluate(owner, "verify"), {
+          kind: "waiting",
+          reason: PRIVATE_GATE_CANDIDATE_ABSENT,
+        });
+        if (mode === "claim") unlinkAtClaim = true;
+        assert.deepEqual(
+          await pass("refused").evaluate(owner, "advance"),
+          denial,
+        );
+        assert.equal(unlinkAtClaim, false);
+      }
+      const saved = await store().read(plan.value.request.key);
+      assert(saved.ok);
+      if (mode === "claim" || mode === "readiness") {
+        assert.equal(saved.value.value, null);
+      } else {
+        assert(saved.value.value?.candidateRetired);
+        assert.deepEqual(saved.value.value.sends, []);
+      }
+      assert.deepEqual(
+        await pass("read-released").candidateOwner(owner.baseRef),
+        portOk(null),
+      );
+      assert.equal(posts.length, 0);
+      await pass("valid-peer").evaluate(peer, "advance");
+      assert.equal(posts.length, 1);
+      assert.deepEqual(
+        await pass("read-peer").candidateOwner(peer.baseRef),
+        portOk(peer),
+      );
+      return;
+    }
 
     if (mode === "drain") {
       const draining = { ...enrollment, admission: "drain" as const };
@@ -304,3 +450,9 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
   exerciseCandidateLane("compete"));
 Deno.test("private gate drain settles passed and failed receipts and frees the landed lane", () =>
   exerciseCandidateLane("drain"));
+
+Deno.test("private gate refuses an unlinked PR at readiness or claim and releases a refused owner", async (t) => {
+  for (const phase of ["readiness", "claim", "stage", "dispatch"] as const) {
+    await t.step(phase, () => exerciseCandidateLane(phase));
+  }
+});

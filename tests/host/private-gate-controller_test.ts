@@ -743,7 +743,7 @@ Deno.test("private gate revalidates a closed pull, moved head/base and edited ta
   ) {
     await t.step(reason, async () => {
       const rig = new Fixture();
-      rig.driftOnValidation = { at: 3, reason };
+      rig.driftOnValidation = { at: 4, reason };
       const result = await rig.pass("drift").evaluate(SUBJECT, "advance");
       assert.deepEqual(result, { kind: "waiting", reason });
       assert.deepEqual(rig.state().sends, []);

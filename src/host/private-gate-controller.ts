@@ -317,7 +317,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     mode: Mode,
     firstPlan: PrivateGatePlanV1,
   ): Promise<GateDecision> {
-    const { store, pass, enrollment } = this.deps;
+    const { store, pass, enrollment, validate } = this.deps;
     const draining = enrollment.admission === "drain";
     const maySend = mode === "advance" && !draining;
     const closed: SavedRequest[] = [];
@@ -349,6 +349,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           );
         }
         if (draining) return waiting(PRIVATE_GATE_DRAINING);
+        if (mode === "verify" && request.binding.kind !== "base") {
+          const live = await validate(subject);
+          if (!live.ok) return waiting(live.error.detail);
+        }
         return waiting(
           mode === "settle" && closed.length > 0
             ? "private gate earlier generation finished without a verdict"
@@ -552,20 +556,39 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return waiting("private gate dispatch is settling");
     }
 
-    const current = await validate(subject);
-    if (!current.ok) return waiting(current.error.detail);
+    const refusal: { reason?: string } = {};
+    const checkAdmission = async () => {
+      const result = await validate(subject);
+      if (!result.ok) refusal.reason = result.error.detail;
+      return result;
+    };
+    const releaseRejected = async (reason: string) => {
+      if (value.request.binding.kind === "base") return waiting(reason);
+      const released = await this.candidates.retire(subject, value.request.key);
+      return waiting(released.ok ? reason : released.error.detail);
+    };
+    const current = await checkAdmission();
+    if (!current.ok) return await releaseRejected(current.error.detail);
     const ownership = await this.candidates.beforeStage(value.request);
     if (!ownership.ok) return waiting(ownership.error.detail);
     const staged = await git.stage(
       enrollment,
       plan,
-      () => validate(subject),
+      checkAdmission,
     );
-    if (!staged.ok) return waiting(staged.error.detail);
+    if (!staged.ok) {
+      return refusal.reason === undefined
+        ? waiting(staged.error.detail)
+        : await releaseRejected(refusal.reason);
+    }
 
     const at = clock.now();
     if (!isGateTime(at) || at < pass.startedAt || at < value.requestedAt) {
       return waiting("private gate clock precedes this request");
+    }
+    if (value.candidateRetired) {
+      const current = await checkAdmission();
+      if (!current.ok) return waiting(current.error.detail);
     }
     const intent = { passId: pass.id, at, runId: null };
     const { candidateRetired: _retired, ...active } = value;
@@ -609,7 +632,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           );
         }
       }
-      const fresh = await validate(subject);
+      const fresh = await checkAdmission();
       if (!fresh.ok) return fresh;
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
@@ -619,6 +642,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     if (!dispatched.ok && dispatched.notSent === true) {
       const reverted = await this.discardUnsent(admitted.value);
       if (!reverted.ok) return waiting(reverted.error.detail);
+      if (refusal.reason !== undefined) {
+        return await releaseRejected(refusal.reason);
+      }
       observed = reverted.value;
     }
     if (discovered.runs?.canonical != null) {
@@ -828,6 +854,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         this.observe.bind(this),
       );
       if (!prior.ok) return prior;
+      if (value.request.binding.kind !== "base") {
+        const live = await this.deps.validate(value.request.binding);
+        if (!live.ok) return live;
+      }
     }
     const written = await store.write(expectedRevision, value, claimCandidate);
     if (!written.ok) return written;

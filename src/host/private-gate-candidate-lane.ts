@@ -176,13 +176,18 @@ export function createPrivateGateCandidateLane(
       return retireRow(currentRevision, settled);
     },
 
-    async retire(subject: PrivateGateSubjectV1): Promise<PortResultV1<void>> {
+    async retire(
+      subject: PrivateGateSubjectV1,
+      rejectedRequestKey?: string,
+    ): Promise<PortResultV1<void>> {
       const owned = await read(subject.baseRef);
       if (!owned.ok) return owned;
       const { value, revision } = owned.value;
       const binding = value?.request.binding;
       if (
         binding === undefined || binding.kind === "base" ||
+        (rejectedRequestKey !== undefined &&
+          value?.request.key !== rejectedRequestKey) ||
         !sameGateValue(candidateSubject(binding), subject)
       ) return portOk(undefined);
       if (value === null || !isGitSha(revision)) {
@@ -190,6 +195,14 @@ export function createPrivateGateCandidateLane(
           "invalid",
           "private gate candidate revision is unavailable",
         );
+      }
+      // A confirmed pre-POST refusal can release an exact unsent owner
+      // from its journal. Older issued or ambiguous sends still need proof.
+      if (
+        rejectedRequestKey !== undefined && value.sends.length === 0 &&
+        value.canonical === null
+      ) {
+        return retireRow(revision, value);
       }
       const runs = await readPrivateGateRuns(remote, value);
       if (!runs.ok) return runs;
