@@ -47,7 +47,6 @@ const scenarios = [
 Deno.test("private gate drains using only authenticated run identities", async (t) => {
   for (
     const scenario of [
-      "contradicted listing",
       "direct read unavailable",
       "malformed direct read",
       "exact attempt unavailable",

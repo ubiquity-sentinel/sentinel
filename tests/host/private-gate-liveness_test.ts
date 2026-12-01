@@ -11,12 +11,16 @@ import { portOk } from "../../src/contracts/ports.ts";
 import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 import { ownerLandingTouch } from "../../src/repair/owner-landing.ts";
 import {
+  checkHistoricalGateSettlement,
   gateLivenessFixture,
   type RunPhase,
   type SavedState,
   TARGET,
 } from "../fixtures/private-gate-liveness.ts";
-import { withHostedGateTransportFixture } from "../fixtures/private-gate-liveness-transport.ts";
+import {
+  assertGateDispatchCleanup,
+  withHostedGateTransportFixture,
+} from "../fixtures/private-gate-liveness-transport.ts";
 import {
   check,
   ciFirstRig,
@@ -326,11 +330,7 @@ async function assertRecoveryBesideUnreadablePeer(peerFirst: boolean) {
   );
 }
 
-Deno.test("private gate sweep resumes an unread cursor and completes recovery before the next peer", async (t) => {
-  await t.step(
-    "cursor write expiry resumes its unread key first",
-    assertCursorWriteExpiry,
-  );
+Deno.test("private gate sweep completes eligible recovery beside an unreadable peer", async (t) => {
   await t.step(
     "eligible recovery precedes a later unreadable peer",
     () => assertRecoveryBesideUnreadablePeer(false),
@@ -501,11 +501,6 @@ async function assertBothRedWithoutBaseReceipt() {
   );
 }
 
-Deno.test(
-  "target and gate candidate red without a base receipt route ordinary correction in one pass",
-  assertBothRedWithoutBaseReceipt,
-);
-
 const mixedNativeCases = [
   { kind: "candidate", recovery: false },
   { kind: "candidate", recovery: true },
@@ -560,15 +555,6 @@ async function assertMixedNativeFailure(
     assert(!rig.github.calls.includes("merge"));
   });
 }
-
-Deno.test("executed target failure with a pending companion blocks private gate sends", async (t) => {
-  for (const mode of mixedNativeCases) {
-    await t.step(
-      mode.kind + (mode.recovery ? " recovery" : " first send"),
-      () => assertMixedNativeFailure(mode),
-    );
-  }
-});
 
 async function nativeRedStored(
   mode: Mode,
@@ -664,6 +650,39 @@ async function openStored(mode: Mode, kind: RequestKind) {
 }
 
 Deno.test("private gate passes release or visibly observe every saved request", async (t) => {
+  await t.step(
+    "a contradicted listing yields to authenticated reads and drains",
+    () => checkHistoricalGateSettlement("contradicted listing"),
+  );
+  await t.step(
+    "target and gate candidate red without a base receipt route ordinary correction in one pass",
+    assertBothRedWithoutBaseReceipt,
+  );
+  await t.step(
+    "executed target failure with a pending companion blocks private gate sends",
+    async (group) => {
+      for (const mode of mixedNativeCases) {
+        await group.step(
+          mode.kind + (mode.recovery ? " recovery" : " first send"),
+          () => assertMixedNativeFailure(mode),
+        );
+      }
+    },
+  );
+  await t.step(
+    "an applied but ambiguous intent is revoked without a gate POST",
+    () =>
+      withHostedGateTransportFixture(async (run) =>
+        assertGateDispatchCleanup(
+          await run("ambiguous-intent"),
+          "ambiguous-intent",
+        )
+      ),
+  );
+  await t.step(
+    "cursor write expiry resumes its unread key first",
+    assertCursorWriteExpiry,
+  );
   await t.step(
     "drain releases a candidate whose issued run is absent",
     () =>

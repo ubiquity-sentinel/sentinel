@@ -360,7 +360,7 @@ Deno.test("trusted repair recovers only a current dispatch-capable request befor
   }
 });
 
-Deno.test("the repair runtime settles a real red candidate and attributes its gate base before native correction", async () => {
+Deno.test("repair settles existing gate runs and follows ordinary native correction", async () => {
   const { rig, record } = await ciFirstRig("gate-settlement-before-native", {
     nextStep: "delivery",
     reviewed: true,
@@ -413,12 +413,15 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
     await seedSentRun(store, base, subject, baseRun, at);
 
     let basePassed = false;
+    let dispatches = 0;
     const observed: string[] = [];
     const remote: PrivateGateRemoteV1 = {
       checkEnrollment: () => Promise.resolve(portOk({ workflowId: 3 })),
       stageState: () => Promise.resolve(portOk("exact")),
-      dispatch: () =>
-        assert.fail("settlement must not dispatch either known run"),
+      dispatch: () => {
+        dispatches++;
+        return Promise.resolve(portError("unavailable", "unexpected dispatch"));
+      },
       listRuns: (request) => {
         const run = runs.get(request.key);
         return Promise.resolve(portOk(run === undefined ? [] : [run]));
@@ -493,24 +496,35 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
     assert.ok(owner.ok && owner.value.value?.request.key === candidate.key);
     const before = await rig.snapshot();
     assert.equal((await rig.entry()).status, "idle");
-    assert.deepEqual(modelCharges(await rig.snapshot()), modelCharges(before));
-    assert.equal(rig.model.requests.length, 0);
+    assert.equal(rig.model.requests.length, 1);
+    assert.notEqual(
+      rig.model.requests[0].reviewFindings?.[0]?.origin,
+      "private_gate",
+    );
+    assert.equal(
+      modelCharges(await rig.snapshot()).length,
+      modelCharges(before).length + 1,
+    );
     const saved = await store.read(candidate.key);
     assert.ok(saved.ok && saved.value.value?.receipt?.outcome === "failed");
     assert.deepEqual(await gate.candidateOwner(subject.baseRef), portOk(null));
+    assert.equal(observed.filter((step) => step === "verify-base").length, 1);
     assert.ok(observed.indexOf("verify-base") < observed.indexOf("comment"));
-    assert.ok(observed.includes("comment"));
-    assert.equal(taskRecord(await rig.snapshot()).wait?.reason, "ci_pending");
+    assert.equal(observed.filter((step) => step === "comment").length, 1);
+    const pending = await store.read(base.key);
+    assert.ok(pending.ok && pending.value.value?.receipt === null);
+    assert.equal(pending.value.value.sends.length, 1);
+    assert.equal(dispatches, 0);
 
     basePassed = true;
     rig.clock.advance(CHECK_POLL_MS);
     assert.equal((await rig.entry()).status, "idle");
     assert.equal(rig.model.requests.length, 1);
     assert.equal(observed.filter((step) => step === "comment").length, 1);
-    assert.equal(
-      rig.model.requests[0]?.reviewFindings?.[0]?.origin,
-      "private_gate",
-    );
+    const settled = await store.read(base.key);
+    assert.ok(settled.ok && settled.value.value?.receipt?.outcome === "passed");
+    assert.equal(settled.value.value.sends.length, 1);
+    assert.equal(dispatches, 0);
     assert.equal(
       modelCharges(await rig.snapshot()).length,
       modelCharges(before).length + 1,

@@ -34,12 +34,11 @@ const SCENARIOS = [
 
 Deno.test("host private gate clears unissued send intents in the active pass", async (t) => {
   await withHostedGateTransportFixture(async (run) => {
-    for (const fault of ["ambiguous-intent", "recovery-deadline"] as const) {
-      await t.step(
-        fault,
-        async () => assertGateDispatchCleanup(await run(fault), fault),
-      );
-    }
+    const fault = "recovery-deadline";
+    await t.step(
+      fault,
+      async () => assertGateDispatchCleanup(await run(fault), fault),
+    );
   });
 });
 
