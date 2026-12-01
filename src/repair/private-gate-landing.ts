@@ -1,6 +1,7 @@
 /** Settle the exact enrolled merge before consuming its durable intent. */
 import type { GitSha } from "../contracts/brands.ts";
 import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
+import type { PrivateGateDeliveryPortV1 } from "../contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { privateGateMergeIntentReference } from "./keys.ts";
 import { completeHumanMerge } from "./human-merge.ts";
@@ -19,6 +20,30 @@ export function privateGateLandingReference(record: WorkRecordV1) {
   return record.intent?.kind !== "merge" || pr === null || head === null
     ? null
     : privateGateMergeIntentReference(record.intent.key, pr, head);
+}
+
+/** Called only after an ordinary landing disposition has been saved. */
+export async function publishPrivateGateOrdinaryLandingComment(
+  gate: PrivateGateDeliveryPortV1 | undefined,
+  record: WorkRecordV1,
+  landedHead: GitSha,
+): Promise<void> {
+  const { pr, base, head } = record.target;
+  if (pr === null || base === null) return;
+  const reference = head === landedHead
+    ? privateGateLandingReference(record)
+    : null;
+  try {
+    await gate?.publishLandedComment?.({
+      workId: record.id,
+      pullNumber: pr,
+      head: landedHead,
+      base,
+      ...(reference === null ? {} : { reference }),
+    });
+  } catch {
+    // Comment availability does not change the ordinary landing disposition.
+  }
 }
 
 export async function settlePrivateGateLanding(
@@ -88,7 +113,7 @@ export async function settlePrivateGateLanding(
     }
     if (saved.value === "off_tip") {
       const now = deps.clock.now();
-      return await persistWork(
+      const blocked = await persistWork(
         deps,
         context,
         markBlocked(
@@ -103,6 +128,10 @@ export async function settlePrivateGateLanding(
           now,
         ),
       );
+      if (blocked.kind === "progress") {
+        await publishPrivateGateOrdinaryLandingComment(gate, record, pull.head);
+      }
+      return blocked;
     }
     return null;
   } catch {

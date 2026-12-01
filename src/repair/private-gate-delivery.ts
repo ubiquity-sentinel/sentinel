@@ -9,6 +9,7 @@ import type {
   PrivateGateMergeProofV1,
   PrivateGateMergeReceiptReferenceV1,
   PrivateGateReceiptV1,
+  PrivateGateSettlementInputV1,
   PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
 import {
@@ -49,7 +50,12 @@ import {
   checkExistingPrCustody,
   prepareExistingPrEffect,
 } from "./loop-existing-pr.ts";
-import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
+import {
+  configFor,
+  legacyDependenciesDone,
+  releaseRequestMatchesDelivery,
+  sameRepositoryIdentity,
+} from "./loop-records.ts";
 import { standingReviewAttempt } from "./loop-review-records.ts";
 import {
   mergeIntentKey,
@@ -62,15 +68,19 @@ import { persistWork } from "./loop-state.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
+  RepairCycleOutcomeV1,
   StepResultV1,
 } from "./loop-types.ts";
 import { capChars } from "./ci-evidence-sanitize.ts";
 import { MAX_CORRECTION_FINDING_CHARS } from "./review-feedback.ts";
 import { reviewAuthorizesMerge } from "./review-gate.ts";
-import { privateGateQueueAhead } from "./private-gate-delivery-queue.ts";
+import {
+  privateGateCandidateAhead,
+  type PrivateGateCandidateEligibility,
+  privateGateQueueAhead,
+} from "./private-gate-delivery-queue.ts";
 import {
   evaluatePrivateGate,
-  privateGateAllowsNativeAttribution,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
 import { clearIntent, markTerminalBlocked, setWait } from "./transitions.ts";
@@ -382,15 +392,13 @@ function targetJobEvidenceUnavailable(
   );
 }
 
-/** A request can be elected only after its exact live subject and gate are readable. */
-async function privateGateCandidateReady(
-  gate: PrivateGateDeliveryPortV1,
+async function readDispatchablePrivateGateSubject(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   peer: WorkRecordV1,
-): Promise<boolean> {
+): Promise<PrivateGateSubjectV1 | null> {
   const review = await currentMergeReviewReceipt(context.snapshot, peer);
-  if (review === null) return false;
+  if (review === null) return null;
   const live = await readPrivateGateSubject(deps, peer);
   if (
     live.kind !== "current" ||
@@ -400,76 +408,50 @@ async function privateGateCandidateReady(
       deps.github.reviewerIdentity,
       live.task,
     )
-  ) return false;
+  ) return null;
   if (
     await checkExistingPrCustody(deps, context, peer, "merge") !== null ||
     await headCiChange(deps, peer) !== "none"
-  ) return false;
+  ) return null;
   const checks = await deps.github.readChecks(live.subject.head, undefined, {
     includeAllRuns: true,
   });
   if (
     !checks.ok || checks.value.head !== live.subject.head ||
     targetJobEvidenceUnavailable(checks.value.checks) ||
-    privateGateTargetCheckState(peer.repository, checks.value.checks).kind ===
-      "failed"
-  ) return false;
+    privateGateTargetCheckState(peer.repository, checks.value.checks)
+      .blocksDispatch
+  ) return null;
+  return live.subject;
+}
+
+/** A request can be elected only after its exact live subject and gate are readable. */
+async function privateGateCandidateEligibility(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  peer: WorkRecordV1,
+): Promise<PrivateGateCandidateEligibility | null> {
+  const subject = await readDispatchablePrivateGateSubject(deps, context, peer);
+  if (subject === null) return null;
   const decision = await evaluatePrivateGate(
     gate,
-    live.subject,
+    subject,
     "verify",
     peer.repository,
   );
   if (decision.kind === "passed") {
-    return verifiedPrivateGatePeer(gate, deps, context, peer);
+    return await verifiedPrivateGatePeer(gate, deps, context, peer)
+      ? "delivery"
+      : null;
   }
   return decision.kind === "waiting" &&
-    decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT;
+      decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT
+    ? "request"
+    : null;
 }
 
-/** Corroborate a superseded binding when its work record still names it. */
-async function privateGateCandidateMoved(
-  deps: RepairCycleDepsV1,
-  owner: PrivateGateSubjectV1,
-): Promise<boolean> {
-  const read = await deps.github.readPullRequest(owner.pullNumber);
-  const pull = read.ok ? read.value : null;
-  if (
-    pull === null || pull.number !== owner.pullNumber ||
-    pull.headRef !== owner.headRef ||
-    (deps.github.publicationIdentity !== undefined &&
-      pull.author !== deps.github.publicationIdentity)
-  ) return false;
-  if (pull.state !== "open" && pull.head === owner.head) return true;
-  const published = await deps.github.readRef(`refs/heads/${owner.headRef}`);
-  if (!published.ok || published.value?.sha !== pull.head) return false;
-  if (
-    pull.state !== "open" || pull.head !== owner.head ||
-    pull.baseRef !== owner.baseRef
-  ) {
-    return true;
-  }
-  // Admission can hide an opted-out issue. Use the authenticated raw read
-  // when available so an absent or unreadable observation stays unresolved.
-  const issueRead =
-    await (deps.github.readUnfilteredIssue?.(owner.issueNumber) ??
-      deps.github.readIssue(owner.issueNumber));
-  const issue = issueRead.ok ? issueRead.value : null;
-  if (issue === null || issue.number !== owner.issueNumber) return false;
-  if (issue.state === "closed" || !isLocalRepairIssue(issue)) return true;
-  const text = {
-    issueNumber: issue.number,
-    title: issue.title,
-    body: issue.body,
-  };
-  const task = await checkReviewTaskStatement({
-    ...text,
-    digest: await reviewTaskStatementDigest(text),
-  });
-  return task.ok && task.statement.digest !== owner.taskDigest;
-}
-
-/** A durable incumbent retains its slot through a green result until it lands. */
+/** An issued request holds the base until the journal records its outcome. */
 async function candidateGateHold(
   gate: PrivateGateDeliveryPortV1,
   deps: RepairCycleDepsV1,
@@ -482,40 +464,94 @@ async function candidateGateHold(
   if (!observed?.ok) return "candidate request ownership is unavailable";
   const owner = observed.value;
   if (owner !== null) {
-    if (canonicalStringify(owner) === canonicalStringify(subject)) return null;
-    const prior = context.snapshot.work.find((row) =>
-      row.id === owner.workId &&
-      sameRepositoryIdentity(row.repository, record.repository)
-    );
-    const retired = owner.base !== subject.base ||
-      owner.workId === subject.workId ||
-      (prior !== undefined &&
-        (prior.nextStep === "done" || prior.nextStep === "blocked" ||
-          prior.ownerLanding !== undefined ||
-          prior.target.pr !== owner.pullNumber ||
-          prior.target.head !== owner.head ||
-          prior.target.branch !== owner.headRef ||
-          prior.target.base !== owner.base));
-    if (
-      !retired &&
-      !await privateGateCandidateMoved(deps, owner).catch(() => false)
-    ) {
-      return "another private candidate still owns this base";
-    }
-    if (deps.clock.now() >= context.bounds.runDeadline) {
-      return "candidate request ownership is unavailable";
-    }
-    const settled = await gate.retireCandidate?.(owner).catch(() => null);
-    if (!settled?.ok) return "the previous private candidate has not settled";
+    return canonicalStringify(owner) === canonicalStringify(subject)
+      ? null
+      : "another private candidate still owns this base";
   }
-  const ahead = await privateGateQueueAhead(
+  const ahead = await privateGateCandidateAhead(
     context.snapshot,
     record,
     subject.base,
     () => deps.clock.now() >= context.bounds.runDeadline,
-    (peer) => privateGateCandidateReady(gate, deps, context, peer),
+    (peer) => privateGateCandidateEligibility(gate, deps, context, peer),
   );
-  return ahead === null ? null : `candidate request for ${ahead.id} goes first`;
+  if (ahead === null) return null;
+  const operation = ahead.kind === "delivery"
+    ? "delivery"
+    : "candidate request";
+  return `${operation} for ${ahead.peer.id} goes first`;
+}
+
+export async function settlePrivateGateBeforeIntake(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  excluded?: ReadonlySet<string>,
+): Promise<RepairCycleOutcomeV1 | null> {
+  const gate = deps.github.privateGate;
+  if (gate?.settleTarget === undefined) return null;
+  const recoverySubject: PrivateGateSettlementInputV1["recoverySubject"] =
+    async ({ request: { binding }, attributionWorkId }) => {
+      const workId = binding.kind === "base"
+        ? attributionWorkId
+        : binding.workId;
+      const record = context.snapshot.work.find((row) =>
+        row.id === workId && row.nextStep === "delivery" &&
+        `${row.repository.owner}/${row.repository.name}`.toLowerCase() ===
+          binding.target.fullName.toLowerCase()
+      );
+      if (
+        record === undefined || excluded?.has(record.id) ||
+        record.ownerLanding !== undefined ||
+        !legacyDependenciesDone(context.snapshot, record) ||
+        context.snapshot.releaseRequests.some((request) =>
+          releaseRequestMatchesDelivery(request, record)
+        ) ||
+        (record.wait !== null &&
+          (record.wait.until === null || record.wait.until > deps.clock.now()))
+      ) return null;
+      const subject = await readDispatchablePrivateGateSubject(
+        deps,
+        context,
+        record,
+      );
+      if (
+        subject === null || subject.base !== binding.base ||
+        subject.baseRef !== binding.baseRef ||
+        deps.clock.now() >= context.bounds.runDeadline
+      ) return null;
+      if (binding.kind === "base") {
+        const candidate = await evaluatePrivateGate(
+          gate,
+          subject,
+          "verify",
+          record.repository,
+        );
+        return candidate.kind === "failed" ? subject : null;
+      }
+      if (
+        subject.head !== binding.head || subject.headRef !== binding.headRef ||
+        subject.taskDigest !== binding.taskDigest ||
+        subject.pullNumber !== binding.pullNumber ||
+        subject.issueNumber !== binding.issueNumber
+      ) return null;
+      return subject;
+    };
+  const deadline = context.bounds.runDeadline;
+  const result = await gate.settleTarget({ deadline, recoverySubject }).catch(
+    () => null,
+  );
+  if (!result?.ok) {
+    return {
+      status: "state_error",
+      detail: result?.error.detail ?? "private gate settlement unavailable",
+    };
+  }
+  const outOfTime = deps.clock.now() >= deadline;
+  if (!outOfTime && result.value.length === 0) return null;
+  const detail = result.value.length === 0
+    ? "private gate settlement crossed the run deadline"
+    : `private gate settlement outstanding: ${result.value.join(", ")}`;
+  return { status: outOfTime ? "margin" : "idle", detail };
 }
 
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */
@@ -634,7 +670,7 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
-  const candidateHold = target.kind === "failed"
+  const candidateHold = target.blocksDispatch
     ? null
     : targetJobEvidenceUnavailable(result.value.checks)
     ? "target Actions job evidence is unavailable"
@@ -651,16 +687,17 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
+  const mode = target.blocksDispatch || candidateHold !== null
+    ? "settle"
+    : "advance";
   const decision = await evaluatePrivateGate(
     gate,
     live.subject,
-    target.kind === "failed" || candidateHold !== null ? "settle" : "advance",
+    mode,
     record.repository,
   );
-  if (
-    target.kind === "failed" &&
-    privateGateAllowsNativeAttribution(decision)
-  ) {
+  if (decision.kind === "changed_ci") return decision;
+  if (target.kind === "failed") {
     return step(
       await routeFailedDeliveryChecks(
         deps,
@@ -672,15 +709,24 @@ export async function gateReviewedDelivery(
       ),
     );
   }
+  if (target.blocksDispatch && decision.kind !== "parked") {
+    return wait("target checks are incomplete");
+  }
   switch (decision.kind) {
-    case "changed_ci":
-      return decision;
     case "waiting":
       return wait(candidateHold ?? decision.reason);
     case "parked":
       return park(decision.reason);
     case "failed":
-      return step(await routeGateFailure(deps, context, record, live.subject));
+      return step(
+        await routeGateFailure(
+          deps,
+          context,
+          record,
+          live.subject,
+          mode === "settle" ? "verify" : "advance",
+        ),
+      );
     case "passed": {
       if (target.kind === "waiting") return wait("target checks still running");
       const deliveryOrder = () =>

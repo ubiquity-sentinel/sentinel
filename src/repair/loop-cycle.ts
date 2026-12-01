@@ -18,6 +18,7 @@ import { reconcileExistingPrs } from "./loop-existing-pr.ts";
 import { guardQueueOperation } from "./loop-queue-guard.ts";
 /** Repair loop internals: cycle. */
 import type { RepairStateSnapshotV1 } from "../contracts/state-snapshots.ts";
+import { settlePrivateGateBeforeIntake } from "./private-gate-delivery.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { createRunBounds, DEFAULT_STEP_LIMIT } from "./loop-bounds.ts";
 import { resumeBaseSatisfaction } from "./loop-base-satisfaction.ts";
@@ -262,6 +263,14 @@ async function* advanceSerialPass(
 
     if (!intakePolled) {
       intakePolled = true;
+      if (!bootstrap && deps.github.privateGate?.settleTarget !== undefined) {
+        const held = await settlePrivateGateBeforeIntake(
+          deps,
+          context,
+          options.excludeRecords,
+        );
+        if (held !== null) return held;
+      }
       const intake = await pollIntake(deps, context);
       sourceError = intake.error;
       // A cooldown gate fault is a state trust failure, never a source error:

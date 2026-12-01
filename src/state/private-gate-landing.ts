@@ -5,6 +5,7 @@ import type {
   PrivateGateEnrollmentV1,
   PrivateGateExecutionBindingV1,
   PrivateGateLandingV1,
+  PrivateGateReceiptV1,
   PrivateGateRepositoryV1,
   PrivateGateStateV1,
   PrivateGateStoreV1,
@@ -55,6 +56,7 @@ export async function recordPrivateGateLanding(
   enrollment: PrivateGateEnrollmentV1,
   landing: PrivateGateLandingV1,
   observation: { baseRef: string; parents: readonly GitSha[] },
+  afterRecorded?: (receipt: PrivateGateReceiptV1) => Promise<void>,
 ): Promise<PortResultV1<void | "other_destination" | "off_tip">> {
   if (
     observation == null || typeof observation.baseRef !== "string" ||
@@ -98,7 +100,16 @@ export async function recordPrivateGateLanding(
 
   const written = await store.write(revision, { ...value, landing });
   if (!written.ok) return written;
-  if (written.value === "applied") return portOk(undefined);
+  if (written.value === "applied") {
+    try {
+      // The identity checks above proved this receipt belongs to the candidate
+      // and this caller recorded its exact landing.
+      await afterRecorded?.(value.receipt as PrivateGateReceiptV1);
+    } catch {
+      // The verified landing stands even if its final comment attempt fails.
+    }
+    return portOk(undefined);
+  }
   const observed = await store.read(key);
   if (!observed.ok) return observed;
   return sameLanding(observed.value.value?.landing)

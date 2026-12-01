@@ -66,6 +66,7 @@ import { releaseRequestMatchesDelivery } from "../src/repair/loop-records.ts";
 import { releaseRequestReceipt } from "../src/repair/loop-task-context.ts";
 import { markBlocked, setIntent } from "../src/repair/transitions.ts";
 import { closureIntentKey } from "../src/repair/keys.ts";
+import { publishPrivateGateOrdinaryLandingComment } from "../src/repair/private-gate-landing.ts";
 import { parseRepairStateSnapshotV1 } from "../src/contracts/state-snapshots.ts";
 
 const RETIREMENT_STATUS_READ_CONCURRENCY = 4;
@@ -899,6 +900,28 @@ export async function runHostedClosurePass(
         return failed("readback_unverified", observedHead, actions);
       }
       await postDeliveryCheckComments(context, deliveryGate.comments);
+      for (const plan of applied) {
+        const record = closureSnapshot.work.find((item) =>
+          item.id === plan.id &&
+          sameRepository(item.repository, plan.repository)
+        );
+        if (record === undefined) continue;
+        const { pr, head, base } = record.target;
+        if (pr === null || head === null || base === null) continue;
+        const key = hostedDeliveryKey(record.repository, pr, head, base);
+        const proof = foreignMerged.get(key);
+        if (proof?.privateGateLanding === undefined) continue;
+        try {
+          const scope = await scopeFor(record.repository);
+          await publishPrivateGateOrdinaryLandingComment(
+            scope.surface?.privateGate,
+            record,
+            head,
+          );
+        } catch {
+          // The closure and its verified state write have already succeeded.
+        }
+      }
       return {
         kind: "hosted_autonomy",
         status: "applied",

@@ -1,7 +1,6 @@
 /** Checks and gate receipt binding shared by repair and merge executors. */
 import { isGitSha } from "../contracts/brands.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
-import { PRIVATE_GATE_CANDIDATE_ABSENT } from "../contracts/private-gate.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
@@ -18,10 +17,16 @@ import { trustedCheckName } from "./ci-correction-policy.ts";
 import { isGreenConclusion, latestChecks } from "./ci-rejection.ts";
 import { selectMergeGateChecksV1 } from "./merge-gate-checks.ts";
 
+/** Pending checks retain their routing while an executed failure bars dispatch. */
 type TargetChecks =
-  | { kind: "ready" }
-  | { kind: "waiting" }
-  | { kind: "failed"; failed: GitHubCheckV1[]; detail: string };
+  | { kind: "ready"; blocksDispatch: false }
+  | { kind: "waiting"; blocksDispatch: boolean }
+  | {
+    kind: "failed";
+    blocksDispatch: true;
+    failed: GitHubCheckV1[];
+    detail: string;
+  };
 
 function supersededBySuccessfulAttempt(
   failed: GitHubCheckV1,
@@ -82,17 +87,27 @@ export function privateGateTargetCheckState(
     other.set(producer, group);
   }
   const reported = [...separate, ...[...other.values()].flatMap(latestChecks)];
+  const failed = reported.filter((check) =>
+    check.status === "completed" && !isGreenConclusion(check.conclusion) &&
+    !supersededBySuccessfulAttempt(check, checks)
+  );
   if (
     reported.some((check) =>
       check.status !== "completed" ||
       (check.actionsJob?.kind === "unreadable" &&
         check.conclusion !== "skipped" && check.conclusion !== "neutral")
     )
-  ) return { kind: "waiting" };
-  const failed = reported.filter((check) =>
-    !isGreenConclusion(check.conclusion) &&
-    !supersededBySuccessfulAttempt(check, checks)
-  );
+  ) {
+    return {
+      kind: "waiting",
+      blocksDispatch: failed.some((check) =>
+        check.actionsJob?.kind === "executed" ||
+        (check.actionsJob === undefined && check.app !== ACTIONS_APP_SLUG &&
+          check.origin?.kind !== "commit_status" && check.startedAt !== null &&
+          check.conclusion !== null)
+      ),
+    };
+  }
   if (failed.length > 0) {
     const names = [
       ...new Set(
@@ -103,11 +118,12 @@ export function privateGateTargetCheckState(
     ];
     return {
       kind: "failed",
+      blocksDispatch: true,
       failed,
       detail: `CI checks failed: ${names.join(", ")}`,
     };
   }
-  return { kind: "ready" };
+  return { kind: "ready", blocksDispatch: false };
 }
 
 /** Apply configured requirements after the merge executor verifies the receipt. */
@@ -133,15 +149,6 @@ export function privateGateRequiredChecksState(
     return !neverStarted && !supersededBySuccessfulAttempt(check, checks);
   });
   return requiredChecksState(required, checks);
-}
-
-/** Native attribution can proceed after an existing gate passes or is absent. */
-export function privateGateAllowsNativeAttribution(
-  decision: PrivateGateDecisionV1,
-): boolean {
-  return decision.kind === "passed" ||
-    (decision.kind === "waiting" &&
-      decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT);
 }
 
 /** The trusted journal must return evidence for precisely the subject supplied. */

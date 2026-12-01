@@ -311,6 +311,7 @@ async function runHostedAutonomyMainResult(
   };
   let result: HostedAutonomyResultV1;
   let summaryActions: readonly string[] = [];
+  const gateCommentFailures: number[] = [];
   try {
     if (input) {
       try {
@@ -374,7 +375,10 @@ async function runHostedAutonomyMainResult(
       const ciScratch = `${scratch}/ci-minutes-private`;
       const privateGateHost = createPrivateGateHostV1({
         ...readPrivateGateHostSettingsV1(HOSTED_CONTROLLER_PROFILE, env),
-        mode: "verify",
+        mode: "maintenance",
+        reportCommentFailure: (pullNumber) => {
+          gateCommentFailures.push(pullNumber);
+        },
         clock: ciClock,
         pass: {
           id: `${env("GITHUB_RUN_ID")}:${env("GITHUB_RUN_ATTEMPT")}`,
@@ -692,6 +696,7 @@ async function runHostedAutonomyMainResult(
             state,
             env("GITHUB_STEP_SUMMARY"),
             summaryActions,
+            gateCommentFailures,
           );
         } finally {
           finishPark();

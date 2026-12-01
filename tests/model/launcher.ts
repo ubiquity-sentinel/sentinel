@@ -76,6 +76,7 @@ export const SUMMARY_ANCHOR = anchor(
             state,
             env("GITHUB_STEP_SUMMARY"),
             summaryActions,
+            gateCommentFailures,
           );`,
 );
 

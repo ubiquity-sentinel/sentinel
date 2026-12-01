@@ -62,6 +62,11 @@ import {
   PRIVATE_TARGETS_KIND,
   type PrivateTargetsLineV1,
 } from "./private-targets-line.ts";
+import {
+  parsePrivateGateCommentFailureLine,
+  PRIVATE_GATE_COMMENT_FAILURE_KIND,
+  type PrivateGateCommentFailureLineV1,
+} from "./private-gate-comment-line.ts";
 
 export const STEP_LINE_KIND = "sentinel_step";
 
@@ -256,6 +261,7 @@ export type AdvisoryLogLineV1 =
   | TargetTimingLineV1
   | TargetsDeferralLineV1
   | StartupPreflightLineV1
+  | PrivateGateCommentFailureLineV1
   | NonNullable<ReturnType<typeof parseDeploymentRefusalLineV1>>
   | PrivateTargetsLineV1;
 
@@ -294,6 +300,7 @@ const ADVISORY_KINDS = [
   TARGETS_DEFERRAL_KIND,
   STARTUP_PREFLIGHT_KIND,
   PRIVATE_TARGETS_KIND,
+  PRIVATE_GATE_COMMENT_FAILURE_KIND,
   DEPLOYMENT_REFUSAL_KIND,
 ];
 
@@ -323,6 +330,7 @@ export function scanStepLines(stdout: string): AdvisoryLogLineV1[] {
       parseRepairFanoutDelegationLine(value) ?? parseHostPhaseLine(value) ??
       parseTargetTimingLine(value) ?? parseTargetsDeferralLine(value) ??
       parseStartupPreflightLine(value) ?? parsePrivateTargetsLine(value) ??
+      parsePrivateGateCommentFailureLine(value) ??
       parseDeploymentRefusalLineV1(value);
     if (line !== null) lines.push(line);
   }

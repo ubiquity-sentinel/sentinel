@@ -33,6 +33,11 @@ import {
   PASS_SUMMARY_LINE_KIND,
 } from "../repair/pass-summary-line.ts";
 import { TARGETS_UNAVAILABLE_REASON } from "../repair/targets-deferral-line.ts";
+import {
+  parsePrivateGateCommentFailureLine,
+  PRIVATE_GATE_COMMENT_FAILURE_KIND,
+  privateGateCommentFailureText,
+} from "../repair/private-gate-comment-line.ts";
 
 /**
  * #326/#338: the repair passes' re-emitted `sentinel_repair_pass` counts in
@@ -69,6 +74,7 @@ export interface ChildRuntimeSummaryV1 {
   plannerRefusal?: MatrixPlanRefusalV1;
   /** #326: the job's repair pass counts, read only by the metrics record. */
   repairPass?: RepairPassCountsV1;
+  privateGateCommentFailures?: number[];
   /** #336: the launcher's bootstrap child duration, read only by metrics. */
   bootstrapDurationMs?: number | null;
 }
@@ -111,6 +117,7 @@ export interface HostedRuntimeRunSummaryV1 {
   admittedWorkCount: number | null;
   modelStarts: number | null;
   prsTouched: { repository: string; number: number; action: string }[];
+  privateGateCommentFailures?: number[];
   /**
    * `degraded`: every job was healthy, but a job deferred on unreadable
    * targets (`targets_unavailable`) or the wedge report is not empty.
@@ -243,10 +250,27 @@ export function runtimeSummaryWithPlanRefusal(
   if (summary === null) return null;
   const refusal = scanPlanRefusalFromLog(log);
   const pass = scanRepairPassCounts(log);
+  const commentFailures: number[] = [];
+  for (const line of log.split("\n")) {
+    if (!line.includes(PRIVATE_GATE_COMMENT_FAILURE_KIND)) continue;
+    const start = line.indexOf("{");
+    if (start < 0) continue;
+    try {
+      const parsed = parsePrivateGateCommentFailureLine(
+        JSON.parse(line.slice(start)),
+      );
+      if (parsed !== null) commentFailures.push(parsed.pullNumber);
+    } catch {
+      // The summary ignores truncated advisories.
+    }
+  }
   return {
     ...summary,
     ...(refusal === null ? {} : { plannerRefusal: refusal }),
     ...(pass === null ? {} : { repairPass: pass }),
+    ...(commentFailures.length === 0
+      ? {}
+      : { privateGateCommentFailures: commentFailures }),
   };
 }
 
@@ -272,6 +296,9 @@ export function aggregateRunSummary(
   const listed = jobs.slice(0, MAX_JOBS);
   const summaries = listed.flatMap((job) =>
     job.summary === null ? [] : [job.summary]
+  );
+  const commentFailures = summaries.flatMap((job) =>
+    job.privateGateCommentFailures ?? []
   );
   const byRepository = new Map<string, ChildRuntimeSummaryV1["targets"]>();
   for (const summary of summaries) {
@@ -372,6 +399,9 @@ export function aggregateRunSummary(
     admittedWorkCount,
     modelStarts,
     prsTouched,
+    ...(commentFailures.length === 0
+      ? {}
+      : { privateGateCommentFailures: commentFailures }),
     outcome,
     wedges,
     explanation,
@@ -426,6 +456,9 @@ export function runSummaryMarkdown(summary: HostedRuntimeRunSummaryV1): string {
       ),
       "",
     );
+  }
+  for (const pull of summary.privateGateCommentFailures ?? []) {
+    lines.push("- " + privateGateCommentFailureText(pull));
   }
   return lines.join("\n");
 }

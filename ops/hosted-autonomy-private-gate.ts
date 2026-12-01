@@ -64,6 +64,7 @@ import {
 } from "./hosted-autonomy-spent-delivery.ts";
 import { authorizingReceipt } from "./hosted-autonomy-delivery.ts";
 import type { HostedDeliveryProof } from "./hosted-autonomy-delivery-proof.ts";
+import { isVerifiedTrainLanding } from "./hosted-autonomy-private-gate-train.ts";
 import { verifiedTrainDelivery } from "./hosted-autonomy-train-landing.ts";
 import type {
   HostedAutonomyPullV1,
@@ -241,14 +242,15 @@ export async function proveHostedPrivateGateLanding(
   const revision = pull.mergeCommitSha;
   if (receipt === null || !isGitSha(revision)) return null;
   // An ordinary train has its own immutable base and tested tree.
+  const trainInput = Object.freeze({
+    deps: context.deps,
+    record,
+    pull,
+    surface: scope.surface,
+    baseBranch: scope.baseBranch,
+  });
   const priorTrain = record.intent === null && record.blocker === null &&
-    await verifiedTrainDelivery(
-        context.deps,
-        record,
-        pull,
-        scope.surface,
-        scope.baseBranch,
-      ) !== null;
+    isVerifiedTrainLanding(await verifiedTrainDelivery(trainInput), trainInput);
   const landing = priorTrain
     ? "without_receipt"
     : await settleHostedPrivateGateLanding(scope, record, pull);
@@ -541,6 +543,11 @@ async function readPrivateGateMerge(
           reference,
         )
     ) return { kind: "refused", reason: "private_gate_merge_intent_changed" };
+    try {
+      await gate.publishVerdictComment?.(verified.receipt);
+    } catch {
+      // Keep the exact merge authorization independent of the comment.
+    }
     return { kind: "authorized", reference };
   } catch {
     return { kind: "refused", reason: "private_gate_unavailable" };

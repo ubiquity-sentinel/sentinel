@@ -45,6 +45,20 @@ export class PrivateGateReadError extends Error {
   }
 }
 
+/** Raised only by a local transport guard before it calls the HTTP provider. */
+export class PrivateGateHttpNotSent extends Error {
+  constructor(
+    readonly reason:
+      | "private gate GitHub request deferred"
+      | "private gate deadline elapsed"
+      | "private gate write deadline elapsed"
+      | "private gate verify transport is read-only",
+  ) {
+    super(reason);
+    this.name = "PrivateGateHttpNotSent";
+  }
+}
+
 export function gateFailure(reason: PrivateGateReadReason): never {
   throw new PrivateGateReadError(reason);
 }
@@ -77,9 +91,14 @@ export function sameGateRepository(
 function requireAddress(repository: PrivateGateRepositoryV1): void {
   if (
     !gatePositiveId(repository.id) ||
-    !/^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(repository.fullName) ||
-    repository.fullName.endsWith("/.") || repository.fullName.endsWith("/..")
+    !gateRepositoryName(repository.fullName)
   ) gateFailure("repository_mismatch");
+}
+
+export function gateRepositoryName(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(value) &&
+    !value.endsWith("/.") && !value.endsWith("/..");
 }
 
 function parseBody(response: HttpResponseV1): unknown {
@@ -121,7 +140,8 @@ export class PrivateGateRepoRead {
         body: body === undefined ? null : JSON.stringify(body),
         redirect,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof PrivateGateHttpNotSent) throw error;
       return gateFailure("github_unavailable");
     }
   }

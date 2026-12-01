@@ -8,7 +8,6 @@ import {
   tryParseMatrixCellGrantV1,
 } from "../../src/contracts/matrix.ts";
 import {
-  type PrivateGateCommentStateV1,
   type PrivateGateExecutionBindingV1,
   privateGateRunUrl,
   type PrivateGateStateV1,
@@ -118,14 +117,7 @@ async function writeRow(store: GitPrivateGateStore, row: JournalRow) {
   assert.deepEqual(await store.write(saved.value.revision, row), APPLIED);
 }
 
-async function writeJournal(
-  store: GitPrivateGateStore,
-  beforeReplacement?: (
-    settled: PrivateGateCommentStateV1,
-    replacement: PrivateGateCommentStateV1,
-    address: PrivateGateStateV1["request"]["binding"],
-  ) => Promise<void>,
-) {
+async function writeJournal(store: GitPrivateGateStore) {
   const fixture = await journalFixture();
   const { first, retry, attribution, partial, adopted, adoptedPassed, landed } =
     fixture;
@@ -195,47 +187,6 @@ async function writeJournal(
   }
 
   const address = landed.binding;
-  const claim = {
-    version: 1,
-    key: landed.key,
-    run,
-    passId: "comment-1",
-    at: now + 3,
-    settled: false,
-    commentId: null,
-  } as const;
-  assert.deepEqual(await store.writeComment(address, null, claim), APPLIED);
-  const firstClaim = await store.readComment(address);
-  assert.ok(firstClaim.ok);
-  const settled = { ...claim, settled: true, commentId: 41 };
-  assert.deepEqual(
-    await store.writeComment(address, firstClaim.value.revision, settled),
-    APPLIED,
-  );
-  await writeRow(store, { ...ready, commentId: settled.commentId });
-  const replacement = {
-    ...claim,
-    passId: "comment-2",
-    at: now + 4,
-    replaces: settled.commentId,
-  };
-  await beforeReplacement?.(settled, replacement, address);
-  const saved = await store.readComment(address);
-  assert.ok(saved.ok);
-  assert.deepEqual(
-    await store.writeComment(address, saved.value.revision, replacement),
-    APPLIED,
-  );
-  const pendingComment = await store.readComment(address);
-  assert.ok(pendingComment.ok);
-  assert.deepEqual(pendingComment.value.value, replacement);
-  const comment = { ...replacement, settled: true, commentId: 42 };
-  assert.deepEqual(
-    await store.writeComment(address, pendingComment.value.revision, comment),
-    APPLIED,
-  );
-  const commented = { ...ready, commentId: comment.commentId };
-  await writeRow(store, commented);
   const landing = {
     reference: privateGateReceiptReference(fixture.passed),
     workId: address.workId,
@@ -253,17 +204,17 @@ async function writeJournal(
     { ok: true, value: undefined },
   );
   return {
-    rejectedAtDevelopment: [
+    rows: [
+      unproven,
+      { ...ready, landing },
       nextGeneration,
       attributionRow,
       adoptedRow,
       adoptedReceipt,
       partialFailure,
     ],
-    acceptedAtDevelopment: [unproven, { ...commented, landing }],
     attributionRow,
     address,
-    comment,
   };
 }
 
@@ -310,17 +261,12 @@ Deno.test("private gate rollback floor: current Git journal reads every enrolled
     const options = { scratchDir: ctx.tmp, remoteUrl: ctx.remoteUrl };
     const shapes = await writeJournal(new GitPrivateGateStore(options));
     const reader = new GitPrivateGateStore(options);
-    for (
-      const row of [
-        ...shapes.rejectedAtDevelopment,
-        ...shapes.acceptedAtDevelopment,
-      ]
-    ) {
+    for (const row of shapes.rows) {
       const read = await reader.read(row.request.key);
       assert.ok(read.ok && read.value.revision !== null, JSON.stringify(read));
       assert.deepEqual(read.value.value, row);
     }
-    const { attributionRow, address, comment } = shapes;
+    const { attributionRow, address } = shapes;
     assert.deepEqual(
       await reader.listAttributionForRepair(address.target.id, address.workId),
       { ok: true, value: [attributionRow] },
@@ -333,10 +279,6 @@ Deno.test("private gate rollback floor: current Git journal reads every enrolled
         value: [attributionRow],
       },
     );
-    const claim = await reader.readComment(address);
-    assert.ok(claim.ok);
-    assert.deepEqual(claim.value.value, comment);
-
     const repairHash = await canonicalStringifySha256(address.workId);
     const repairIndex = await gitRun(ctx.bare, [
       "ls-tree",
@@ -345,6 +287,7 @@ Deno.test("private gate rollback floor: current Git journal reads every enrolled
       PRIVATE_GATE_STATE_REF,
     ], ctx.env);
     assert.equal(repairIndex.ok, true, repairIndex.stderr);
+    assert(!repairIndex.stdout.includes("v1/comments/"));
     assert.match(
       repairIndex.stdout,
       new RegExp(
@@ -413,7 +356,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "private gate rollback floor: development 2c6c255968 distinguishes rejected journal rows and opaque fields",
+    "private gate rollback floor: the prior development reader rejects the current gate journal",
   ignore: !await available(DEVELOPMENT),
   async fn() {
     await withPinnedSource(DEVELOPMENT, async (url) => {
@@ -427,47 +370,8 @@ Deno.test({
       try {
         const options = { scratchDir: ctx.tmp, remoteUrl: ctx.remoteUrl };
         const prior = new priorModule.GitPrivateGateStore(options);
-        const shapes = await writeJournal(
-          new GitPrivateGateStore(options),
-          async (settled, replacement, address) => {
-            const claim = await prior.readComment(address);
-            assert.ok(claim.ok && claim.value.revision !== null);
-            assert.deepEqual(claim.value.value, settled);
-            assert.deepEqual(
-              await prior.writeComment(
-                address,
-                claim.value.revision,
-                replacement,
-              ),
-              {
-                ok: false,
-                error: {
-                  kind: "invalid",
-                  detail: "invalid gate comment transition",
-                },
-              },
-            );
-            const request = await prior.read(settled.key);
-            assert.ok(
-              request.ok && request.value.revision !== null &&
-                request.value.value?.commentId === settled.commentId,
-            );
-            assert.deepEqual(
-              await prior.write(request.value.revision, {
-                ...request.value.value,
-                commentId: 42,
-              }),
-              {
-                ok: false,
-                error: {
-                  kind: "invalid",
-                  detail: "invalid gate state transition",
-                },
-              },
-            );
-          },
-        );
-        for (const row of shapes.rejectedAtDevelopment) {
+        const shapes = await writeJournal(new GitPrivateGateStore(options));
+        for (const row of shapes.rows) {
           assert.deepEqual(await prior.read(row.request.key), {
             ok: false,
             error: {
@@ -476,17 +380,7 @@ Deno.test({
             },
           }, JSON.stringify(row));
         }
-        for (const row of shapes.acceptedAtDevelopment) {
-          const read = await prior.read(row.request.key);
-          assert.ok(read.ok && read.value.revision !== null);
-          assert.deepEqual(read.value.value, row);
-        }
-        const claim = await prior.readComment(shapes.address);
-        assert.ok(claim.ok);
-        assert.deepEqual(claim.value.value, shapes.comment);
-
-        // Old exact-key reads can ignore newly indexed base requests while an
-        // old repair-index traversal fails on historical candidate entries.
+        // The prior reader cannot accept the current gate journal or its indexes.
         const legacyAccounting = await prior.listForRepair(
           shapes.address.target.id,
           shapes.address.workId,

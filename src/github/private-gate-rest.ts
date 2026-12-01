@@ -1,17 +1,15 @@
 import { isGitSha } from "../contracts/brands.ts";
-import { portOk, type PortResultV1 } from "../contracts/ports.ts";
+import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
   PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
-  PrivateGateWriteGuardV1,
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
-  privateGateCommentDeleted,
   publishPrivateGateComment,
-  recoverPrivateGateComment,
 } from "./private-gate-comment.ts";
+import type { HttpTransportV1 } from "./http.ts";
 import {
   gateWorkflowPath,
   parseNativeGateRun,
@@ -27,6 +25,7 @@ import {
   gateFailure,
   gateObject,
   gatePositiveId,
+  PrivateGateHttpNotSent,
   privateGateRead,
   PrivateGateReadError,
   type PrivateGateReadOptions,
@@ -35,10 +34,12 @@ import { verifyGateAttempt } from "./private-gate-verification.ts";
 
 export interface PrivateGateRestOptionsV1 extends PrivateGateReadOptions {
   appAuthor: PrivateGateCommentAuthor;
+  dispatchHttp?: HttpTransportV1;
 }
 
 function safeReason(error: unknown): string {
-  return error instanceof PrivateGateReadError
+  return error instanceof PrivateGateReadError ||
+      error instanceof PrivateGateHttpNotSent
     ? error.reason
     : "github_unavailable";
 }
@@ -50,7 +51,10 @@ function portFailure(
   return {
     ok: false,
     error: {
-      kind: reason === "github_unavailable" ? "unavailable" : "conflict",
+      kind: reason === "github_unavailable" ||
+          error instanceof PrivateGateHttpNotSent
+        ? "unavailable"
+        : "conflict",
       detail: reason,
     },
   };
@@ -61,18 +65,32 @@ export function createPrivateGateRestV1(
   options: PrivateGateRestOptionsV1,
 ): PrivateGateRemoteV1 {
   const { open, http } = privateGateRead(options);
+  const openDispatch = options.dispatchHttp === undefined
+    ? open
+    : privateGateRead({ ...options, http: options.dispatchHttp }).open;
 
   async function openRequest(
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+    requireActiveWorkflow: boolean,
+    openRepository = open,
   ) {
     await requirePrivateGateRequest(request);
     const { binding } = request;
     const [target, gate] = await Promise.all([
-      open(binding.target),
-      open(binding.gate),
+      openRepository(binding.target),
+      openRepository(binding.gate),
     ]);
-    await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
+    if (requireActiveWorkflow) {
+      await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
+    }
     return { target, gate };
+  }
+
+  async function openRunRepository(
+    request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+  ) {
+    await requirePrivateGateRequest(request);
+    return await open(request.binding.gate);
   }
 
   return {
@@ -100,9 +118,9 @@ export function createPrivateGateRestV1(
     },
 
     async dispatch(request, beforeWrite, defaultTip) {
-      let issued = false;
+      let attempted = false;
       try {
-        const { target, gate } = await openRequest(request);
+        const { target, gate } = await openRequest(request, true, openDispatch);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
         if (request.binding.kind !== "base") {
@@ -113,7 +131,7 @@ export function createPrivateGateRestV1(
         await requireGateDefaultTip(gate, defaultTip);
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
-        issued = true;
+        attempted = true;
         const response = await gate.request(
           "POST",
           `/actions/workflows/${request.binding.workflowId}/dispatches`,
@@ -125,18 +143,30 @@ export function createPrivateGateRestV1(
         return portOk(id);
       } catch (error) {
         const failure = portFailure(error);
-        return issued ? failure : { ...failure, notSent: true };
+        return !attempted || error instanceof PrivateGateHttpNotSent
+          ? { ...failure, notSent: true }
+          : failure;
       }
     },
 
     async listRuns(request) {
       try {
-        const { gate } = await openRequest(request);
-        const runs = (await gate.pages(
-          `/actions/workflows/${request.binding.workflowId}/runs`,
+        const gate = await openRunRepository(request);
+        // A workflow can disappear from the registry while its runs remain.
+        // Discover by the exact staged branch and event on the gate repository.
+        const listed = await gate.pages(
+          "/actions/runs",
           "workflow_runs",
           { branch: request.ref, event: request.binding.event },
-        )).map((run) => parseNativeGateRun(run, request, false));
+        );
+        const runs = [];
+        for (const row of listed) {
+          const workflowId = gateObject(row).workflow_id;
+          if (!gatePositiveId(workflowId)) gateFailure("run_mismatch");
+          if (workflowId === request.binding.workflowId) {
+            runs.push(parseNativeGateRun(row, request, "listing"));
+          }
+        }
         // run_number is GitHub's per-workflow creation sequence and does
         // not change on reruns. Keep later duplicates for accounting.
         runs.sort((a, b) => a.identity.runNumber - b.identity.runNumber);
@@ -165,7 +195,7 @@ export function createPrivateGateRestV1(
 
     async stageState(request) {
       try {
-        const { gate } = await openRequest(request);
+        const { gate } = await openRequest(request, true);
         return portOk(await readGateStagedRef(gate, request));
       } catch (error) {
         return portFailure(error);
@@ -175,13 +205,18 @@ export function createPrivateGateRestV1(
     async readRun(request, id) {
       try {
         if (!gatePositiveId(id)) gateFailure("run_mismatch");
-        const { gate } = await openRequest(request);
-        const { identity } = parseNativeGateRun(
+        const gate = await openRunRepository(request);
+        const { identity, bound } = parseNativeGateRun(
           await gate.json(`/actions/runs/${id}`),
           request,
+          "direct",
         );
         if (identity.id !== id) gateFailure("run_mismatch");
-        return portOk(identity);
+        // Only a successful read of this native ID can disprove its binding.
+        return bound ? portOk(identity) : portError(
+          "not_found",
+          "private gate run does not bind to the request",
+        );
       } catch (error) {
         return portFailure(error);
       }
@@ -189,7 +224,7 @@ export function createPrivateGateRestV1(
 
     async verify(request, run) {
       try {
-        const { target, gate } = await openRequest(request);
+        const { target, gate } = await openRequest(request, false);
         await requireGateGitBinding(target, gate, request);
         return await verifyGateAttempt(gate, http, request, run);
       } catch (error) {
@@ -197,74 +232,14 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async commentDeleted(request, id) {
+    async publishComment(receipt) {
       try {
-        await requirePrivateGateRequest(request);
-        const target = await open(request.binding.target);
-        return portOk(
-          await privateGateCommentDeleted(
-            target,
-            request,
-            id,
-            options.appAuthor,
-          ),
-        );
+        const target = await open(receipt.request.binding.target);
+        await publishPrivateGateComment(target, receipt, options.appAuthor);
+        return portOk(undefined);
       } catch (error) {
         return portFailure(error);
       }
     },
-
-    async recoverComment(request, claim, beforeCleanup) {
-      try {
-        await requirePrivateGateRequest(request);
-        const target = await open(request.binding.target);
-        return portOk(
-          await recoverPrivateGateComment(
-            target,
-            request,
-            claim,
-            options.appAuthor,
-            commentGuard(beforeCleanup),
-          ),
-        );
-      } catch (error) {
-        return portFailure(error);
-      }
-    },
-
-    async publishComment(
-      request,
-      receipt,
-      knownId,
-      beforeWrite,
-      replaces,
-      beforeCleanup,
-      previousBodies,
-    ) {
-      try {
-        const { target, gate } = await openRequest(request);
-        const id = await publishPrivateGateComment(
-          target,
-          gate,
-          request,
-          receipt,
-          knownId,
-          options.appAuthor,
-          commentGuard(beforeWrite),
-          replaces,
-          commentGuard(beforeCleanup ?? beforeWrite),
-          previousBodies,
-        );
-        return portOk(id);
-      } catch (error) {
-        return portFailure(error);
-      }
-    },
-  };
-}
-
-function commentGuard(validate: PrivateGateWriteGuardV1) {
-  return async () => {
-    if (!(await validate()).ok) gateFailure("pull_changed");
   };
 }

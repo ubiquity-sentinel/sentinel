@@ -62,7 +62,6 @@ async function rowFor(
     canonical: null,
     duplicates: [],
     receipt: null,
-    commentId: null,
   };
 }
 
@@ -697,6 +696,39 @@ Deno.test("private gate journal persists an unobservable dispatch and refuses a 
       unproven: { reason: "dispatch_unobservable", at: finishedAt },
     } as const;
     assert.deepEqual(await store.write(retryRevision, closed), APPLIED);
+    await revision(makeStore(), closed);
+  });
+});
+
+Deno.test("private gate journal seals one unobservable send without a retry or losing its history", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const sent = {
+      ...initial,
+      sends: [{ passId: "lost", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), sent),
+      APPLIED,
+    );
+    const closed = {
+      ...sent,
+      unproven: { reason: "dispatch_unobservable", at: 20 + REVIEW_BOUND_MS },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, sent), closed),
+      APPLIED,
+    );
+    const closedRevision = await revision(makeStore(), closed);
+    assert.equal(
+      (await store.write(closedRevision, {
+        ...closed,
+        sends: [...closed.sends, { passId: "too-late", at: 21, runId: null }],
+      })).ok,
+      false,
+    );
     await revision(makeStore(), closed);
   });
 });

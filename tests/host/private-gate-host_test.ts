@@ -9,9 +9,13 @@ import {
   PRIVATE_GATE_ENROLLMENT_VARIABLE,
   readPrivateGateEnrollmentV1,
 } from "../../src/contracts/private-gate-enrollment.ts";
-import type {
-  PrivateGateEnrollmentV1,
-  PrivateGateSubjectV1,
+import {
+  type PrivateGateEnrollmentV1,
+  privateGateKey,
+  privateGateRef,
+  privateGateRequestForGeneration,
+  privateGateRunUrl,
+  type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
 import { buildChildEnvironment } from "../../src/host/hosted-runtime-child.ts";
@@ -23,6 +27,10 @@ import {
 } from "../../src/host/private-gate-host.ts";
 import { PRIVATE_GATE_TOKEN_FILE_ENV } from "../../src/host/private-gate-token.ts";
 import { ADMITTED_ISSUE_OWNER } from "../../src/repair/issue-admission.ts";
+import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
+import { DenoGitRunner } from "../../src/state/state-git.ts";
+import { check, ciFirstRig } from "../repair/ci-first-rig.ts";
+import { REPO, SHA1, SHA3 } from "../state/helpers.ts";
 
 const profile = HOSTED_CONTROLLER_PROFILES[1];
 const base = "b".repeat(40) as GitSha;
@@ -206,6 +214,201 @@ Deno.test("host composition gives public and unenrolled peers no gate capability
     )).kind,
     "waiting",
   );
+});
+
+Deno.test("an enrolled host allows intake through an empty pending journal with gate writes held", async (t) => {
+  for (const coverage of [true, false]) {
+    await t.step(
+      coverage ? "missing gate token" : "unqualified coverage",
+      async () => {
+        const { rig, record } = await ciFirstRig("gate-held-intake", {
+          reviewed: true,
+          reviewRounds: 1,
+          nextStep: "delivery",
+          checks: { [SHA3]: [check("validate", SHA3, "success")] },
+        });
+        try {
+          const configured: PrivateGateEnrollmentV1 = {
+            ...enrollment,
+            target: {
+              ...enrollment.target,
+              fullName: `${REPO.owner}/${REPO.name}`,
+            },
+            dispatchCoversPullRequest: coverage,
+          };
+          const registry = readPrivateGateEnrollmentV1(
+            profile,
+            JSON.stringify({
+              version: 1,
+              targets: [configured],
+            }),
+          );
+          assert.equal(registry.enrollments.length, 1);
+          const taskDigest = (await rig.snapshot()).reviews[0]?.taskAcceptance
+            ?.taskDigest;
+          assert(
+            taskDigest && record.target.pr && record.target.branch &&
+              record.related.issueNumber,
+          );
+          const candidate = {
+            workId: record.id,
+            pullNumber: record.target.pr,
+            issueNumber: record.related.issueNumber,
+            taskDigest,
+            base: SHA1,
+            head: SHA3,
+            baseRef: "development",
+            headRef: record.target.branch,
+          };
+          for (const [number, pull] of rig.github.candidatePullRequests) {
+            rig.github.candidatePullRequests.set(number, {
+              ...pull,
+              author: rig.github.reviewerIdentity,
+            });
+          }
+          Object.assign(rig.github, {
+            publicationIdentity: rig.github.reviewerIdentity,
+          });
+          let journalUnreadable = false;
+          const git = new DenoGitRunner(rig.ctx.tmp);
+          const store = new GitPrivateGateStore({
+            scratchDir: rig.ctx.tmp + "/held-gate",
+            remoteUrl: rig.ctx.remoteUrl,
+            runner: {
+              runGit: (args, options) =>
+                journalUnreadable && args[0] === "ls-remote"
+                  ? Promise.resolve({
+                    ok: false,
+                    code: 1,
+                    stdout: "",
+                    stderr: "",
+                  })
+                  : git.runGit(args, options),
+            },
+          });
+          const calls: string[] = [];
+          const gate = createPrivateGateHostV1({
+            profile,
+            registry,
+            mode: "advance",
+            clock: rig.clock,
+            pass: { id: "fixture-held", startedAt: rig.clock.now() },
+            deadline: rig.clock.now() + 60 * 60_000,
+            gateToken: () => coverage ? undefined : "fixture-gate-token",
+            cooldownGate: rig.githubCooldown,
+            http: (request) => {
+              calls.push(request.method);
+              return Promise.reject(
+                new Error("unexpected private gate API call"),
+              );
+            },
+            scratch: rig.ctx.tmp,
+            stateRunner: git,
+            store,
+          }).forTarget(REPO, "fixture-target-token");
+          assert(gate);
+          Object.defineProperty(rig.github, "privateGate", {
+            value: gate.delivery,
+          });
+          const reason = coverage
+            ? "private gate credential unavailable"
+            : "private gate dispatch coverage is unqualified";
+          assert.notEqual((await rig.entry()).status, "state_error");
+          assert(
+            rig.github.calls.includes("listOpenIssues"),
+            "an absent journal permits intake",
+          );
+
+          const binding = {
+            ...candidate,
+            target: configured.target,
+            gate: configured.gate,
+            workflowId: 17,
+            workflowPath: configured.workflowPath,
+            workflowBlob: configured.workflowBlob,
+            expectedJobs: ["validate"],
+            event: configured.event,
+            tree: SHA1,
+          };
+          const key = await privateGateKey(binding);
+          const request = {
+            version: 1 as const,
+            key,
+            ref: privateGateRef(key),
+            binding,
+            commit: SHA3,
+          };
+          const run = { id: 5, runNumber: 1, attempt: 1 };
+          const initial = {
+            version: 1 as const,
+            request,
+            requestedAt: rig.clock.now(),
+            sends: [],
+            duplicates: [],
+          };
+          assert.deepEqual(
+            await store.write(null, {
+              ...initial,
+              adopted: true,
+              canonical: run,
+              receipt: {
+                version: 1,
+                request,
+                run,
+                outcome: "passed",
+                jobs: [{
+                  id: 7,
+                  runnerId: 8,
+                  name: "validate",
+                  conclusion: "success",
+                }],
+                url: privateGateRunUrl(request, run),
+              },
+            }),
+            portOk("applied"),
+          );
+          rig.github.calls.length = 0;
+          assert.notEqual((await rig.entry()).status, "state_error");
+          assert(
+            rig.github.calls.includes("listOpenIssues"),
+            "terminal evidence permits intake",
+          );
+          assert(!rig.github.calls.includes("merge"));
+          for (const mode of ["advance", "verify"] as const) {
+            assert.deepEqual(await gate.delivery.evaluate(candidate, mode), {
+              kind: "waiting",
+              reason,
+            });
+          }
+
+          const pending = await privateGateRequestForGeneration(request, 1);
+          assert.deepEqual(
+            await store.write(null, {
+              ...initial,
+              request: pending,
+              canonical: null,
+              receipt: null,
+            }),
+            portOk("applied"),
+          );
+          rig.github.calls.length = 0;
+          assert.deepEqual(await rig.entry(), {
+            status: "state_error",
+            detail: reason,
+          });
+          assert(!rig.github.calls.includes("listOpenIssues"));
+          journalUnreadable = true;
+          const failed = await rig.entry();
+          assert.equal(failed.status, "state_error");
+          assert.match(failed.detail, /ls-remote/);
+          assert(!rig.github.calls.includes("listOpenIssues"));
+          assert.deepEqual(calls, []);
+        } finally {
+          await rig.ctx.cleanup();
+        }
+      },
+    );
+  }
 });
 
 Deno.test("native gate effect reads exact open App pull, source task, and both live refs", async () => {
