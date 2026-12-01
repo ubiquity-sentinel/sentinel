@@ -601,6 +601,20 @@ async function openStored(mode: Mode, kind: RequestKind) {
         "failure",
       )
       : null;
+    if (attribution) {
+      // A base run can be sent only after the candidate failure is saved.
+      assert.deepEqual(
+        await gate.controller().settleTarget({
+          deadline: rig.clock.now() + REVIEW_BOUND_MS,
+          recoverySubject: () =>
+            assert.fail("no recovery before the base send"),
+        }),
+        portOk([]),
+      );
+      const { value } = await gate.read(attribution.request);
+      assert(value);
+      assertDisposition(value, "failed");
+    }
     const seeded = await gate.seed(subject, kind, mode.state, mode.phase);
     const { request, run } = seeded;
     await gate.entry();
