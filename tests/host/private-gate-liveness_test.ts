@@ -22,6 +22,7 @@ import {
   ciFirstRig,
   modelCharges,
   SHA4,
+  taskRecord,
 } from "../repair/ci-first-rig.ts";
 import { makeRig, seededSnapshot } from "../repair/loop-rig.ts";
 import { SHA1, SHA3 } from "../state/helpers.ts";
@@ -399,6 +400,70 @@ Deno.test(
   "target and gate candidate red without a base receipt route ordinary correction in one pass",
   assertBothRedWithoutBaseReceipt,
 );
+
+const mixedNativeCases = [
+  { kind: "candidate", recovery: false },
+  { kind: "candidate", recovery: true },
+  { kind: "base", recovery: false },
+  { kind: "base", recovery: true },
+] as const;
+
+async function assertMixedNativeFailure(
+  { kind, recovery }: typeof mixedNativeCases[number],
+) {
+  await withLive("gate-pending-companion", true, async ({ rig, subject }) => {
+    const readChecks = rig.github.readChecks.bind(rig.github);
+    const pending = recovery ? "in_progress" : "queued";
+    rig.github.readChecks = (head) =>
+      head === subject.head
+        ? Promise.resolve(portOk({
+          head,
+          checks: [{
+            ...check("validate", head, "failure"),
+            app: "github-actions",
+            actionsJob: { kind: "executed" as const, runId: 10, attempt: 1 },
+          }, {
+            ...check("peer checks", head, null, pending),
+            app: "peer-checks",
+          }],
+        }))
+        : readChecks(head);
+    const gate = gateLivenessFixture(rig, { live: subject });
+    if (kind === "base") {
+      await gate.seed(subject, "candidate", "acknowledged", "failure");
+    }
+    const { request } = recovery
+      ? await gate.seed(subject, kind, "one issued")
+      : await gate.prepare(subject, kind);
+    await gate.entry();
+
+    assert.deepEqual(gate.posts, []);
+    const observed = await gate.store.read(request.key);
+    assert(observed.ok);
+    if (recovery) {
+      assert(observed.value.value);
+      assertDisposition(observed.value.value, "unproven");
+      assert.equal(observed.value.value.sends.length, 1);
+    } else {
+      assert.equal(observed.value.value, null);
+    }
+    await assertFreeLane(gate, subject.baseRef);
+    const work = taskRecord(await rig.snapshot());
+    assert.equal(work.nextStep, "delivery");
+    assert.equal(work.wait?.reason, "ci_pending");
+    assert.deepEqual(rig.model.requests, []);
+    assert(!rig.github.calls.includes("merge"));
+  });
+}
+
+Deno.test("executed target failure with a pending companion blocks private gate sends", async (t) => {
+  for (const mode of mixedNativeCases) {
+    await t.step(
+      mode.kind + (mode.recovery ? " recovery" : " first send"),
+      () => assertMixedNativeFailure(mode),
+    );
+  }
+});
 
 async function nativeRedStored(
   mode: Mode,

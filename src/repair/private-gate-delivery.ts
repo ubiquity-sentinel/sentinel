@@ -419,8 +419,8 @@ async function readDispatchablePrivateGateSubject(
   if (
     !checks.ok || checks.value.head !== live.subject.head ||
     targetJobEvidenceUnavailable(checks.value.checks) ||
-    privateGateTargetCheckState(peer.repository, checks.value.checks).kind ===
-      "failed"
+    privateGateTargetCheckState(peer.repository, checks.value.checks)
+      .blocksDispatch
   ) return null;
   return live.subject;
 }
@@ -670,7 +670,7 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
-  const candidateHold = target.kind === "failed"
+  const candidateHold = target.blocksDispatch
     ? null
     : targetJobEvidenceUnavailable(result.value.checks)
     ? "target Actions job evidence is unavailable"
@@ -687,7 +687,7 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
-  const mode = target.kind === "failed" || candidateHold !== null
+  const mode = target.blocksDispatch || candidateHold !== null
     ? "settle"
     : "advance";
   const decision = await evaluatePrivateGate(
@@ -708,6 +708,9 @@ export async function gateReviewedDelivery(
         deps.clock.now(),
       ),
     );
+  }
+  if (target.blocksDispatch && decision.kind !== "parked") {
+    return wait("target checks are incomplete");
   }
   switch (decision.kind) {
     case "waiting":
