@@ -8,6 +8,7 @@ import {
   type PrivateGateRequestV1,
   type PrivateGateRunV1,
 } from "../contracts/private-gate.ts";
+import { repositoryVisibilityMatchesFlagV1 } from "../repair/target-visibility.ts";
 import {
   gateFailure,
   gateObject,
@@ -236,12 +237,10 @@ export function parseNativeGateRun(
     gateRepositoryName(headRepository.full_name) &&
     headRepository.full_name.toLowerCase() !==
       binding.gate.fullName.toLowerCase() &&
-    typeof headRepository.private === "boolean" &&
-    (headRepository.visibility === undefined ||
-      (headRepository.private
-        ? headRepository.visibility === "private" ||
-          headRepository.visibility === "internal"
-        : headRepository.visibility === "public"));
+    repositoryVisibilityMatchesFlagV1(
+      headRepository.private,
+      headRepository.visibility,
+    );
   if (
     !gatePositiveId(row.id) || !gatePositiveId(row.run_number) ||
     !gatePositiveId(row.run_attempt) || createdAt === null ||

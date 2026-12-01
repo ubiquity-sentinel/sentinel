@@ -28,6 +28,18 @@ export function repositoryVisibilityV1(body: unknown): TargetVisibilityV1 {
   return "unknown";
 }
 
+/** Check that the optional wire visibility agrees with a repository's private flag. */
+export function repositoryVisibilityMatchesFlagV1(
+  flag: unknown,
+  visibility: unknown,
+): boolean {
+  return typeof flag === "boolean" &&
+    (visibility === undefined ||
+      (flag
+        ? visibility === "private" || visibility === "internal"
+        : visibility === "public"));
+}
+
 /** The closed reason a host proven private skips a public target. */
 export const PUBLIC_TARGET_REASON = "public_repository";
 
