@@ -70,7 +70,6 @@ export function initial<Binding extends PrivateGateExecutionBindingV1>(
     canonical: null,
     duplicates: [],
     receipt: null,
-    commentId: null,
   };
 }
 

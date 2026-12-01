@@ -69,6 +69,5 @@ export function observedPrivateGateRow(
     duplicates: [...new Set([...value.duplicates, ...duplicates])]
       .filter((id) => id !== canonical.id).sort((a, b) => a - b),
     receipt: receipt ?? (sameRun ? value.receipt : null),
-    commentId: sameRun ? value.commentId : null,
   });
 }

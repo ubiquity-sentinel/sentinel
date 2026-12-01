@@ -125,7 +125,6 @@ export function allowsPrivateGateStateTransition(
     ) {
       return false;
     }
-    if (before.commentId !== null && after.commentId === null) return false;
   }
   return true;
 }

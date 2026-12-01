@@ -4,6 +4,7 @@ import { portError, portOk } from "../../src/contracts/ports.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
+  PrivateGateLandedCommentV1,
   PrivateGateLandingV1,
   PrivateGateMergeProofV1,
   PrivateGateReceiptV1,
@@ -79,6 +80,7 @@ function enroll(
   recordLanding: NonNullable<PrivateGateDeliveryPortV1["recordLanding"]> = () =>
     Promise.resolve(portOk(undefined)),
   evaluateBase?: PrivateGateDeliveryPortV1["evaluateBase"],
+  publishLandedComment?: PrivateGateDeliveryPortV1["publishLandedComment"],
 ) {
   const calls: { mode: "advance" | "verify"; subject: PrivateGateSubjectV1 }[] =
     [];
@@ -94,6 +96,9 @@ function enroll(
           },
           recordLanding,
           ...(evaluateBase === undefined ? {} : { evaluateBase }),
+          ...(publishLandedComment === undefined
+            ? {}
+            : { publishLandedComment }),
         }
         : undefined,
   });
@@ -375,6 +380,7 @@ Deno.test("a different actor, head or destination on a gated intent enters ordin
       "other actor",
       "newer head",
       "other branch",
+      "off-tip App landing",
       "unknown actor",
       "exact App landing",
     ] as const
@@ -385,15 +391,28 @@ Deno.test("a different actor, head or destination on a gated intent enters ordin
         checks: noCi(),
       });
       const landings: PrivateGateLandingV1[] = [];
-      enroll(rig, () => {
-        throw new Error("a merged PR must not request a gate");
-      }, (landing, observation) => {
-        if (observation.baseRef !== "development") {
-          return Promise.resolve(portOk("other_destination"));
-        }
-        landings.push(landing);
-        return Promise.resolve(portOk(undefined));
-      });
+      const comments: PrivateGateLandedCommentV1[] = [];
+      enroll(
+        rig,
+        () => {
+          throw new Error("a merged PR must not request a gate");
+        },
+        (landing, observation) => {
+          if (observation.baseRef !== "development") {
+            return Promise.resolve(portOk("other_destination"));
+          }
+          if (scenario === "off-tip App landing") {
+            return Promise.resolve(portOk("off_tip"));
+          }
+          landings.push(landing);
+          return Promise.resolve(portOk(undefined));
+        },
+        undefined,
+        (subject) => {
+          comments.push(subject);
+          throw new Error("fixture comment unavailable");
+        },
+      );
       try {
         const state = await rig.store.readRepair();
         assert.ok(state.ok && state.value.status === "found");
@@ -442,6 +461,9 @@ Deno.test("a different actor, head or destination on a gated intent enters ordin
         if (scenario === "unknown actor") {
           assert.equal(work.intent?.kind, "merge");
           assert.equal(finished.releaseRequests.length, 0);
+        } else if (scenario === "off-tip App landing") {
+          assert.equal(work.nextStep, "blocked");
+          assert.equal(finished.releaseRequests.length, 0);
         } else {
           assert.notEqual(work.nextStep, "blocked");
           assert.equal(finished.releaseRequests.length, 1);
@@ -452,6 +474,23 @@ Deno.test("a different actor, head or destination on a gated intent enters ordin
         }
         assert.equal(landings.length, scenario === "exact App landing" ? 1 : 0);
         assert.equal(rig.github.calls.includes("merge"), false);
+        const ordinary = scenario !== "unknown actor" &&
+          scenario !== "exact App landing";
+        assert.equal(comments.length, ordinary ? 1 : 0);
+        if (ordinary) {
+          assert.equal(comments[0].pullNumber, 7);
+          assert.equal(
+            comments[0].head,
+            scenario === "newer head" ? SHA2 : SHA3,
+          );
+          assert.equal(
+            comments[0].reference?.requestKey,
+            scenario === "newer head" ? undefined : "b".repeat(64),
+          );
+          rig.clock.advance(CHECK_POLL_MS);
+          await rig.entry();
+          assert.equal(comments.length, 1);
+        }
       } finally {
         await rig.ctx.cleanup();
       }

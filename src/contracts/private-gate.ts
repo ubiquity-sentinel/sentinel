@@ -235,12 +235,20 @@ export interface PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ): Promise<PrivateGateBaseDecisionV1>;
+  /** Best-effort publication of a verdict the trusted maintenance pass verified. */
+  publishVerdictComment?(receipt: PrivateGateReceiptV1): Promise<void>;
+  /** Best-effort comment after an ordinary, independently verified landing. */
+  publishLandedComment?(subject: PrivateGateLandedCommentV1): Promise<void>;
   /** Records a landing after its immutable parents and tree were observed. */
   recordLanding?(
     landing: PrivateGateLandingV1,
     observation: { baseRef: string; parents: readonly GitSha[] },
   ): Promise<PortResultV1<void | "other_destination" | "off_tip">>;
 }
+
+export type PrivateGateLandedCommentV1 =
+  & Pick<PrivateGateLandingV1, "workId" | "pullNumber" | "head" | "base">
+  & { reference?: PrivateGateMergeReceiptReferenceV1 };
 
 export const PRIVATE_GATE_SENDS_PER_GENERATION = 2;
 
@@ -265,7 +273,6 @@ export interface PrivateGateStateV1<
   landing?: PrivateGateLandingV1;
   /** The first repair that requested this base attribution, for accounting. */
   attributionWorkId?: string;
-  commentId: number | null;
   /** A fully verified run whose deterministic ref survived its journal. */
   adopted?: true;
   /** A completed generation that supplied neither a pass nor an executed failure. */
@@ -280,28 +287,6 @@ export function privateGateRequestPending(
   return state.receipt === null && state.unproven === undefined &&
     state.abandoned === undefined;
 }
-
-/** One comment across all tested bases and run attempts of a published head. */
-export interface PrivateGateCommentStateV1 {
-  version: 1;
-  key: string;
-  run: PrivateGateRunV1;
-  passId: string;
-  at: number;
-  commentId: number | null;
-  /** The exact comment body is bound before publication. */
-  outcome?: PrivateGateReceiptV1["outcome"];
-  /** Exact bodies a superseded claim may already have published. */
-  previousBodies?: readonly string[];
-  /** Known comment confirmed deleted before reserving a replacement. */
-  replaces?: number;
-  settled: boolean;
-}
-
-export type PrivateGateCommentAddressV1 = Pick<
-  PrivateGateBindingV1,
-  "target" | "pullNumber" | "head"
->;
 
 export interface PrivateGateRevisionV1<T> {
   revision: GitSha | null;
@@ -342,14 +327,10 @@ export interface PrivateGateStoreV1 {
   ): Promise<
     PortResultV1<readonly PrivateGateStateV1<PrivateGateExecutionBindingV1>[]>
   >;
-  readComment(address: PrivateGateCommentAddressV1): Promise<
-    PortResultV1<PrivateGateRevisionV1<PrivateGateCommentStateV1>>
-  >;
-  writeComment(
-    address: PrivateGateCommentAddressV1,
-    expectedRevision: GitSha | null,
-    next: PrivateGateCommentStateV1,
-  ): Promise<PortResultV1<PrivateGateWriteV1>>;
+  listForRepair?(
+    targetId: number,
+    workId: string,
+  ): Promise<PortResultV1<readonly PrivateGateStateV1[]>>;
 }
 
 export interface PrivateGateDefaultTipV1 {
@@ -413,22 +394,5 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1<Binding>,
     run: PrivateGateRunV1,
   ): Promise<PrivateGateVerificationV1<Binding>>;
-  commentDeleted(
-    request: PrivateGateRequestV1,
-    id: number,
-  ): Promise<PortResultV1<boolean>>;
-  recoverComment(
-    request: PrivateGateRequestV1,
-    claim: PrivateGateCommentStateV1,
-    beforeCleanup: PrivateGateWriteGuardV1,
-  ): Promise<PortResultV1<number | null>>;
-  publishComment(
-    request: PrivateGateRequestV1,
-    receipt: PrivateGateReceiptV1,
-    knownId: number | null,
-    beforeWrite: PrivateGateWriteGuardV1,
-    replaces?: number,
-    beforeCleanup?: PrivateGateWriteGuardV1,
-    previousBodies?: readonly string[],
-  ): Promise<PortResultV1<number>>;
+  publishComment(receipt: PrivateGateReceiptV1): Promise<PortResultV1<void>>;
 }

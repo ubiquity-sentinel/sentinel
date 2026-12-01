@@ -229,8 +229,8 @@ export async function readFinalizedPrivateGateMinutes(
     }
     observedRequests.push(...history.value);
     if (!closing) continue;
-    const receipts = history.value.flatMap(({ receipt, commentId, landing }) =>
-      landing !== undefined && commentId !== null &&
+    const receipts = history.value.flatMap(({ receipt, landing }) =>
+      landing !== undefined &&
         receiptMatches(receipt, work, target) &&
         landing.reference.requestKey === receipt.request.key &&
         landing.reference.runId === receipt.run.id &&

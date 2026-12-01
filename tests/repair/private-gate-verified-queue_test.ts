@@ -135,6 +135,7 @@ async function fixture(options: {
   highNeedsReview?: boolean;
   count?: number;
   candidateLane?: (clock: Clock) => PrivateGateDeliveryPortV1;
+  publishVerdictComment?: PrivateGateDeliveryPortV1["publishVerdictComment"];
   gateOutcome?: (issue: number, mode: "advance" | "verify") => GateOutcome;
 } = {}) {
   const count = options.count ?? 2;
@@ -226,6 +227,9 @@ async function fixture(options: {
   const calls: { issue: number; mode: "advance" | "verify" }[] = [];
   const landings: PrivateGateLandingV1[] = [];
   const gate: PrivateGateDeliveryPortV1 = {
+    ...(options.publishVerdictComment === undefined
+      ? {}
+      : { publishVerdictComment: options.publishVerdictComment }),
     evaluate: (subject, mode) => {
       calls.push({ issue: subject.issueNumber, mode });
       return gateDecision(
@@ -361,6 +365,23 @@ Deno.test("private gate launcher leaves potentially contested merge intents for 
   assert.deepEqual((await rig.snapshot()).reservations, before.reservations);
   assert.ok(rig.calls.length > 0);
   assert.ok(rig.calls.every(({ mode }) => mode === "verify"));
+});
+
+Deno.test("an unavailable verdict comment does not change the verified candidate election", async () => {
+  const attempted: number[] = [];
+  const rig = await fixture({
+    publishVerdictComment: (receipt) => {
+      attempted.push(receipt.request.binding.issueNumber);
+      throw new Error("fixture comment provider unavailable");
+    },
+  });
+  const actions = await rig.launcher();
+  assert(attempted.length > 0);
+  assert.match(actions.join("\n"), /private_gate_runtime_election/);
+  assert.deepEqual(mergeIntentOwners(rig.writes), []);
+  await rig.runtime();
+  assert.deepEqual(mergeIntentOwners(rig.writes), [LOW]);
+  assert.deepEqual(rig.github.merged, [pullNumber(LOW)]);
 });
 
 Deno.test("private gate launcher leaves ordinary oldest-first delivery when enrollment is off", async () => {

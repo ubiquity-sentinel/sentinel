@@ -18,7 +18,6 @@ import {
   CI_LOG_TAIL_BYTES,
   MAX_CI_CHECK_SHARE_CHARS,
 } from "../../src/repair/ci-evidence-types.ts";
-import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
 import { DenoGitRunner } from "../../src/state/state-git.ts";
 import { makeRemoteCtx, testGitEnv } from "../state/helpers.ts";
@@ -822,135 +821,92 @@ Deno.test("private gate keeps a true red failure when its log redirect is untrus
   assert(!calls.some(({ url }) => url.href === redirect));
 });
 
-const COMMENT_ID = 707;
-const COMMENT_LIST = `${TARGET_SCOPE}/issues/10/comments`;
-const COMMENT = `${TARGET_SCOPE}/issues/comments/${COMMENT_ID}`;
-const MARKER = `<!-- sentinel-private-gate:v1:${TARGET.id}:10:${HEAD} -->`;
-
-function commentWire(body: string, id = COMMENT_ID) {
-  return {
-    id,
-    body,
-    issue_url: `https://api.github.com${TARGET_SCOPE}/issues/10`,
-    user: { id: APP.id, login: APP.login, type: "Bot" },
-    performed_via_github_app: { id: APP.appId },
-  };
-}
-
-async function commentRestart(
-  t: Deno.TestContext,
-  scenario: "ordinary" | "duplicate" | "stale replacement" | "never applied",
-  checkDispatch = false,
-) {
+Deno.test("private gate abandons a refused generation and retains a lost POST on its successor", async () => {
   const initial = await request();
-  let exact = initial;
-  let dispatches = 0;
-  let refuseTip = false;
-  let staged = false;
-  let nextCommentId = COMMENT_ID;
-  const replacementId = COMMENT_ID + (scenario === "duplicate" ? 2 : 1);
-  let attempt = RUN.attempt;
-  let now = 100;
-  const comments = new Map<number, ReturnType<typeof commentWire>>();
-  let staleList = false;
-  let omitAfterRecovery = false;
-  let loseBeforeApply = false;
-  let losePatch = false;
-  const { remote, calls } = fixture(exact, ({ url, method, body }) => {
+  const successor = await privateGateRequestForGeneration(initial, 1);
+  const staged = new Set<string>();
+  let refuseTip = true;
+  let issuedRef: string | null = null;
+  let commentReads = 0;
+  const { remote } = fixture(initial, ({ url, method, body }) => {
+    const path = url.pathname;
     if (
-      refuseTip &&
-      url.pathname === `${GATE_SCOPE}/git/ref/heads/${DEFAULT_TIP.branch}`
+      path === GATE_SCOPE + "/git/ref/heads/" + DEFAULT_TIP.branch && refuseTip
     ) {
       return json({}, 503);
     }
-    if (url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}`) {
-      if (!staged) return json({}, 404);
-      return json({
-        ref: `refs/heads/${exact.ref}`,
-        object: { sha: COMMIT, type: "commit" },
-      });
+    if (path.startsWith(GATE_SCOPE + "/git/ref/heads/sentinel-gates/")) {
+      const ref = path.slice((GATE_SCOPE + "/git/ref/heads/").length);
+      return staged.has(ref)
+        ? json({
+          ref: "refs/heads/" + ref,
+          object: { type: "commit", sha: COMMIT },
+        })
+        : json({}, 404);
     }
     if (
-      url.pathname ===
-        `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/dispatches`
+      path ===
+        GATE_SCOPE + "/actions/workflows/" + WORKFLOW_ID + "/dispatches" &&
+      method === "POST"
     ) {
-      dispatches++;
-      if (checkDispatch) {
-        throw new Error("fixture loses an issued dispatch reply");
-      }
-      return json({ workflow_run_id: RUN.id });
+      assert.equal(issuedRef, null);
+      issuedRef = JSON.parse(body ?? "{}").ref;
+      throw new Error("fixture loses the reply to an issued dispatch");
+    }
+    if (path === GATE_SCOPE + "/actions/runs") {
+      const listed = issuedRef && url.searchParams.get("branch") === issuedRef
+        ? [runWire(issuedRef)]
+        : [];
+      return json({ total_count: listed.length, workflow_runs: listed });
     }
     if (
-      url.pathname === `${GATE_SCOPE}/actions/runs` &&
-      dispatches === 0
+      issuedRef && (path === GATE_SCOPE + ATTEMPT ||
+        path === GATE_SCOPE + "/actions/runs/" + RUN.id)
     ) {
-      return json({ total_count: 0, workflow_runs: [] });
+      return json(runWire(issuedRef));
     }
-    if (url.pathname === COMMENT_LIST && method === "GET") {
-      const listed = staleList ? [] : [...comments.values()].reverse();
-      staleList = omitAfterRecovery;
-      omitAfterRecovery = false;
-      return json(listed);
-    }
-    const runPath = `${GATE_SCOPE}/actions/runs/${RUN.id}`;
-    const attemptPath = `${runPath}/attempts/${attempt}`;
-    const run = runWire(exact.ref, { run_attempt: attempt });
-    if ([runPath, attemptPath].includes(url.pathname)) return json(run);
-    if (url.pathname === attemptPath + "/jobs") {
+    if (issuedRef && path === GATE_SCOPE + ATTEMPT + "/jobs") {
       return json({
         total_count: 2,
-        jobs: [
-          jobWire(exact.ref, 11, "validate", { run_attempt: attempt }),
-          jobWire(exact.ref, 12, "test", { run_attempt: attempt }),
-        ],
+        jobs: [jobWire(issuedRef), jobWire(issuedRef, 12, "test")],
       });
     }
-    if (
-      url.pathname === `${GATE_SCOPE}/actions/runs`
-    ) {
-      return json({ total_count: 1, workflow_runs: [run] });
-    }
-    if (url.pathname.startsWith(TARGET_SCOPE + "/issues/comments/")) {
-      const id = Number(url.pathname.split("/").at(-1));
-      let comment = comments.get(id);
-      if (!comment) return json({}, 404);
-      if (method === "PATCH") {
-        comment = commentWire(JSON.parse(body ?? "{}").body, id);
-        comments.set(id, comment);
-        if (losePatch) {
-          losePatch = false;
-          throw new Error("fixture loses the applied comment PATCH response");
-        }
-      }
-      if (method === "DELETE") {
-        comments.delete(id);
-        return new Response(null, { status: 204 });
-      }
-      return json(comment);
-    }
-    if (url.pathname === COMMENT_LIST && method === "POST") {
-      if (loseBeforeApply) {
-        loseBeforeApply = false;
-        throw new Error("fixture drops the comment POST before applying it");
-      }
-      const comment = commentWire(
-        JSON.parse(body ?? "{}").body,
-        nextCommentId++,
-      );
-      comments.set(comment.id, comment);
-      throw new Error("fixture loses the comment POST response");
+    if (path === TARGET_SCOPE + "/issues/10/comments") {
+      commentReads++;
+      return json({}, 503);
     }
   });
+
   const root = await Deno.makeTempDir({
-    prefix: "sentinel-private-gate-restart-",
+    prefix: "private-gate-journal-restart-",
   });
   try {
-    const repo = await makeRemoteCtx(root, testGitEnv(root));
-    const makeStore = () =>
+    const repository = await makeRemoteCtx(root, testGitEnv(root));
+    const store = () =>
       new GitPrivateGateStore({
-        scratchDir: `${root}/journal`,
-        remoteUrl: repo.remoteUrl,
+        scratchDir: root + "/journal",
+        remoteUrl: repository.remoteUrl,
         runner: new DenoGitRunner(root),
+      });
+    const controller = (id: string) =>
+      createPrivateGateController({
+        enrollment: ENROLLMENT,
+        store: store(),
+        clock: { now: () => 100 },
+        pass: { id, startedAt: 100 },
+        remote,
+        validate: allowWrite,
+        git: {
+          prepare: () =>
+            Promise.resolve(
+              portOk({ request: initial, defaultTip: DEFAULT_TIP }),
+            ),
+          stage: async (_enrollment, plan, guard) => {
+            const admitted = await guard();
+            if (admitted.ok) staged.add(plan.request.ref);
+            return admitted;
+          },
+        },
       });
     const subject: PrivateGateSubjectV1 = {
       workId: BINDING.workId,
@@ -962,232 +918,41 @@ async function commentRestart(
       baseRef: BINDING.baseRef,
       headRef: BINDING.headRef,
     };
-    const worker = (id: string) =>
-      createPrivateGateController({
-        enrollment: ENROLLMENT,
-        remote,
-        store: makeStore(),
-        clock: { now: () => now },
-        pass: { id, startedAt: now },
-        validate: allowWrite,
-        git: {
-          prepare: () =>
-            Promise.resolve(
-              portOk({ request: initial, defaultTip: DEFAULT_TIP }),
-            ),
-          stage: () => {
-            staged = true;
-            return allowWrite();
-          },
-        },
-      });
-    if (checkDispatch) {
-      refuseTip = true;
-      await worker("refused").evaluate(subject, "advance");
-      const refused = await makeStore().read(exact.key);
-      assert(refused.ok && refused.value.value);
-      assert.deepEqual(refused.value.value.abandoned, { passId: "refused" });
-      assert.deepEqual(refused.value.value.sends, []);
-      assert.equal(dispatches, 0);
-      exact = await privateGateRequestForGeneration(initial, 1);
-      staged = false;
-      refuseTip = false;
-    }
+    assert.deepEqual(
+      await controller("refused").evaluate(subject, "advance"),
+      { kind: "waiting", reason: "github_unavailable" },
+    );
+    const older = await store().read(initial.key);
+    assert(older.ok && older.value.value?.abandoned?.passId === "refused");
+    assert.deepEqual(older.value.value.sends, []);
+    assert.equal(issuedRef, null);
+    refuseTip = false;
     assert.equal(
-      (await worker("dispatch").evaluate(subject, "advance")).kind,
+      (await controller("issued").evaluate(subject, "advance")).kind,
       "waiting",
     );
-    assert.equal(
-      (await worker("lost-comment").evaluate(subject, "advance")).kind,
-      "waiting",
-    );
-    assert.equal(
-      (await worker("read-only").evaluate(subject, "verify")).kind,
-      "waiting",
-    );
-    if (scenario === "duplicate") {
-      now += REVIEW_BOUND_MS;
-      staleList = true;
-      assert.equal(
-        (await worker("second-lost-comment").evaluate(subject, "advance")).kind,
-        "waiting",
-      );
-      assert.deepEqual([...comments.keys()], [COMMENT_ID, COMMENT_ID + 1]);
+    const issued = await store().read(successor.key);
+    assert(issued.ok && issued.value.value?.sends.length === 1);
+    assert.equal(issued.value.value.sends[0].runId, null);
+    assert.equal(issuedRef, successor.ref);
 
-      const wrongId = COMMENT_ID + 10;
-      comments.set(wrongId, commentWire(MARKER + "\nwrong body", wrongId));
-      const offset = calls.length;
-      assert.equal(
-        (await worker("conflicting-comment").evaluate(subject, "advance")).kind,
-        "waiting",
-      );
-      assert(calls.slice(offset).every(({ method }) => method === "GET"));
-      assert.equal(comments.size, 3);
-      comments.delete(wrongId);
-      now += REVIEW_BOUND_MS;
-    }
-    const accepted = await worker("recover-comment").evaluate(
-      subject,
-      "advance",
-    );
-    assert(accepted.kind === "passed");
+    const accepted = await controller("settled").evaluate(subject, "advance");
+    assert.equal(accepted.kind, "passed");
+    assert.equal(accepted.receipt.request.key, successor.key);
     assert.equal(
       accepted.receipt.url,
-      `https://github.com/${GATE.fullName}${ATTEMPT}`,
+      "https://github.com/" + GATE.fullName + ATTEMPT,
     );
-    assert.deepEqual(
-      await worker("verify").evaluate(subject, "verify"),
-      accepted,
-    );
-    const journal = await makeStore().read(exact.key);
-    assert(journal.ok && journal.value.value);
-    assert.equal(journal.value.value.commentId, COMMENT_ID);
-    assert.deepEqual([...comments.keys()], [COMMENT_ID]);
-    assert.equal(dispatches, 1);
-    assert.equal(
-      calls.filter(({ url, method }) =>
-        url.pathname === COMMENT_LIST && method === "POST"
-      ).length,
-      scenario === "duplicate" ? 2 : 1,
-    );
-    if (scenario === "duplicate" || checkDispatch) {
-      assert.equal(journal.value.value.sends.length, 1);
-      if (checkDispatch) assert.equal(journal.value.value.sends[0].runId, null);
-      return;
-    }
-    await t.step(
-      "confirms a deleted comment and recovers exactly one replacement after a lost POST reply",
-      async () => {
-        comments.clear();
-        const offset = calls.length;
-        assert.equal(
-          (await worker("replace-comment").evaluate(subject, "advance")).kind,
-          "waiting",
-        );
-        const recovery = await worker("recover-replacement").evaluate(
-          subject,
-          "advance",
-        );
-        assert.deepEqual(recovery, accepted);
-        const saved = await makeStore().read(exact.key);
-        assert(saved.ok && saved.value.value);
-        assert.equal(saved.value.value.commentId, replacementId);
-        const replacementCalls = calls.slice(offset);
-        const missing = replacementCalls.findIndex(({ url, method }) =>
-          url.pathname === COMMENT && method === "GET"
-        );
-        const posts = replacementCalls.filter(({ url, method }) =>
-          url.pathname === COMMENT_LIST && method === "POST"
-        );
-        assert(missing >= 0 && missing < replacementCalls.indexOf(posts[0]));
-        assert.equal(posts.length, 1);
-        assert.equal(dispatches, 1);
-      },
-    );
-    await t.step(
-      "a lost replacement is recovered before rebinding to a newer attempt",
-      async () => {
-        comments.clear();
-        const strandedId = nextCommentId;
-        loseBeforeApply = scenario === "never applied";
-        assert.equal(
-          (await worker("lost-replacement").evaluate(subject, "advance")).kind,
-          "waiting",
-        );
-        const before = await makeStore().readComment(BINDING);
-        assert(before.ok && before.value.value);
-        assert.equal(before.value.value.commentId, null);
-        assert.equal(before.value.value.replaces, replacementId);
-        assert.equal(before.value.value.settled, false);
-
-        attempt++;
-        now += REVIEW_BOUND_MS;
-        const offset = calls.length;
-        const earlierBody = comments.get(strandedId)?.body;
-        if (scenario === "stale replacement") {
-          staleList = true;
-          losePatch = true;
-        }
-        if (scenario === "ordinary") omitAfterRecovery = true;
-        let recovered = await worker("rerun").evaluate(subject, "advance");
-        if (
-          scenario === "ordinary" || scenario === "stale replacement" ||
-          scenario === "never applied"
-        ) {
-          assert.equal(recovered.kind, "waiting");
-          const pending = await makeStore().readComment(BINDING);
-          assert(
-            pending.ok && pending.value.value?.previousBodies?.length === 1,
-          );
-          if (scenario === "ordinary") {
-            assert.equal(pending.value.value.commentId, strandedId);
-          }
-          recovered = await worker("retry-rerun").evaluate(subject, "advance");
-        }
-        assert.equal(recovered.kind, "passed");
-        assert.equal(recovered.receipt.run.attempt, attempt);
-        const latest = calls.slice(offset);
-        const path = `${TARGET_SCOPE}/issues/comments/${strandedId}`;
-        assert.equal(
-          latest.filter(({ method }) => method === "POST").length,
-          scenario === "never applied" ? 1 : 0,
-        );
-        const readAt = latest.findIndex(({ url, method }) =>
-          url.pathname === path && method === "GET"
-        );
-        const patchAt = latest.findIndex(({ url, method }) =>
-          url.pathname === path && method === "PATCH"
-        );
-        if (scenario === "never applied") {
-          assert.equal(patchAt, -1);
-        } else {
-          assert(readAt >= 0 && patchAt > readAt);
-        }
-        const row = await makeStore().readComment(BINDING);
-        assert(row.ok && row.value.value);
-        assert.equal(row.value.value.commentId, strandedId);
-        assert.equal(row.value.value.run.attempt, attempt);
-        assert.equal(row.value.value.settled, true);
-        assert.deepEqual(
-          await worker("verify-new").evaluate(subject, "verify"),
-          recovered,
-        );
-        if (scenario === "stale replacement") {
-          assert(earlierBody);
-          const olderId = COMMENT_ID - 1;
-          comments.set(olderId, commentWire(earlierBody, olderId));
-          assert.deepEqual(
-            await worker("late-copy").evaluate(subject, "advance"),
-            recovered,
-          );
-          assert.deepEqual([...comments.keys()], [olderId]);
-          assert(comments.get(olderId)?.body.includes(recovered.receipt.url));
-          const journal = await makeStore().read(exact.key);
-          assert(journal.ok && journal.value.value?.commentId === olderId);
-          assert.deepEqual(
-            await worker("verify-late-copy").evaluate(subject, "verify"),
-            recovered,
-          );
-        }
-      },
-    );
+    const verified = await controller("verify").evaluate(subject, "verify");
+    assert.deepEqual(verified, accepted);
+    assert.equal(commentReads, 1);
+    const persisted = await store().read(successor.key);
+    assert(persisted.ok);
+    assert.deepEqual(persisted.value.value?.receipt, accepted.receipt);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
-}
-
-Deno.test("private gate uses exact REST proof across a Git journal restart and replaces a deleted comment", (t) =>
-  commentRestart(t, "ordinary"));
-Deno.test("private gate reconciles duplicate App comments after two lost creates and a stale listing", (t) =>
-  commentRestart(t, "duplicate"));
-Deno.test("private gate keeps the earlier claim while a lost replacement is missing from the listing", (t) =>
-  commentRestart(t, "stale replacement"));
-
-Deno.test("private gate replaces an earlier claim whose create never applied", (t) =>
-  commentRestart(t, "never applied"));
-
-Deno.test("private gate abandons a refused generation and retains a lost POST on its successor", (t) =>
-  commentRestart(t, "ordinary", true));
+});
 
 Deno.test("private gate refuses dispatch from a plan with a moved default branch tip", async () => {
   const exact = await request();
@@ -1224,155 +989,7 @@ Deno.test("private gate refuses an edited task after native dispatch preflight",
   assert(!calls.some(({ method }) => method === "POST"));
 });
 
-Deno.test("private gate recovers a lost comment create and refuses an invalid body on a bound ID", async () => {
-  const exact = await request();
-  const forged = {
-    ...commentWire(MARKER, 999),
-    user: { id: 2, login: "example-user", type: "User" },
-  };
-  const state: { saved?: ReturnType<typeof commentWire> } = {};
-  let writes = 0;
-  const { remote, calls } = fixture(exact, ({ url, method, body }) => {
-    if (url.pathname === COMMENT_LIST && method === "GET") {
-      return json(state.saved === undefined ? [forged] : [forged, state.saved]);
-    }
-    if (url.pathname === COMMENT && method === "GET") return json(state.saved);
-    if (
-      (url.pathname === COMMENT_LIST && method === "POST") ||
-      (url.pathname === COMMENT && method === "PATCH")
-    ) {
-      writes++;
-      state.saved = commentWire(JSON.parse(body ?? "{}").body);
-      // The effect commits, then the HTTP response is lost.
-      throw new Error("sensitive fixture error passed from transport");
-    }
-  });
-  const passed = await remote.verify(exact, RUN);
-  assert.equal(passed.kind, "passed");
-
-  const create = await remote.publishComment(
-    exact,
-    passed.receipt,
-    null,
-    allowWrite,
-  );
-  assert.deepEqual(create, {
-    ok: false,
-    error: { kind: "unavailable", detail: "github_unavailable" },
-  });
-  assert.equal(writes, 1);
-  const body = state.saved?.body ?? "";
-  assert(body.startsWith(MARKER));
-  assert(body.includes(`Tested base \`${BASE}\``));
-  assert(body.includes(`Tree \`${TREE.slice(0, 12)}\``));
-  assert(body.includes(passed.receipt.url));
-  assert.deepEqual(
-    await remote.publishComment(exact, passed.receipt, null, allowWrite),
-    {
-      ok: true,
-      value: COMMENT_ID,
-    },
-  );
-  assert.equal(writes, 1);
-
-  state.saved = commentWire(MARKER + "\nold base");
-  assert.equal(
-    (await remote.publishComment(exact, passed.receipt, COMMENT_ID, allowWrite))
-      .ok,
-    false,
-  );
-  assert.equal(writes, 1);
-  assert.deepEqual(
-    calls.filter(({ method }) => method !== "GET").map(({ method }) => method),
-    ["POST"],
-  );
-});
-
-Deno.test("private gate accepts comment publication only after an independent body and author readback", async () => {
-  const exact = await request();
-  let saved: ReturnType<typeof commentWire> | undefined;
-  const { remote, calls } = fixture(exact, ({ url, method, body }) => {
-    if (url.pathname === COMMENT_LIST && method === "GET") return json([]);
-    if (url.pathname === COMMENT_LIST && method === "POST") {
-      return json(saved = commentWire(JSON.parse(body ?? "{}").body), 201);
-    }
-    if (url.pathname === COMMENT && method === "GET" && saved) {
-      return json({ ...saved, body: MARKER + "\nchanged" });
-    }
-  });
-  const passed = await remote.verify(exact, RUN);
-  assert.equal(passed.kind, "passed");
-  assert.equal(
-    (await remote.publishComment(exact, passed.receipt, null, allowWrite)).ok,
-    false,
-  );
-  assert(
-    calls.some(({ url, method }) =>
-      url.pathname === COMMENT && method === "GET"
-    ),
-  );
-});
-
-Deno.test("private gate refuses conflicting comment IDs, App identity, duplicate markers and stale delivery", async () => {
-  const exact = await request();
-  const initial = fixture(exact).remote;
-  const passed = await initial.verify(exact, RUN);
-  assert.equal(passed.kind, "passed");
-  const commentBindings = [
-    { rows: [commentWire(MARKER)], knownId: 123 },
-    {
-      rows: [
-        {
-          ...commentWire(MARKER),
-          user: { id: 123, login: APP.login, type: "Bot" },
-        },
-      ],
-      knownId: null,
-    },
-    {
-      rows: [
-        {
-          ...commentWire(MARKER),
-          performed_via_github_app: { id: 123 },
-        },
-      ],
-      knownId: null,
-    },
-    { rows: [commentWire(MARKER), commentWire(MARKER, 909)], knownId: null },
-    { rows: [], knownId: null, stalePull: true },
-    { rows: [], knownId: null, staleRun: true },
-  ];
-  for (const bind of commentBindings) {
-    const { remote, calls } = fixture(exact, ({ url, method }) => {
-      if (url.pathname === COMMENT_LIST && method === "GET") {
-        return json(bind.rows);
-      }
-      if (url.pathname === `${TARGET_SCOPE}/pulls/10` && bind.stalePull) {
-        return json({
-          ...pullWire(),
-          base: { ...pullWire().base, sha: COMMIT },
-        });
-      }
-      if (
-        url.pathname === `${GATE_SCOPE}/actions/runs/${RUN.id}` && bind.staleRun
-      ) {
-        return json(runWire(exact.ref, { run_attempt: 2 }));
-      }
-    });
-    assert.equal(
-      (await remote.publishComment(
-        exact,
-        passed.receipt,
-        bind.knownId,
-        allowWrite,
-      )).ok,
-      false,
-    );
-    assert(calls.every(({ method }) => method === "GET"));
-  }
-});
-
-Deno.test("private gate uses executed jobs for its outcome and preserves the exact aggregate for the comment", async (t) => {
+Deno.test("private gate uses executed jobs for its outcome and preserves the exact aggregate", async (t) => {
   const exact = await request();
   for (
     const [workflow, failed] of [
@@ -1382,15 +999,11 @@ Deno.test("private gate uses executed jobs for its outcome and preserves the exa
     ] as const
   ) {
     await t.step(workflow, async () => {
-      let conclusion = String(workflow);
-      const state: { standing: ReturnType<typeof commentWire> | null } = {
-        standing: null,
-      };
-      const { remote, calls } = fixture(exact, ({ url, method, body }) => {
+      const { remote } = fixture(exact, ({ url }) => {
         if (
-          [GATE_SCOPE + ATTEMPT, `${GATE_SCOPE}/actions/runs/${RUN.id}`]
+          [GATE_SCOPE + ATTEMPT, GATE_SCOPE + "/actions/runs/" + RUN.id]
             .includes(url.pathname)
-        ) return json(runWire(exact.ref, { conclusion }));
+        ) return json(runWire(exact.ref, { conclusion: workflow }));
         if (url.pathname === GATE_SCOPE + ATTEMPT + "/jobs") {
           return json({
             total_count: 2,
@@ -1408,37 +1021,10 @@ Deno.test("private gate uses executed jobs for its outcome and preserves the exa
             ],
           });
         }
-        if (url.pathname === COMMENT_LIST) {
-          if (method === "GET") {
-            return json(state.standing ? [state.standing] : []);
-          }
-          state.standing = commentWire(JSON.parse(body ?? "{}").body);
-          return json(state.standing, 201);
-        }
-        if (url.pathname === COMMENT && method === "GET") {
-          return json(state.standing);
-        }
       });
-
       const result = await remote.verify(exact, RUN);
       assert.equal(result.kind, failed ? "failed" : "passed");
       assert.equal(result.receipt.aggregateConclusion, workflow);
-      conclusion = "failure";
-      assert.equal(
-        (await remote.publishComment(exact, result.receipt, null, allowWrite))
-          .ok,
-        false,
-      );
-      assert(!calls.some(({ method }) => method === "POST"));
-      conclusion = workflow;
-      assert.deepEqual(
-        await remote.publishComment(exact, result.receipt, null, allowWrite),
-        { ok: true, value: COMMENT_ID },
-      );
-      assert.match(
-        state.standing?.body ?? "",
-        new RegExp(`gate ${result.kind}\\.`),
-      );
     });
   }
 });

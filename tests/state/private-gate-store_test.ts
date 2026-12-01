@@ -62,7 +62,6 @@ async function rowFor(
     canonical: null,
     duplicates: [],
     receipt: null,
-    commentId: null,
   };
 }
 

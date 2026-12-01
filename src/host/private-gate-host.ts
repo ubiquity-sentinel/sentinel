@@ -17,6 +17,8 @@ import {
 import type {
   PrivateGateDeliveryPortV1,
   PrivateGateGitV1,
+  PrivateGateLandedCommentV1,
+  PrivateGateReceiptV1,
   PrivateGateRepositoryV1,
   PrivateGateSettlementInputV1,
   PrivateGateStoreV1,
@@ -47,6 +49,11 @@ import { SENTINEL_APP_ID, SENTINEL_APP_SLUG } from "./hosted-app-grant.ts";
 import { isLocalRepairIssue } from "./local-github.ts";
 import { createPrivateGateController } from "./private-gate-controller.ts";
 import {
+  createPrivateGateCommentPublisher,
+  publishPrivateGateTargetComment,
+  savedPrivateGateLandedVerdict,
+} from "./private-gate-controller-comment.ts";
+import {
   consumePrivateGateTokenFileV1,
   PRIVATE_GATE_TOKEN_FILE_ENV,
 } from "./private-gate-token.ts";
@@ -74,7 +81,8 @@ export interface PrivateGateHostV1 {
 interface PrivateGateHostOptionsV1 {
   profile: HostedControllerProfileV1;
   registry: PrivateGateRegistryV1;
-  mode: "advance" | "verify";
+  mode: "advance" | "maintenance" | "verify";
+  reportCommentFailure?: (pullNumber: number) => void;
   gateToken(id: number): string | undefined;
   clock: Clock;
   pass: { id: string; startedAt: number };
@@ -165,12 +173,7 @@ export function createPrivateGateHostV1(
         deadlineMs: Math.min(request.deadlineMs ?? remaining, remaining),
       });
     };
-    const privateHttp: HttpTransportV1 = async (request: HttpRequestV1) => {
-      if (input.mode === "verify" && request.method !== "GET") {
-        throw new PrivateGateHttpNotSent(
-          "private gate verify transport is read-only",
-        );
-      }
+    const scopedHttp: HttpTransportV1 = async (request: HttpRequestV1) => {
       const authorization = request.headers.get("authorization");
       const scope = authorization === `Bearer ${targetToken}`
         ? targetScope
@@ -201,6 +204,14 @@ export function createPrivateGateHostV1(
         }
       }
       return result;
+    };
+    const privateHttp: HttpTransportV1 = (request) => {
+      if (input.mode !== "advance" && request.method !== "GET") {
+        throw new PrivateGateHttpNotSent(
+          "private gate verify transport is read-only",
+        );
+      }
+      return scopedHttp(request);
     };
     const tokenFor = (repo: PrivateGateRepositoryV1): string => {
       if (sameRepository(repo, enrollment.target)) return targetToken;
@@ -269,6 +280,24 @@ export function createPrivateGateHostV1(
         ? current
         : portError("unavailable", "private gate deadline elapsed");
     };
+    const remote = createPrivateGateRestV1({
+      tokenFor,
+      http: privateHttp,
+      appAuthor,
+    });
+    const publish = createPrivateGateCommentPublisher(
+      (receipt) =>
+        input.mode === "maintenance"
+          ? publishPrivateGateTargetComment(
+            receipt,
+            enrollment.target,
+            appAuthor,
+            targetToken,
+            scopedHttp,
+          )
+          : remote.publishComment(receipt),
+      input.reportCommentFailure,
+    );
     const coordinator = createPrivateGateController({
       enrollment,
       store: journal,
@@ -280,11 +309,8 @@ export function createPrivateGateHostV1(
             ? (await loadGateGit(writeRemainingMs)).stage(...args)
             : portError("unavailable", "private gate write deadline elapsed"),
       },
-      remote: createPrivateGateRestV1({
-        tokenFor,
-        http: privateHttp,
-        appAuthor,
-      }),
+      remote,
+      publishComment: (receipt) => publish(receipt, "open"),
       clock: input.clock,
       pass: input.pass,
       validate,
@@ -295,7 +321,7 @@ export function createPrivateGateHostV1(
         evaluate: (subject, mode) =>
           coordinator.evaluate(
             subject,
-            input.mode === "verify" ? "verify" : mode,
+            input.mode === "advance" ? mode : "verify",
           ),
         ...(input.mode === "advance"
           ? {
@@ -314,14 +340,37 @@ export function createPrivateGateHostV1(
         evaluateBase: (subject, mode) =>
           coordinator.evaluateBase(
             subject,
-            input.mode === "verify" ? "verify" : mode,
+            input.mode === "advance" ? mode : "verify",
           ),
+        ...(input.mode === "maintenance"
+          ? {
+            publishVerdictComment: (receipt: PrivateGateReceiptV1) =>
+              publish(receipt, "open"),
+          }
+          : {}),
+        ...(input.mode === "verify" ? {} : {
+          publishLandedComment: async (subject: PrivateGateLandedCommentV1) => {
+            try {
+              const receipt = await savedPrivateGateLandedVerdict(
+                journal,
+                enrollment.target.id,
+                subject,
+              );
+              if (receipt !== null) await publish(receipt, "landed");
+            } catch {
+              // Proof of the ordinary landing is already durable.
+            }
+          },
+        }),
         recordLanding: (landing, observation) =>
           recordPrivateGateLanding(
             journal,
             enrollment,
             landing,
             observation,
+            input.mode === "verify"
+              ? undefined
+              : (receipt) => publish(receipt, "landed"),
           ),
       },
       readChecks: async (head) => {

@@ -101,7 +101,6 @@ async function seedSentRun(
     canonical: null,
     duplicates: [],
     receipt: null,
-    commentId: null,
     ...(request.binding.kind === "base"
       ? { attributionWorkId: subject.workId }
       : {}),
@@ -201,10 +200,6 @@ async function settleHistoricalJournal(exhaustDeadline: boolean) {
           },
         });
       },
-      commentDeleted: () =>
-        assert.fail("historical settlement does not publish"),
-      recoverComment: () =>
-        assert.fail("historical settlement does not publish"),
       publishComment: () =>
         assert.fail("historical settlement does not publish"),
     };
@@ -351,8 +346,6 @@ Deno.test("trusted repair recovers only a current dispatch-capable request befor
               },
               readRun: () => assert.fail("no acknowledged run"),
               verify: () => assert.fail("no visible run"),
-              commentDeleted: () => assert.fail(),
-              recoverComment: () => assert.fail(),
               publishComment: () => assert.fail(),
             },
           }),
@@ -463,15 +456,11 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
           },
         });
       },
-      commentDeleted: () => Promise.resolve(portOk(false)),
-      recoverComment: () => Promise.resolve(portOk(null)),
-      publishComment: async (request, receipt, known, beforeWrite) => {
-        assert.equal(request.key, candidate.key);
+      publishComment: (receipt) => {
+        assert.equal(receipt.request.key, candidate.key);
         assert.equal(receipt.outcome, "failed");
-        if (known === 34) return portOk(known);
-        assert.ok((await beforeWrite()).ok);
         observed.push("comment");
-        return portOk(34);
+        return Promise.resolve(portOk(undefined));
       },
     };
     const gate = createPrivateGateController({
@@ -508,12 +497,6 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
     assert.equal(rig.model.requests.length, 0);
     const saved = await store.read(candidate.key);
     assert.ok(saved.ok && saved.value.value?.receipt?.outcome === "failed");
-    const claim = await store.readComment({
-      ...subject,
-      target: enrollment.target,
-    });
-    assert.ok(claim.ok && claim.value.value?.settled);
-    assert.equal(claim.value.value.commentId, 34);
     assert.deepEqual(await gate.candidateOwner(subject.baseRef), portOk(null));
     assert.ok(observed.indexOf("verify-base") < observed.indexOf("comment"));
     assert.ok(observed.includes("comment"));
@@ -617,15 +600,11 @@ Deno.test("a terminal candidate frees the lane for a changed workflow before lan
           },
         });
       },
-      commentDeleted: () => Promise.resolve(portOk(false)),
-      recoverComment: () => Promise.resolve(portOk(null)),
-      publishComment: async (request, receipt, known, beforeWrite) => {
-        assert.equal(request.key, previous.key);
+      publishComment: (receipt) => {
+        assert.equal(receipt.request.key, previous.key);
         assert.equal(receipt.outcome, "passed");
-        if (known === 35) return portOk(known);
-        assert.ok((await beforeWrite()).ok);
         effects.push("settle previous comment");
-        return portOk(35);
+        return Promise.resolve(portOk(undefined));
       },
     };
     const connect = (
@@ -689,7 +668,7 @@ Deno.test("a terminal candidate frees the lane for a changed workflow before lan
     ]);
     const old = await readPrior();
     assert.equal(old.landing, undefined);
-    assert.equal(old.commentId, 35);
+    assert.equal(old.receipt?.outcome, "passed");
     const current = await store.readCandidate(
       enrollment.target.id,
       subject.baseRef,
@@ -700,5 +679,125 @@ Deno.test("a terminal candidate frees the lane for a changed workflow before lan
     assert.equal(current.value.value.sends[0]?.runId, 32);
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("a saved verdict retries its failed comment while open and still merges", async () => {
+  const { rig, record } = await ciFirstRig("gate-merge-comment-outage", {
+    nextStep: "delivery",
+    reviewed: true,
+    reviewRounds: 1,
+    checks: { [SHA1]: [], [SHA3]: [] },
+  });
+  try {
+    const nativeReview = (await rig.snapshot()).reviews[0];
+    const taskDigest = nativeReview.taskAcceptance?.taskDigest;
+    const { pr, branch, head, base } = record.target;
+    const issue = record.related.issueNumber;
+    assert(taskDigest && pr && branch && head && base && issue);
+    const subject: PrivateGateSubjectV1 = {
+      workId: record.id,
+      pullNumber: pr,
+      issueNumber: issue,
+      taskDigest,
+      base,
+      head,
+      baseRef: "development",
+      headRef: branch,
+    };
+    const planned = await plannedRequest(subject, "candidate");
+    const run = { id: 71, runNumber: 1, attempt: 1 };
+    const store = new GitPrivateGateStore({
+      scratchDir: rig.ctx.tmp + "/gate-comment-outage",
+      remoteUrl: rig.ctx.remoteUrl,
+    });
+    await seedSentRun(store, planned.request, subject, run, rig.clock.now());
+    const attempts: string[] = [];
+    const remote: PrivateGateRemoteV1 = {
+      checkEnrollment: () => Promise.resolve(portOk({ workflowId: 3 })),
+      stageState: () => assert.fail("a saved run has no staging work"),
+      dispatch: () => assert.fail("a saved run has no dispatch"),
+      listRuns: () => Promise.resolve(portOk([run])),
+      readRun: () => Promise.resolve(portOk(run)),
+      verify: (request, selected) =>
+        Promise.resolve({
+          kind: "passed",
+          receipt: {
+            version: 1,
+            request,
+            run: selected,
+            outcome: "passed",
+            jobs: [{
+              id: 10,
+              name: "validate",
+              runnerId: 8,
+              conclusion: "success",
+            }],
+            url: privateGateRunUrl(request, selected),
+          },
+        }),
+      publishComment: async () => {
+        const saved = await store.read(planned.request.key);
+        assert(saved.ok && saved.value.value?.receipt?.outcome === "passed");
+        if (attempts.length === 0) {
+          assert.equal(taskRecord(await rig.snapshot()).intent, null);
+        }
+        attempts.push("comment");
+        return portError("unavailable", "fixture comment provider unavailable");
+      },
+    };
+    const pass = (id: string) =>
+      createPrivateGateController({
+        enrollment,
+        store,
+        remote,
+        clock: rig.clock,
+        pass: { id, startedAt: rig.clock.now() },
+        validate: () => Promise.resolve(portOk(undefined)),
+        git: {
+          prepare: () => Promise.resolve(portOk(planned)),
+          stage: () => assert.fail("a saved run has no staging work"),
+        },
+      });
+    const pull = rig.github.candidatePullRequests.get(pr)!;
+    rig.github.candidatePullRequests.set(pr, {
+      ...pull,
+      author: rig.github.reviewerIdentity,
+    });
+    const merge = rig.github.mergePullRequest.bind(rig.github);
+    let merges = 0;
+    Object.assign(rig.github, {
+      publicationIdentity: rig.github.reviewerIdentity,
+      readCommitParents: () => Promise.resolve(portOk([base, head])),
+      readCommitTree: () => Promise.resolve(portOk(SHA4)),
+      mergePullRequest: (request: Parameters<typeof merge>[0]) => {
+        attempts.push("merge");
+        if (++merges === 1) {
+          return Promise.resolve(
+            portError("unavailable", "fixture merge refused once"),
+          );
+        }
+        return merge(request);
+      },
+    });
+    const runPass = async (id: string) => {
+      const gate = pass(id);
+      Object.assign(rig.github, {
+        privateGate: Object.assign(gate, {
+          recordLanding: () => Promise.resolve(portOk(undefined)),
+        }),
+      });
+      await rig.entry();
+    };
+    await runPass("comment-unavailable");
+    assert.deepEqual(attempts, ["comment", "merge"]);
+    assert.equal(rig.github.candidatePullRequests.get(pr)?.state, "open");
+    rig.clock.advance(CHECK_POLL_MS);
+    await runPass("retry-open");
+    assert.deepEqual(attempts, ["comment", "merge", "comment", "merge"]);
+    assert.equal(rig.github.candidatePullRequests.get(pr)?.state, "merged");
+    assert.equal((await rig.snapshot()).releaseRequests.length, 1);
+  } finally {
+    await rig.ctx.cleanup();
   }
 });

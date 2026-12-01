@@ -4,6 +4,7 @@ import {
   type RepairStateSnapshotV1,
 } from "../src/contracts/state-snapshots.ts";
 import type { WorkRecordV1 } from "../src/contracts/work-record.ts";
+import { privateGateCommentFailureText } from "../src/repair/private-gate-comment-line.ts";
 import { queueRecordProtected } from "./hosted-autonomy-queue-context.ts";
 import { parseQueueIntent } from "./hosted-autonomy-queue-intent.ts";
 import { readRepairLedgerV1 } from "../src/state/state-repair-ledger.ts";
@@ -142,6 +143,7 @@ export async function emitHostedParkSummary(
   state: Pick<StateReadView, "readRepair">,
   path: string | null,
   actions: readonly string[] = [],
+  gateCommentFailures: readonly number[] = [],
 ): Promise<void> {
   if (path === null || path.length === 0) return;
   let summary =
@@ -157,6 +159,11 @@ export async function emitHostedParkSummary(
     }
   } catch {
     // Do not copy raw diagnostics to the summary.
+  }
+  if (gateCommentFailures.length > 0) {
+    summary += "\n" + gateCommentFailures.map(privateGateCommentFailureText)
+      .map((line) => "- " + line).join("\n") +
+      "\n";
   }
   try {
     await Deno.writeTextFile(path, summary, { append: true });

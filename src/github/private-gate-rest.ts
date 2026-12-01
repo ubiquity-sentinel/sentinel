@@ -4,13 +4,10 @@ import type {
   PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
-  PrivateGateWriteGuardV1,
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
-  privateGateCommentDeleted,
   publishPrivateGateComment,
-  recoverPrivateGateComment,
 } from "./private-gate-comment.ts";
 import {
   gateWorkflowPath,
@@ -224,74 +221,14 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async commentDeleted(request, id) {
+    async publishComment(receipt) {
       try {
-        await requirePrivateGateRequest(request);
-        const target = await open(request.binding.target);
-        return portOk(
-          await privateGateCommentDeleted(
-            target,
-            request,
-            id,
-            options.appAuthor,
-          ),
-        );
+        const target = await open(receipt.request.binding.target);
+        await publishPrivateGateComment(target, receipt, options.appAuthor);
+        return portOk(undefined);
       } catch (error) {
         return portFailure(error);
       }
     },
-
-    async recoverComment(request, claim, beforeCleanup) {
-      try {
-        await requirePrivateGateRequest(request);
-        const target = await open(request.binding.target);
-        return portOk(
-          await recoverPrivateGateComment(
-            target,
-            request,
-            claim,
-            options.appAuthor,
-            commentGuard(beforeCleanup),
-          ),
-        );
-      } catch (error) {
-        return portFailure(error);
-      }
-    },
-
-    async publishComment(
-      request,
-      receipt,
-      knownId,
-      beforeWrite,
-      replaces,
-      beforeCleanup,
-      previousBodies,
-    ) {
-      try {
-        const { target, gate } = await openRequest(request, true);
-        const id = await publishPrivateGateComment(
-          target,
-          gate,
-          request,
-          receipt,
-          knownId,
-          options.appAuthor,
-          commentGuard(beforeWrite),
-          replaces,
-          commentGuard(beforeCleanup ?? beforeWrite),
-          previousBodies,
-        );
-        return portOk(id);
-      } catch (error) {
-        return portFailure(error);
-      }
-    },
-  };
-}
-
-function commentGuard(validate: PrivateGateWriteGuardV1) {
-  return async () => {
-    if (!(await validate()).ok) gateFailure("pull_changed");
   };
 }

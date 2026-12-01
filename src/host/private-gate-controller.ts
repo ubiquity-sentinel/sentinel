@@ -13,6 +13,7 @@ import type {
   PrivateGateExecutionBindingV1,
   PrivateGateGitV1,
   PrivateGatePlanV1,
+  PrivateGateReceiptV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
   PrivateGateRunV1,
@@ -51,11 +52,7 @@ import {
   terminalPrivateGateReceipt,
 } from "./private-gate-observation.ts";
 import { settlePrivateGateTarget } from "./private-gate-settlement.ts";
-import {
-  commentPending,
-  matchesComment,
-  settlePrivateGateComment,
-} from "./private-gate-controller-comment.ts";
+import { createPrivateGateCommentPublisher } from "./private-gate-controller-comment.ts";
 
 const PRIVATE_GATE_DRAINING = "private gate is draining";
 const PRIVATE_GATE_ABANDONED = "private gate request was abandoned";
@@ -80,6 +77,7 @@ export interface PrivateGateControllerDeps {
   pass: { id: string; startedAt: number };
   /** Read the open, authorized pull, live head/base and current admitted task. */
   validate(subject: PrivateGateSubjectV1): Promise<PortResultV1<void>>;
+  publishComment?: (receipt: PrivateGateReceiptV1) => Promise<void>;
 }
 
 /** A pass admits at most one POST per request and never waits for a gate run. */
@@ -93,8 +91,16 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private readonly candidates: ReturnType<
     typeof createPrivateGateCandidateLane
   >;
+  private readonly publishComment: (
+    receipt: PrivateGateReceiptV1,
+  ) => Promise<void>;
   constructor(private readonly deps: PrivateGateControllerDeps) {
     this.candidates = createPrivateGateCandidateLane(deps);
+    const publish = createPrivateGateCommentPublisher((receipt) =>
+      deps.remote.publishComment(receipt)
+    );
+    this.publishComment = deps.publishComment ??
+      ((receipt) => publish(receipt, "open"));
   }
 
   candidateOwner(baseRef: string) {
@@ -110,10 +116,19 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     mode: Mode,
   ): Promise<PrivateGateDecisionV1> {
     const result = await this.evaluateKind(subject, mode, "candidate");
-    if (
-      (result.kind === "passed" || result.kind === "failed") &&
-      result.receipt.request.binding.kind === "base"
-    ) return waiting("private gate result does not bind the candidate");
+    if (result.kind === "passed" || result.kind === "failed") {
+      if (result.receipt.request.binding.kind === "base") {
+        return waiting("private gate result does not bind the candidate");
+      }
+      if (mode !== "verify") {
+        try {
+          const { feedback: _feedback, ...receipt } = result.receipt;
+          await this.publishComment(receipt as PrivateGateReceiptV1);
+        } catch {
+          // The durable verdict still authorizes the ordinary decision.
+        }
+      }
+    }
     return result as PrivateGateDecisionV1;
   }
 
@@ -446,7 +461,6 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       canonical: null,
       duplicates: [],
       receipt: null,
-      commentId: null,
       ...(request.binding.kind === "base"
         ? { attributionWorkId: subject.workId }
         : {}),
@@ -535,9 +549,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     if (result.kind === "unproven") {
       return privateGateUnprovenDecision(result.reason, closed.length + 1);
     }
-    return request.binding.kind === "base"
-      ? result
-      : await this.comment(subject, adopted.value, result);
+    return result;
   }
 
   private async closeUnobservable(
@@ -783,7 +795,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     closed: readonly SavedRequest[],
     proved?: PrivateGateVerificationV1<PrivateGateExecutionBindingV1>,
   ): Promise<GateDecision> {
-    const { validate, remote, store, clock } = this.deps;
+    const { validate, remote, clock } = this.deps;
     const { value } = saved;
     const matchesRun = sameGateValue(canonical, value.canonical);
     const knownReceipt = matchesRun ? value.receipt : null;
@@ -813,15 +825,6 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (knownReceipt === null) {
         return waiting("private gate result awaits durable settlement");
       }
-      if (value.request.binding.kind !== "base") {
-        const comment = await store.readComment(value.request.binding);
-        if (!comment.ok) return waiting(comment.error.detail);
-        const row = comment.value.value;
-        if (
-          !row?.settled || value.commentId !== row.commentId ||
-          !matchesComment(row, value.request, canonical)
-        ) return commentPending();
-      }
       const fresh = await validate(subject);
       return fresh.ok ? result : waiting(fresh.error.detail);
     }
@@ -847,24 +850,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     if (result.kind === "waiting") return result;
 
     const fresh = await validate(subject);
-    if (!fresh.ok) return waiting(fresh.error.detail);
-    return value.request.binding.kind === "base"
-      ? result
-      : await this.comment(subject, observed.value, result);
-  }
-
-  private comment(
-    subject: PrivateGateSubjectV1,
-    saved: SavedRequest,
-    result: GateResult,
-  ): Promise<GateDecision> {
-    return settlePrivateGateComment(
-      this.deps,
-      subject,
-      saved.value,
-      result,
-      (commentId) => this.save(saved.revision, { ...saved.value, commentId }),
-    );
+    return fresh.ok ? result : waiting(fresh.error.detail);
   }
 
   private async save(

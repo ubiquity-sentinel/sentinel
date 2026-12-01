@@ -275,7 +275,6 @@ function state(
       }],
       url: `https://github.com/${GATE.fullName}/actions/runs/${canonical.id}`,
     },
-    commentId: canonical !== null && outcome === "passed" ? 18 : null,
   };
 }
 
@@ -309,7 +308,6 @@ Deno.test("cycle usage attributes shared base runs once and preserves measured p
     request: { ...placeholder.request, binding: { ...workflow, kind: "base" } },
     attributionWorkId: workId,
     receipt: null,
-    commentId: null,
   };
   const { open } = fixture({
     [candidate.request.ref]: [gateRun(candidate, 95)],
@@ -532,7 +530,6 @@ Deno.test("private gate finalizer counts only newly completed, authenticated App
   const pending = state("repair-d", "6", 100, "failed", [101]);
   const unposted = {
     ...state("repair-unposted", "9", 104, "passed"),
-    commentId: null,
   };
   const ambiguous = pinned(state("repair-e", "7", 102, "passed"));
   const unknown = state("repair-f", "8", 103, "passed");

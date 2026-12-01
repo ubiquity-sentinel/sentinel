@@ -23,6 +23,7 @@ import type {
 import { mergedOffTipMessage, queueMayHaveMerged } from "./merge-off-tip.ts";
 import { latestCompletedReview } from "./review-round-cap.ts";
 import { authorizingReceipt } from "./review-gate.ts";
+import { publishPrivateGateOrdinaryLandingComment } from "./private-gate-landing.ts";
 import { clearIntent, markBlocked, setWait } from "./transitions.ts";
 
 /**
@@ -248,7 +249,7 @@ export async function completeHumanMerge(
   }
   if (landed.outcome === "merged_off_tip") {
     const now = deps.clock.now();
-    return persistWork(
+    const blocked = await persistWork(
       deps,
       fresh,
       markBlocked(
@@ -258,6 +259,14 @@ export async function completeHumanMerge(
         now,
       ),
     );
+    if (blocked.kind === "progress") {
+      await publishPrivateGateOrdinaryLandingComment(
+        deps.github.privateGate,
+        current,
+        pull.head,
+      );
+    }
+    return blocked;
   }
   if (landed.outcome !== "merged") {
     return {
@@ -298,7 +307,7 @@ export async function completeHumanMerge(
     deps.github.reviewerIdentity,
     task,
   );
-  return await persistMergedDelivery(
+  const delivered = await persistMergedDelivery(
     deps,
     fresh,
     withProvenance,
@@ -312,4 +321,12 @@ export async function completeHumanMerge(
       },
     },
   );
+  if (delivered.kind === "progress") {
+    await publishPrivateGateOrdinaryLandingComment(
+      deps.github.privateGate,
+      current,
+      pull.head,
+    );
+  }
+  return delivered;
 }

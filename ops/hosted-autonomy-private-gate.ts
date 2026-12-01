@@ -541,6 +541,11 @@ async function readPrivateGateMerge(
           reference,
         )
     ) return { kind: "refused", reason: "private_gate_merge_intent_changed" };
+    try {
+      await gate.publishVerdictComment?.(verified.receipt);
+    } catch {
+      // Keep the exact merge authorization independent of the comment.
+    }
     return { kind: "authorized", reference };
   } catch {
     return { kind: "refused", reason: "private_gate_unavailable" };

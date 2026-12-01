@@ -247,9 +247,8 @@ async function exerciseCandidateLane(
           },
         });
       },
-      commentDeleted: () => Promise.resolve(portOk(false)),
-      recoverComment: () => Promise.resolve(portOk(null)),
-      publishComment: () => Promise.resolve(portOk(91)),
+
+      publishComment: () => Promise.resolve(portOk(undefined)),
     };
     const pass = (id: string, row: PrivateGateEnrollmentV1 = enrollment) => {
       const journal = store();
@@ -356,7 +355,7 @@ async function exerciseCandidateLane(
         portOk(null),
       );
       const saved = await store().read(accepted.receipt.request.key);
-      assert(saved.ok && saved.value.value?.commentId === 91);
+      assert(saved.ok && saved.value.value?.receipt?.outcome === "passed");
       const landing = {
         reference: {
           requestKey: posts[0].key,
