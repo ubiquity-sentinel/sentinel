@@ -28,6 +28,8 @@ First-attempt usage is attributed to the UTC month when each job starts. Reruns 
 
 The controller checks current target admission and the inspected gate default branch as the last reads before creating the staging ref and again before the dispatch POST. GitHub performs those reads and writes in separate requests. A task edit, closed pull request or ref move after the final checks can still cost one run on the old inputs. Its receipt remains bound to the original task, base, head and tested tree. The changed subject requires its own authorization.
 
+A local cooldown, deadline or preflight refusal is recorded as definitely unsent. Dispatch authority is spent when the HTTP request is handed to the transport. A missing or ambiguous answer after that handoff retains the send.
+
 ### Private gate authority at the merge
 
 Every authority-bearing gate path requires owner landing for Sentinel self-repairs from the revision that adds it, including when enrollment is off. The owner-landing policy covers `ops/private-gate-minutes.ts` because its total feeds paid-work admission. `ops/hosted-autonomy-main.ts` attaches the maintenance port and `src/host/hosted-runtime-child.ts` forwards enrollment to repair. Those wiring files rely on the protected executors to make the CI decision. If the port is omitted, the ordinary lane applies its native CI requirements. A caller-supplied receipt reference cannot relax that policy.

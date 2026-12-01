@@ -27,6 +27,7 @@ import {
   gateFailure,
   gateObject,
   gatePositiveId,
+  PrivateGateHttpNotSent,
   privateGateRead,
   PrivateGateReadError,
   type PrivateGateReadOptions,
@@ -38,7 +39,8 @@ export interface PrivateGateRestOptionsV1 extends PrivateGateReadOptions {
 }
 
 function safeReason(error: unknown): string {
-  return error instanceof PrivateGateReadError
+  return error instanceof PrivateGateReadError ||
+      error instanceof PrivateGateHttpNotSent
     ? error.reason
     : "github_unavailable";
 }
@@ -50,7 +52,10 @@ function portFailure(
   return {
     ok: false,
     error: {
-      kind: reason === "github_unavailable" ? "unavailable" : "conflict",
+      kind: reason === "github_unavailable" ||
+          error instanceof PrivateGateHttpNotSent
+        ? "unavailable"
+        : "conflict",
       detail: reason,
     },
   };
@@ -100,7 +105,7 @@ export function createPrivateGateRestV1(
     },
 
     async dispatch(request, beforeWrite, defaultTip) {
-      let issued = false;
+      let attempted = false;
       try {
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
@@ -113,7 +118,7 @@ export function createPrivateGateRestV1(
         await requireGateDefaultTip(gate, defaultTip);
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
-        issued = true;
+        attempted = true;
         const response = await gate.request(
           "POST",
           `/actions/workflows/${request.binding.workflowId}/dispatches`,
@@ -125,7 +130,9 @@ export function createPrivateGateRestV1(
         return portOk(id);
       } catch (error) {
         const failure = portFailure(error);
-        return issued ? failure : { ...failure, notSent: true };
+        return !attempted || error instanceof PrivateGateHttpNotSent
+          ? { ...failure, notSent: true }
+          : failure;
       }
     },
 

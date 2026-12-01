@@ -30,11 +30,15 @@ import {
   type HttpTransportV1,
 } from "../github/http.ts";
 import { closingIssueNumber } from "../github/port-merge-policy.ts";
-import { sameGateRepository } from "../github/private-gate-read.ts";
+import {
+  PrivateGateHttpNotSent,
+  sameGateRepository,
+} from "../github/private-gate-read.ts";
 import { createPrivateGateRestV1 } from "../github/private-gate-rest.ts";
 import { classifyGitHubRateLimit } from "../github/rate-limit.ts";
 import { parseIssueWire, parsePullWire } from "../github/wire.ts";
 import { issueAuthorAdmitted } from "../repair/issue-admission.ts";
+import { OPERATION_MARGIN_MS } from "../repair/loop-bounds.ts";
 import type { GitRunnerV1 } from "../state/mod.ts";
 import { recordPrivateGateLanding } from "../state/private-gate-landing.ts";
 import { GitPrivateGateStore } from "../state/private-gate-store.ts";
@@ -135,6 +139,9 @@ export function createPrivateGateHostV1(
       return held("private gate credential unavailable");
     }
     const remainingMs = () => input.deadline - input.clock.now();
+    // Reserve time to record the result of a staged or attempted write within
+    // the same absolute run and credential deadline.
+    const writeRemainingMs = () => remainingMs() - OPERATION_MARGIN_MS;
     const journal = store ??= new GitPrivateGateStore({
       scratchDir: `${input.scratch}/private-gate`,
       remoteUrl: `https://github.com/${input.profile.repository}.git`,
@@ -145,7 +152,9 @@ export function createPrivateGateHostV1(
 
     const boundedHttp: HttpTransportV1 = (request) => {
       const remaining = remainingMs();
-      if (remaining <= 0) throw new Error("private gate deadline elapsed");
+      if (remaining <= 0) {
+        throw new PrivateGateHttpNotSent("private gate deadline elapsed");
+      }
       return input.http({
         ...request,
         deadlineMs: Math.min(request.deadlineMs ?? remaining, remaining),
@@ -153,7 +162,9 @@ export function createPrivateGateHostV1(
     };
     const privateHttp: HttpTransportV1 = async (request: HttpRequestV1) => {
       if (input.mode === "verify" && request.method !== "GET") {
-        throw new Error("private gate verify transport is read-only");
+        throw new PrivateGateHttpNotSent(
+          "private gate verify transport is read-only",
+        );
       }
       const authorization = request.headers.get("authorization");
       const scope = authorization === `Bearer ${targetToken}`
@@ -161,10 +172,21 @@ export function createPrivateGateHostV1(
         : authorization === `Bearer ${gateToken}`
         ? installation
         : null;
+      if (scope !== null) {
+        const readiness = await Promise.resolve()
+          .then(() => input.cooldownGate.beforeRequest(scope))
+          .catch(() => null);
+        if (!readiness?.ok) {
+          throw new PrivateGateHttpNotSent(
+            "private gate GitHub request deferred",
+          );
+        }
+      }
       if (
-        scope !== null && !(await input.cooldownGate.beforeRequest(scope)).ok
+        request.method === "POST" && request.url.endsWith("/dispatches") &&
+        writeRemainingMs() <= 0
       ) {
-        throw new Error("private gate GitHub reads deferred");
+        throw new PrivateGateHttpNotSent("private gate write deadline elapsed");
       }
       const result = await boundedHttp(request);
       if (scope !== null) {
@@ -209,9 +231,13 @@ export function createPrivateGateHostV1(
     });
     // The workflow parser belongs to an opted-in gate operation. Keep its
     // dependency out of cold ordinary and matrix startup graphs.
-    let gateGit: Promise<PrivateGateGitV1> | undefined;
-    const loadGateGit = () =>
-      gateGit ??= import("./private-gate-git.ts").then(
+    let gateGitModule:
+      | Promise<typeof import("./private-gate-git.ts")>
+      | undefined;
+    const loadGateGit = (
+      gitRemainingMs: () => number,
+    ): Promise<PrivateGateGitV1> =>
+      (gateGitModule ??= import("./private-gate-git.ts")).then(
         ({ createPrivateGateGitV1 }) =>
           createPrivateGateGitV1({
             readRepository: (repo) => readJson(repo, ""),
@@ -225,7 +251,7 @@ export function createPrivateGateHostV1(
               ),
             tempRoot: input.scratch,
             path: input.trustedPath,
-            remainingMs,
+            remainingMs: gitRemainingMs,
           }),
       );
     const validate = async (subject: PrivateGateSubjectV1) => {
@@ -242,8 +268,12 @@ export function createPrivateGateHostV1(
       enrollment,
       store: journal,
       git: {
-        prepare: async (...args) => (await loadGateGit()).prepare(...args),
-        stage: async (...args) => (await loadGateGit()).stage(...args),
+        prepare: async (...args) =>
+          (await loadGateGit(remainingMs)).prepare(...args),
+        stage: async (...args) =>
+          writeRemainingMs() > 0
+            ? (await loadGateGit(writeRemainingMs)).stage(...args)
+            : portError("unavailable", "private gate write deadline elapsed"),
       },
       remote: createPrivateGateRestV1({
         tokenFor,

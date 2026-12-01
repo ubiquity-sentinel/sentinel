@@ -45,6 +45,20 @@ export class PrivateGateReadError extends Error {
   }
 }
 
+/** Raised only by a local transport guard before it calls the HTTP provider. */
+export class PrivateGateHttpNotSent extends Error {
+  constructor(
+    readonly reason:
+      | "private gate GitHub request deferred"
+      | "private gate deadline elapsed"
+      | "private gate write deadline elapsed"
+      | "private gate verify transport is read-only",
+  ) {
+    super(reason);
+    this.name = "PrivateGateHttpNotSent";
+  }
+}
+
 export function gateFailure(reason: PrivateGateReadReason): never {
   throw new PrivateGateReadError(reason);
 }
@@ -121,7 +135,8 @@ export class PrivateGateRepoRead {
         body: body === undefined ? null : JSON.stringify(body),
         redirect,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof PrivateGateHttpNotSent) throw error;
       return gateFailure("github_unavailable");
     }
   }

@@ -6,6 +6,7 @@ import {
   type PrivateGateEnrollmentV1,
   privateGateKey,
   privateGateRef,
+  privateGateRequestForGeneration,
   type PrivateGateRequestV1,
   type PrivateGateRunV1,
   type PrivateGateSubjectV1,
@@ -841,7 +842,8 @@ async function commentRestart(
   scenario: "ordinary" | "duplicate" | "stale replacement" | "never applied",
   checkDispatch = false,
 ) {
-  const exact = await request();
+  const initial = await request();
+  let exact = initial;
   let dispatches = 0;
   let refuseTip = false;
   let staged = false;
@@ -861,10 +863,12 @@ async function commentRestart(
     ) {
       return json({}, 503);
     }
-    if (
-      url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}` && !staged
-    ) {
-      return json({ message: "Not Found" }, 404);
+    if (url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}`) {
+      if (!staged) return json({}, 404);
+      return json({
+        ref: `refs/heads/${exact.ref}`,
+        object: { sha: COMMIT, type: "commit" },
+      });
     }
     if (
       url.pathname ===
@@ -969,7 +973,7 @@ async function commentRestart(
         git: {
           prepare: () =>
             Promise.resolve(
-              portOk({ request: exact, defaultTip: DEFAULT_TIP }),
+              portOk({ request: initial, defaultTip: DEFAULT_TIP }),
             ),
           stage: () => {
             staged = true;
@@ -979,16 +983,14 @@ async function commentRestart(
       });
     if (checkDispatch) {
       refuseTip = true;
-      for (const id of ["tip-first", "tip-second", "tip-third"]) {
-        const denied = await worker(id).evaluate(subject, "advance");
-        assert.equal(denied.kind, "waiting");
-        const journal = await makeStore().read(exact.key);
-        assert(journal.ok && journal.value.value);
-        assert.deepEqual(journal.value.value.sends, []);
-        assert.equal(journal.value.value.unproven, undefined);
-        assert.equal(dispatches, 0);
-        now += REVIEW_BOUND_MS;
-      }
+      await worker("refused").evaluate(subject, "advance");
+      const refused = await makeStore().read(exact.key);
+      assert(refused.ok && refused.value.value);
+      assert.deepEqual(refused.value.value.abandoned, { passId: "refused" });
+      assert.deepEqual(refused.value.value.sends, []);
+      assert.equal(dispatches, 0);
+      exact = await privateGateRequestForGeneration(initial, 1);
+      staged = false;
       refuseTip = false;
     }
     assert.equal(
@@ -1184,7 +1186,7 @@ Deno.test("private gate keeps the earlier claim while a lost replacement is miss
 Deno.test("private gate replaces an earlier claim whose create never applied", (t) =>
   commentRestart(t, "never applied"));
 
-Deno.test("private gate keeps the generation open through preflight refusals and retains a lost POST", (t) =>
+Deno.test("private gate abandons a refused generation and retains a lost POST on its successor", (t) =>
   commentRestart(t, "ordinary", true));
 
 Deno.test("private gate refuses dispatch from a plan with a moved default branch tip", async () => {
