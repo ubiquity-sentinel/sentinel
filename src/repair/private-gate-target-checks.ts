@@ -1,7 +1,6 @@
 /** Checks and gate receipt binding shared by repair and merge executors. */
 import { isGitSha } from "../contracts/brands.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
-import { PRIVATE_GATE_CANDIDATE_ABSENT } from "../contracts/private-gate.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
@@ -133,15 +132,6 @@ export function privateGateRequiredChecksState(
     return !neverStarted && !supersededBySuccessfulAttempt(check, checks);
   });
   return requiredChecksState(required, checks);
-}
-
-/** Native attribution can proceed after an existing gate passes or is absent. */
-export function privateGateAllowsNativeAttribution(
-  decision: PrivateGateDecisionV1,
-): boolean {
-  return decision.kind === "passed" ||
-    (decision.kind === "waiting" &&
-      decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT);
 }
 
 /** The trusted journal must return evidence for precisely the subject supplied. */

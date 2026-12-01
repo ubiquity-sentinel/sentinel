@@ -21,7 +21,10 @@
 import { ownBaseRed } from "./base-repair.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
 import type { ModelCorrectionFindingV1 } from "../contracts/ports-model.ts";
-import type { PrivateGateSubjectV1 } from "../contracts/private-gate.ts";
+import type {
+  PrivateGateDecisionV1,
+  PrivateGateSubjectV1,
+} from "../contracts/private-gate.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   attributeFailedChecks,
@@ -49,7 +52,6 @@ import {
 } from "./private-gate-delivery.ts";
 import {
   evaluatePrivateGate,
-  privateGateAllowsNativeAttribution,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
 import { reviewAuthorizesMerge } from "./review-gate.ts";
@@ -380,6 +382,10 @@ export async function confirmCiCorrection(
   const standing = gate === undefined
     ? undefined
     : await currentMergeReviewReceipt(context.snapshot, record);
+  let gateObservation: {
+    subject: PrivateGateSubjectV1;
+    decision: PrivateGateDecisionV1;
+  } | undefined;
   if (
     gate !== undefined &&
     !headTaskAcceptanceMissing(context.snapshot, record, standing)
@@ -412,30 +418,14 @@ export async function confirmCiCorrection(
       "settle",
       record.repository,
     );
-    if (verified.kind === "parked") {
-      return parkUnprovenPrivateGate(deps, context, record, verified.reason);
-    }
-    if (verified.kind === "failed") {
-      const hold = await holdForPrivateGateBase(
-        deps,
-        context,
-        record,
-        live.subject,
-        "verify",
-      );
-      if (hold !== null) return hold;
-      return {
-        kind: "confirmed",
-        finding: privateGateCorrectionFinding(verified.receipt),
-      };
-    }
-    if (!privateGateAllowsNativeAttribution(verified)) {
+    if (verified.kind === "changed_ci") {
       return persistWork(
         deps,
         context,
         advanceToDelivery(record, deps.clock.now()),
       );
     }
+    gateObservation = { subject: live.subject, decision: verified };
   }
   const observed = await observeHeadFailure(deps, record);
   if (observed === null) return UNAVAILABLE;
@@ -448,6 +438,26 @@ export async function confirmCiCorrection(
         observed.redBase === true && baseRepairFindingOpen(deps),
       ),
     };
+  }
+  if (observed.kind === "clean" && gateObservation !== undefined) {
+    const { subject, decision } = gateObservation;
+    if (decision.kind === "parked") {
+      return parkUnprovenPrivateGate(deps, context, record, decision.reason);
+    }
+    if (decision.kind === "failed") {
+      const hold = await holdForPrivateGateBase(
+        deps,
+        context,
+        record,
+        subject,
+        "verify",
+      );
+      if (hold !== null) return hold;
+      return {
+        kind: "confirmed",
+        finding: privateGateCorrectionFinding(decision.receipt),
+      };
+    }
   }
   const now = deps.clock.now();
   if (headTaskAcceptanceMissing(context.snapshot, record, standing)) {

@@ -22,7 +22,6 @@ import {
   ciFirstRig,
   modelCharges,
   SHA4,
-  taskRecord,
 } from "../repair/ci-first-rig.ts";
 import { makeRig, seededSnapshot } from "../repair/loop-rig.ts";
 import { SHA1, SHA3 } from "../state/helpers.ts";
@@ -356,6 +355,51 @@ async function nativeRedHistoricalRows(binding: Exclude<Binding, "current">) {
   );
 }
 
+async function assertBothRedWithoutBaseReceipt() {
+  await withLive(
+    "gate-both-red-without-base",
+    true,
+    async ({ rig, subject }) => {
+      const gate = gateLivenessFixture(rig, { live: subject });
+      const { request } = await gate.seed(
+        subject,
+        "candidate",
+        "acknowledged",
+        "failure",
+      );
+      const base = await gate.prepare(subject, "base");
+      const before = modelCharges(await rig.snapshot()).length;
+      await gate.entry();
+
+      const { value } = await gate.read(request);
+      assert(value);
+      assertDisposition(value, "failed");
+      await assertFreeLane(gate, subject.baseRef);
+      assert.deepEqual(gate.posts, []);
+      assert.deepEqual(
+        await gate.store.read(base.request.key),
+        portOk({ value: null, revision: null }),
+      );
+      assert.equal(
+        rig.model.requests.length,
+        1,
+        "native correction in one pass",
+      );
+      assert.notEqual(
+        rig.model.requests[0].reviewFindings?.[0]?.origin,
+        "private_gate",
+      );
+      assert.equal(modelCharges(await rig.snapshot()).length, before + 1);
+      assert(!rig.github.calls.includes("merge"));
+    },
+  );
+}
+
+Deno.test(
+  "target and gate candidate red without a base receipt route ordinary correction in one pass",
+  assertBothRedWithoutBaseReceipt,
+);
+
 async function nativeRedStored(
   mode: Mode,
   kind: RequestKind = "candidate",
@@ -368,50 +412,25 @@ async function nativeRedStored(
     const seeded = await gate.seed(subject, kind, mode.state, mode.phase);
     const beforeCharges = modelCharges(await rig.snapshot()).length;
     await gate.entry();
+    const correction = rig.model.requests[0];
+    assert.equal(rig.model.requests.length, 1, "native correction in one pass");
+    assert(correction);
+    assert.notEqual(correction.reviewFindings?.[0]?.origin, "private_gate");
+    assert.equal(modelCharges(await rig.snapshot()).length, beforeCharges + 1);
     const { request, run } = seeded;
     if (mode.finished && run) {
       await assertWatching(gate, request, run, mode.phase!);
-      assert.equal(rig.model.requests.length, 0);
       run.phase = mode.finished;
       if (mode.state === "listed") run.hideFromListing = true;
     }
-    const ordinary = kind === "candidate" && mode.outcome !== "failed";
-    const attributed = kind === "base" && mode.outcome === "passed";
-    await finishRestricted(
-      gate,
-      () => rig.clock.advance(REVIEW_BOUND_MS),
-      () => !(ordinary || attributed) || rig.model.requests.length > 0,
-    );
+    await finishRestricted(gate, () => rig.clock.advance(REVIEW_BOUND_MS));
     await assertHistory(gate, seeded, mode);
     await assertFreeLane(gate, subject.baseRef);
     assert.deepEqual(gate.posts, []);
     assert(!rig.github.calls.includes("merge"));
 
-    if (ordinary) {
-      const correction = rig.model.requests[0];
-      assert(correction, "native CI correction was not reached");
-      assert.notEqual(correction.reviewFindings?.[0]?.origin, "private_gate");
-      assert.equal(
-        modelCharges(await rig.snapshot()).length,
-        beforeCharges + 1,
-      );
-    } else if (attributed) {
-      assert.equal(
-        rig.model.requests[0]?.reviewFindings?.[0]?.origin,
-        "private_gate",
-      );
-      assert.equal(
-        modelCharges(await rig.snapshot()).length,
-        beforeCharges + 1,
-      );
-    } else {
-      assert.deepEqual(rig.model.requests, []);
-      assert.equal(modelCharges(await rig.snapshot()).length, beforeCharges);
-      assert.equal(
-        taskRecord(await rig.snapshot()).wait?.reason,
-        kind === "base" && mode.outcome === "failed" ? "backoff" : "ci_pending",
-      );
-    }
+    assert.equal(rig.model.requests.length, 1);
+    assert.equal(modelCharges(await rig.snapshot()).length, beforeCharges + 1);
   });
 }
 

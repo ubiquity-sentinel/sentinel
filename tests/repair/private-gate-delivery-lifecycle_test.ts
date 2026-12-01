@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { parseMatrixModelRequestV1 } from "../../src/contracts/matrix-model.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
+import {
+  PRIVATE_GATE_CANDIDATE_ABSENT,
+  PRIVATE_GATE_RUN_PENDING,
+} from "../../src/contracts/private-gate.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
@@ -534,14 +538,11 @@ Deno.test("private gate preserves a red target job when another job and status u
 
 async function assertPrivateGateRedCorrection(
   legacy?: ReturnType<typeof completedReceipt>,
-  nativeFailure = false,
 ) {
   const { rig } = await ciFirstRig("gate-red-correction", {
     ...ready,
     ...(legacy === undefined ? {} : { reviewRounds: 2, reviews: [legacy] }),
-    checks: nativeFailure
-      ? { [SHA1]: [], [SHA3]: [check("native-validation", SHA3, "failure")] }
-      : noCi(),
+    checks: noCi(),
   });
   const baseModes: string[] = [];
   const enrollment = enroll(
@@ -562,15 +563,12 @@ async function assertPrivateGateRedCorrection(
     const result = await rig.entry();
     assert.equal(result.status, "idle", JSON.stringify(result));
     assert.deepEqual(enrollment.calls.map((call) => call.mode), [
-      nativeFailure ? "verify" : "advance",
+      "advance",
       "verify",
     ]);
     assert.equal(rig.model.requests.length, 1);
     const request = rig.model.requests[0]!;
-    assert.deepEqual(baseModes, [
-      nativeFailure ? "verify" : "advance",
-      "verify",
-    ]);
+    assert.deepEqual(baseModes, ["advance", "verify"]);
     assert.equal(request.checkoutBase, SHA3);
     assert.equal(request.base, SHA1);
     assert.equal(request.reviewFindings?.[0]?.origin, "private_gate");
@@ -613,8 +611,78 @@ Deno.test("the standing task-bound review lets a red private gate reach correcti
   await assertPrivateGateRedCorrection(legacy);
 });
 
-Deno.test("a red private gate gets base attribution before a coexisting native failure can reserve correction", () =>
-  assertPrivateGateRedCorrection(undefined, true));
+Deno.test("executed native failure takes the ordinary correction route across gate verdicts", async (t) => {
+  const ciPaths = [".github/workflows/ci.yml"];
+  for (
+    const verdict of [
+      "passed",
+      "failed",
+      "parked",
+      PRIVATE_GATE_RUN_PENDING,
+      "run_cancelled",
+      PRIVATE_GATE_CANDIDATE_ABSENT,
+      "changed_ci",
+    ] as const
+  ) {
+    await t.step(verdict, async () => {
+      const { rig } = await ciFirstRig("gate-native-correction-verdict", {
+        ...ready,
+        checks: {
+          [SHA1]: [check("native-validation", SHA1, "success")],
+          [SHA3]: [check("native-validation", SHA3, "failure")],
+        },
+      });
+      const baseModes: string[] = [];
+      const { calls } = enroll(
+        rig,
+        (subject) => {
+          if (verdict === "passed" || verdict === "failed") {
+            return { kind: verdict, receipt: receipt(subject, verdict) };
+          }
+          if (verdict === "changed_ci") {
+            return { kind: verdict, paths: ciPaths };
+          }
+          if (verdict === "parked") {
+            return {
+              kind: verdict,
+              reason: "unproven gate attempts exhausted",
+            };
+          }
+          return { kind: "waiting", reason: verdict };
+        },
+        undefined,
+        (_subject, mode) => {
+          baseModes.push(mode);
+          return Promise.resolve({ kind: "waiting", reason: "no gate base" });
+        },
+      );
+      try {
+        const before = modelCharges(await rig.snapshot()).length;
+        await rig.entry();
+        const after = await rig.snapshot();
+        assert.deepEqual(baseModes, []);
+        assert(!rig.github.calls.includes("merge"));
+        if (verdict === "changed_ci") {
+          assert.deepEqual(calls.map(({ mode }) => mode), ["verify"]);
+          assert.deepEqual(taskRecord(after).ownerLanding?.paths, ciPaths);
+          assert.equal(taskRecord(after).wait?.reason, "manual");
+          assert.equal(rig.model.requests.length, 0);
+          assert.equal(modelCharges(after).length, before);
+        } else {
+          assert.deepEqual(calls.map(({ mode }) => mode), ["verify", "verify"]);
+          assert.equal(rig.model.requests.length, 1);
+          assert.notEqual(
+            rig.model.requests[0].reviewFindings?.[0]?.origin,
+            "private_gate",
+          );
+          assert.equal(modelCharges(after).length, before + 1);
+        }
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
+});
 
 Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
   for (const kind of ["failed", "waiting"] as const) {

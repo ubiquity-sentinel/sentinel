@@ -81,7 +81,6 @@ import {
 } from "./private-gate-delivery-queue.ts";
 import {
   evaluatePrivateGate,
-  privateGateAllowsNativeAttribution,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
 import { clearIntent, markTerminalBlocked, setWait } from "./transitions.ts";
@@ -697,10 +696,8 @@ export async function gateReviewedDelivery(
     mode,
     record.repository,
   );
-  if (
-    target.kind === "failed" &&
-    privateGateAllowsNativeAttribution(decision)
-  ) {
+  if (decision.kind === "changed_ci") return decision;
+  if (target.kind === "failed") {
     return step(
       await routeFailedDeliveryChecks(
         deps,
@@ -713,8 +710,6 @@ export async function gateReviewedDelivery(
     );
   }
   switch (decision.kind) {
-    case "changed_ci":
-      return decision;
     case "waiting":
       return wait(candidateHold ?? decision.reason);
     case "parked":
