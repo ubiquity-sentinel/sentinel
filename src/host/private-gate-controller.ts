@@ -52,6 +52,8 @@ import {
   settlePrivateGateComment,
 } from "./private-gate-controller-comment.ts";
 
+const PRIVATE_GATE_DRAINING = "private gate is draining";
+
 type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1] | "settle";
 type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
 type GateDecision = PrivateGateDecisionV1<PrivateGateExecutionBindingV1>;
@@ -315,7 +317,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     mode: Mode,
     firstPlan: PrivateGatePlanV1,
   ): Promise<GateDecision> {
-    const { store, pass } = this.deps;
+    const { store, pass, enrollment } = this.deps;
+    const draining = enrollment.admission === "drain";
+    const maySend = mode === "advance" && !draining;
     const closed: SavedRequest[] = [];
     for (
       let generation = 0;
@@ -335,9 +339,16 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           return waiting("private gate request state is malformed");
         }
         const mayReuse = generation === 0 && request.binding.kind === "base";
-        if (mode === "advance" || (mayReuse && mode === "verify")) {
-          return await this.openRequest(subject, plan, mode, mayReuse, closed);
+        if (maySend || (mayReuse && (mode === "verify" || draining))) {
+          return await this.openRequest(
+            subject,
+            plan,
+            maySend ? "advance" : "verify",
+            mayReuse,
+            closed,
+          );
         }
+        if (draining) return waiting(PRIVATE_GATE_DRAINING);
         return waiting(
           mode === "settle" && closed.length > 0
             ? "private gate earlier generation finished without a verdict"
@@ -371,11 +382,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           if (value.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION) {
             return await this.closeUnobservable(saved);
           }
-          if (mode === "advance") {
+          if (maySend) {
             return await this.send(subject, saved, plan, closed);
           }
         }
-        return waiting("private gate exact run is absent");
+        return waiting(
+          draining ? PRIVATE_GATE_DRAINING : "private gate exact run is absent",
+        );
       }
       if (value.sends.length === 0 && value.adopted !== true) {
         return waiting("private gate run has no dispatch intent");
@@ -444,7 +457,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           return previous.value;
         }
       }
-      if (mode === "verify") return waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
+      if (mode === "verify") {
+        return waiting(
+          this.deps.enrollment.admission === "drain"
+            ? PRIVATE_GATE_DRAINING
+            : PRIVATE_GATE_CANDIDATE_ABSENT,
+        );
+      }
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
       const started = await this.save(null, initial, true);

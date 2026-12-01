@@ -1039,6 +1039,66 @@ Deno.test("private gate reconciles a late earlier base run before using a saved 
   }
 });
 
+Deno.test("private gate drain blocks new candidates, base requests and recovery sends", async () => {
+  const rig = new Fixture();
+  const enrollment = { ...ENROLLMENT, admission: "drain" as const };
+  const drain = (id: string) => rig.pass(id, rig.now, enrollment);
+  const waiting = { kind: "waiting", reason: "private gate is draining" };
+  assert.deepEqual(await drain("absent").evaluate(SUBJECT, "advance"), waiting);
+  assert.deepEqual(
+    await drain("read-only").evaluate(SUBJECT, "verify"),
+    waiting,
+  );
+  assert.deepEqual(
+    await drain("base-absent").evaluateBase(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.equal(rig.writes, 0);
+  assert.equal(rig.stageCalls, 0);
+  assert.deepEqual(rig.sends, []);
+
+  rig.nextRun = null;
+  await rig.pass("open").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(
+    await drain("single-send").evaluate(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.deepEqual(rig.sends, [request.ref]);
+  assert.equal(rig.stageCalls, 1);
+  assert.equal(rig.state().unproven, undefined);
+
+  await rig.pass("open-recovery").evaluate(SUBJECT, "advance");
+  rig.now += REVIEW_BOUND_MS;
+  await drain("settle-exhausted").evaluate(SUBJECT, "advance");
+  assert.equal(rig.state().unproven?.reason, "dispatch_unobservable");
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(
+    await drain("no-successor").evaluate(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.equal(rig.evidence.size, 1);
+  assert.equal(rig.stageCalls, 2);
+  assert.deepEqual(rig.sends, [request.ref, request.ref]);
+
+  const base = new Fixture();
+  await base.pass("open-base").evaluateBase(SUBJECT, "advance");
+  assert.equal(base.request().binding.kind, "base");
+  base.verdicts.set(RUN_1.id, "passed");
+  assert.deepEqual(
+    await base.pass("drain-base", base.now, enrollment).evaluateBase(
+      SUBJECT,
+      "advance",
+    ),
+    { kind: "passed" },
+  );
+  assert.equal(base.state().receipt?.outcome, "passed");
+  assert.equal(base.stageCalls, 1);
+  assert.equal(base.sends.length, 1);
+  assert.equal(base.commentCreates, 0);
+});
+
 Deno.test("private gate settlement observes only a saved candidate and never opens a successor", async () => {
   const rig = new Fixture();
   const settle = (passId: string) => rig.pass(passId).settleCandidate(SUBJECT);

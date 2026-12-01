@@ -132,3 +132,42 @@ Deno.test("one invalid private enrollment row faults every target under either r
     }
   }
 });
+
+Deno.test("private gate admission accepts only omitted, open or drain and faults the entire document", async (t) => {
+  await t.step("legacy rows and explicit open remain eligible", () => {
+    const open = { ...first, admission: "open" };
+    assert.deepEqual(
+      readPrivateGateEnrollmentV1(privateProfile, raw(first)).lookup(target),
+      first,
+    );
+    assert.deepEqual(
+      readPrivateGateEnrollmentV1(privateProfile, raw(open)).lookup(target),
+      open,
+    );
+  });
+  await t.step("a draining row stays enrolled", () => {
+    const draining = { ...peer, admission: "drain" };
+    const registry = readPrivateGateEnrollmentV1(
+      privateProfile,
+      raw(first, draining),
+    );
+    assert.equal(registry.documentFault, false);
+    assert.deepEqual(registry.enrollments, [first, draining]);
+    assert.deepEqual(registry.lookup(other), draining);
+  });
+  await t.step("any other value faults both targets", () => {
+    for (const admission of [null, false, 0, [], {}, "", "closed", "DrAiN"]) {
+      const registry = readPrivateGateEnrollmentV1(
+        privateProfile,
+        raw(first, { ...peer, admission }),
+      );
+      assert.equal(registry.documentFault, true);
+      assert.deepEqual(registry.errors, [
+        PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR,
+      ]);
+      assert.equal(registry.lookup(target), "invalid");
+      assert.equal(registry.lookup(other), "invalid");
+      assert.deepEqual(registry.enrollments, []);
+    }
+  });
+});

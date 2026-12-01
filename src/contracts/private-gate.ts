@@ -15,6 +15,7 @@ export interface PrivateGateEnrollmentV1 {
   workflowBlob: GitSha;
   event: "workflow_dispatch";
   dispatchCoversPullRequest: boolean;
+  admission?: "open" | "drain";
   expectedJobs?: readonly string[];
   /** Additional target-owned CI control files/directories that must match the base. */
   ciPaths: readonly string[];

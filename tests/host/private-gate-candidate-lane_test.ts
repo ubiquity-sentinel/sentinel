@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { portOk } from "../../src/contracts/ports.ts";
 import {
+  type PrivateGateEnrollmentV1,
   type PrivateGateExecutionBindingV1,
   type PrivateGateGitV1,
   privateGateKey,
@@ -12,6 +13,7 @@ import {
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
+import { recordPrivateGateLanding } from "../../src/state/private-gate-landing.ts";
 import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
 import { DenoGitRunner } from "../../src/state/state-git.ts";
 import {
@@ -22,7 +24,7 @@ import {
   testGitEnv,
 } from "../state/helpers.ts";
 
-Deno.test("private gate concurrent controllers keep one candidate request per target base", async () => {
+async function exerciseCandidateLane(mode: "compete" | "drain") {
   const root = await Deno.makeTempDir({ prefix: "gate-owner-fixture-" });
   try {
     const repo = await makeRemoteCtx(root, testGitEnv(root));
@@ -55,6 +57,7 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
     const runs = new Map<string, PrivateGateRunV1>();
     const posts: PrivateGateRequestV1<PrivateGateExecutionBindingV1>[] = [];
     const concluded = new Set<number>();
+    const failed = new Set<number>();
     const git: PrivateGateGitV1 = {
       prepare: async (_, subject, workflowId, kind) => {
         const { target, gate, workflowPath, workflowBlob, event } = enrollment;
@@ -66,7 +69,7 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
           event,
           workflowId,
           expectedJobs: ["test"],
-          tree: SHA3,
+          tree: subject.baseRef === "release" ? SHA2 : SHA3,
         };
         const binding = kind === "base"
           ? { ...workflow, kind, base: subject.base, baseRef: subject.baseRef }
@@ -118,18 +121,19 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
             reason: "fixture pending",
           });
         }
+        const outcome = failed.has(run.id) ? "failed" : "passed";
         return Promise.resolve({
-          kind: "passed",
+          kind: outcome,
           receipt: {
             version: 1,
             request,
             run,
-            outcome: "passed",
+            outcome,
             jobs: [{
               id: run.id,
               name: "test",
               runnerId: 5,
-              conclusion: "success",
+              conclusion: outcome === "passed" ? "success" : "failure",
             }],
             url: privateGateRunUrl(request, run),
           },
@@ -139,9 +143,9 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
       recoverComment: () => Promise.resolve(portOk(null)),
       publishComment: () => Promise.resolve(portOk(91)),
     };
-    const pass = (id: string) =>
+    const pass = (id: string, row: PrivateGateEnrollmentV1 = enrollment) =>
       createPrivateGateController({
-        enrollment,
+        enrollment: row,
         git,
         remote,
         store: store(),
@@ -149,6 +153,78 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
         pass: { id, startedAt: 10_000 },
         validate: () => Promise.resolve(portOk(undefined)),
       });
+
+    if (mode === "drain") {
+      const draining = { ...enrollment, admission: "drain" as const };
+      const owner = subject(1);
+      const rejected = { ...subject(2), baseRef: "release" };
+      await pass("open").evaluate(owner, "advance");
+      await pass("open-other-base").evaluate(rejected, "advance");
+      assert.equal(posts.length, 2);
+      const [greenRun, redRun] = [...runs.values()];
+      assert.equal(
+        (await pass("drain-pending", draining).evaluate(owner, "advance")).kind,
+        "waiting",
+      );
+      concluded.add(greenRun.id);
+      concluded.add(redRun.id);
+      failed.add(redRun.id);
+      const control = pass("drain-finish", draining);
+      const accepted = await control.evaluate(owner, "advance");
+      assert.equal(accepted.kind, "passed");
+      assert.equal(accepted.receipt.request.key, posts[0].key);
+      assert.equal(
+        (await control.evaluate(rejected, "advance")).kind,
+        "failed",
+      );
+      assert.deepEqual(
+        await control.candidateOwner(rejected.baseRef),
+        portOk(null),
+      );
+      assert.deepEqual(
+        await control.candidateOwner(owner.baseRef),
+        portOk(owner),
+      );
+      const saved = await store().read(accepted.receipt.request.key);
+      assert(saved.ok && saved.value.value?.commentId === 91);
+      const landing = {
+        reference: {
+          requestKey: posts[0].key,
+          runId: greenRun.id,
+          attempt: greenRun.attempt,
+        },
+        workId: owner.workId,
+        pullNumber: owner.pullNumber,
+        base: owner.base,
+        head: owner.head,
+        mergeSha: SHA3,
+        tree: accepted.receipt.request.binding.tree,
+      };
+      assert.deepEqual(
+        await recordPrivateGateLanding(store(), draining, landing, {
+          baseRef: owner.baseRef,
+          parents: [owner.base, owner.head],
+        }),
+        portOk(undefined),
+      );
+      assert.deepEqual(
+        await control.candidateOwner(owner.baseRef),
+        portOk(null),
+      );
+      const landed = await store().read(accepted.receipt.request.key);
+      assert(landed.ok);
+      assert.deepEqual(landed.value.value?.landing, landing);
+      assert.deepEqual(await control.evaluateBase(owner, "advance"), {
+        kind: "passed",
+      });
+      assert.deepEqual(await control.evaluate(subject(3), "advance"), {
+        kind: "waiting",
+        reason: "private gate is draining",
+      });
+      assert.equal(staged.size, 2);
+      assert.equal(posts.length, 2);
+      return;
+    }
 
     const legacy = subject(3);
     const legacyPlan = await git.prepare(enrollment, legacy, 1);
@@ -222,4 +298,9 @@ Deno.test("private gate concurrent controllers keep one candidate request per ta
   } finally {
     await Deno.remove(root, { recursive: true });
   }
-});
+}
+
+Deno.test("private gate concurrent controllers keep one candidate request per target base", () =>
+  exerciseCandidateLane("compete"));
+Deno.test("private gate drain settles passed and failed receipts and frees the landed lane", () =>
+  exerciseCandidateLane("drain"));
