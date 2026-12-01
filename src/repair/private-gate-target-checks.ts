@@ -29,21 +29,27 @@ function supersededBySuccessfulAttempt(
   const run = failed.actionsJob;
   if (run?.kind !== "executed") return false;
   const siblings = checks.filter((check) =>
-    check.actionsJob?.kind === "executed" &&
-    check.actionsJob.runId === run.runId &&
+    check.app === ACTIONS_APP_SLUG && check.backup === undefined &&
     check.name === failed.name && check.head === failed.head
   );
-  return siblings.filter((check) =>
-        check.actionsJob?.kind === "executed" &&
-        check.actionsJob.attempt === run.attempt
-      ).length === 1 && siblings.some((check) => {
-      const newer = check.actionsJob;
-      return newer?.kind === "executed" && newer.attempt > run.attempt &&
-        check.conclusion === "success" && siblings.filter((entry) =>
-            entry.actionsJob?.kind === "executed" &&
-            entry.actionsJob.attempt === newer.attempt
-          ).length === 1;
-    });
+  // An unresolved sibling could belong to either attempt. Count authenticated
+  // Actions job identities even when the sibling skipped or never ran.
+  if (
+    siblings.some((check) =>
+      check.actionsJob?.runId === undefined ||
+      check.actionsJob.attempt === undefined
+    )
+  ) return false;
+  const sameRun = siblings.filter((check) =>
+    check.actionsJob?.runId === run.runId
+  );
+  const unique = (attempt: number) =>
+    sameRun.filter((item) => item.actionsJob?.attempt === attempt).length === 1;
+  return unique(run.attempt) && sameRun.some((check) => {
+    const newer = check.actionsJob;
+    return newer?.kind === "executed" && newer.attempt > run.attempt &&
+      check.conclusion === "success" && unique(newer.attempt);
+  });
 }
 
 /**
@@ -57,7 +63,8 @@ export function privateGateTargetCheckState(
 ): TargetChecks {
   const native = selectMergeGateChecksV1(repository, checks).checks
     .filter((check) =>
-      check.backup === undefined && check.neverStarted !== true
+      check.backup === undefined && check.neverStarted !== true &&
+      check.advisory !== true
     );
   const separate: GitHubCheckV1[] = [];
   const other = new Map<string, GitHubCheckV1[]>();
@@ -76,12 +83,14 @@ export function privateGateTargetCheckState(
   const reported = [...separate, ...[...other.values()].flatMap(latestChecks)];
   if (
     reported.some((check) =>
-      check.status !== "completed" || check.actionsJob?.kind === "unreadable"
+      check.status !== "completed" ||
+      (check.actionsJob?.kind === "unreadable" &&
+        check.conclusion !== "skipped" && check.conclusion !== "neutral")
     )
   ) return { kind: "waiting" };
   const failed = reported.filter((check) =>
     !isGreenConclusion(check.conclusion) &&
-    !supersededBySuccessfulAttempt(check, reported)
+    !supersededBySuccessfulAttempt(check, checks)
   );
   if (failed.length > 0) {
     const names = [
@@ -104,13 +113,17 @@ export function privateGateTargetCheckState(
 export function privateGateRequiredChecksState(
   names: string[],
   checks: GitHubCheckV1[],
+  expectedJobs: readonly string[],
 ): RequiredChecksState {
   if (names.length === 0) return "pass";
   const latest = latestChecksByName(checks);
+  const covered = new Set(expectedJobs);
   const required = names.filter((name) => {
+    if (!covered.has(name)) return true;
     const check = latest.get(name);
+    if (check === undefined) return false;
     if (
-      check === undefined || check.status !== "completed" ||
+      check.status !== "completed" ||
       check.conclusion === null || isGreenConclusion(check.conclusion)
     ) return true;
     const neverStarted = check.neverStarted === true &&

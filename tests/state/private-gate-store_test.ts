@@ -13,6 +13,7 @@ import {
   GitPrivateGateStore,
   PRIVATE_GATE_STATE_REF,
 } from "../../src/state/private-gate-store.ts";
+import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
 import { DenoGitRunner, type GitRunnerV1 } from "../../src/state/state-git.ts";
 import { appliedHead, repairSnapshot } from "./git-state-fixtures.ts";
 import {
@@ -517,13 +518,30 @@ Deno.test("private gate journal binds an immutable landing to its exact passed r
       dispatchCoversPullRequest: true,
       ciPaths: [],
     };
+    // A JavaScript caller can omit a required TypeScript argument.
+    const withoutProof = await Reflect.apply(recordPrivateGateLanding, null, [
+      store,
+      enrollment,
+      landing,
+    ]);
+    assert.equal(withoutProof.ok, false);
+    assert.equal(await revision(makeStore(), proof), expected);
+    const observation = {
+      baseRef: request.binding.baseRef,
+      parents: [base, head],
+    };
     assert.deepEqual(
-      await recordPrivateGateLanding(store, enrollment, landing),
+      await recordPrivateGateLanding(store, enrollment, landing, observation),
       { ok: true, value: undefined },
     );
     const applied = await revision(makeStore(), { ...proof, landing });
     assert.deepEqual(
-      await recordPrivateGateLanding(makeStore(), enrollment, landing),
+      await recordPrivateGateLanding(
+        makeStore(),
+        enrollment,
+        landing,
+        observation,
+      ),
       { ok: true, value: undefined },
     );
     assert.equal(await revision(makeStore(), { ...proof, landing }), applied);
@@ -531,7 +549,7 @@ Deno.test("private gate journal binds an immutable landing to its exact passed r
       (await recordPrivateGateLanding(makeStore(), enrollment, {
         ...landing,
         mergeSha: asGitSha("b".repeat(40)),
-      })).ok,
+      }, observation)).ok,
       false,
     );
     assert.equal((await store.write(applied, proof)).ok, false);
@@ -633,5 +651,102 @@ Deno.test("private gate journal keeps the dispatch acknowledgements and immutabl
     ], env);
     assert(history.ok);
     assert.deepEqual(JSON.parse(history.stdout), received);
+  });
+});
+
+Deno.test("private gate journal persists an unobservable dispatch and refuses a third send", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const sent = {
+      ...initial,
+      sends: [{ passId: "first", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), sent),
+      APPLIED,
+    );
+    const retry = {
+      ...sent,
+      sends: [...sent.sends, {
+        passId: "recovery",
+        at: 20 + REVIEW_BOUND_MS,
+        runId: null,
+      }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, sent), retry),
+      APPLIED,
+    );
+    const retryRevision = await revision(store, retry);
+    const finishedAt = 20 + 2 * REVIEW_BOUND_MS;
+    assert.equal(
+      (await store.write(retryRevision, {
+        ...retry,
+        sends: [...retry.sends, {
+          passId: "third",
+          at: finishedAt,
+          runId: null,
+        }],
+      })).ok,
+      false,
+    );
+    const closed = {
+      ...retry,
+      unproven: { reason: "dispatch_unobservable", at: finishedAt },
+    } as const;
+    assert.deepEqual(await store.write(retryRevision, closed), APPLIED);
+    await revision(makeStore(), closed);
+  });
+});
+
+Deno.test("private gate journal replaces a closed verdict with an earlier proven canonical run", async () => {
+  await withJournal(async ({ makeStore }) => {
+    const store = makeStore();
+    const initial = await rowFor();
+    assert.deepEqual(await store.write(null, initial), APPLIED);
+    const sent = {
+      ...initial,
+      sends: [{ passId: "lost", at: 20, runId: null }],
+    };
+    assert.deepEqual(
+      await store.write(await revision(store, initial), sent),
+      APPLIED,
+    );
+    const later = { id: 24, runNumber: 12, attempt: 1 };
+    const closed = {
+      ...sent,
+      canonical: later,
+      unproven: { reason: "run_cancelled", at: 30 },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, sent), closed),
+      APPLIED,
+    );
+    const earlier = { id: 25, runNumber: 11, attempt: 1 };
+    const received = {
+      ...sent,
+      canonical: earlier,
+      duplicates: [later.id],
+      receipt: {
+        version: 1,
+        request: initial.request,
+        run: earlier,
+        outcome: "failed",
+        jobs: [{
+          id: 55,
+          name: "validate",
+          runnerId: 7,
+          conclusion: "failure",
+        }],
+        url: privateGateRunUrl(initial.request, earlier),
+      },
+    } as const;
+    assert.deepEqual(
+      await store.write(await revision(store, closed), received),
+      APPLIED,
+    );
+    await revision(makeStore(), received);
   });
 });

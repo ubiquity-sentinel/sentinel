@@ -102,6 +102,7 @@ import {
   RED_BASE_RECHECK_MS,
 } from "./loop-ci-correction.ts";
 import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
+import { deliveryRefreshQueueDeferral } from "./private-gate-delivery.ts";
 import { releaseRequestMatchesDelivery } from "./loop-records.ts";
 import {
   legacyCutoff,
@@ -223,7 +224,7 @@ export async function spentOnMovedBase(
 ): Promise<StepResultV1 | null> {
   // An enrolled successor needs its own review and a new gate on the new base.
   if (deps.github.privateGate !== undefined) {
-    return deliveryQueueDeferral(deps, context, record, observedBase);
+    return deliveryRefreshQueueDeferral(deps, context, record, observedBase);
   }
   const head = record.target.head;
   if (head === null) return null;

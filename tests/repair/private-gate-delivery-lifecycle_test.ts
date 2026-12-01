@@ -13,7 +13,10 @@ import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
 import {
   mergeIntentKey,
+  privateGateMergeIntentKey,
   privateGateMergeIntentReference,
+  reviewOperationKey,
+  reviewReceiptId,
 } from "../../src/repair/keys.ts";
 import { buildPrompt } from "../../src/repair/model-port-prompt.ts";
 import { completedReceipt } from "./loop-review-fixtures.ts";
@@ -94,7 +97,14 @@ function enroll(
         }
         : undefined,
   });
+  for (const [number, pull] of rig.github.candidatePullRequests) {
+    rig.github.candidatePullRequests.set(number, {
+      ...pull,
+      author: rig.github.reviewerIdentity,
+    });
+  }
   Object.assign(rig.github, {
+    publicationIdentity: rig.github.reviewerIdentity,
     readCommitParents: () => Promise.resolve(portOk([SHA1, SHA3])),
     readCommitTree: () => Promise.resolve(portOk(SHA4)),
   });
@@ -359,6 +369,96 @@ Deno.test("private gate reconciles a process-loss landing using the immutable te
   }
 });
 
+Deno.test("a different actor, head or destination on a gated intent enters ordinary merge recovery", async (t) => {
+  for (
+    const scenario of [
+      "other actor",
+      "newer head",
+      "other branch",
+      "unknown actor",
+      "exact App landing",
+    ] as const
+  ) {
+    await t.step(scenario, async () => {
+      const { rig, record } = await ciFirstRig("gate-landing-provenance", {
+        ...ready,
+        checks: noCi(),
+      });
+      const landings: PrivateGateLandingV1[] = [];
+      enroll(rig, () => {
+        throw new Error("a merged PR must not request a gate");
+      }, (landing, observation) => {
+        if (observation.baseRef !== "development") {
+          return Promise.resolve(portOk("other_destination"));
+        }
+        landings.push(landing);
+        return Promise.resolve(portOk(undefined));
+      });
+      try {
+        const state = await rig.store.readRepair();
+        assert.ok(state.ok && state.value.status === "found");
+        const { head, snapshot } = state.value;
+        const review = snapshot.reviews[0]!;
+        const saved = await rig.store.writeRepair({
+          ...snapshot,
+          sequence: snapshot.sequence + 1,
+          stateHead: head,
+          work: [{
+            ...record,
+            intent: {
+              kind: "merge",
+              key: privateGateMergeIntentKey(7, SHA3, {
+                requestKey: "b".repeat(64),
+                runId: 4,
+                attempt: 1,
+              }),
+              branch: BRANCH,
+              startedAt: T0,
+              expectedHead: SHA3,
+              observedBase: SHA1,
+              pr: 7,
+              requestId: review.requestId,
+              resultId: review.resultId,
+            },
+          }],
+        }, head);
+        assert.ok(saved.ok && saved.value.status === "applied");
+        const pull = rig.github.candidatePullRequests.get(7)!;
+        rig.github.candidatePullRequests.set(7, {
+          ...pull,
+          state: "merged",
+          mergeSha: SHA4,
+          mergedBy: scenario === "other actor"
+            ? "maintainer"
+            : scenario === "unknown actor"
+            ? null
+            : rig.github.reviewerIdentity,
+          head: scenario === "newer head" ? SHA2 : SHA3,
+          baseRef: scenario === "other branch" ? "release" : pull.baseRef,
+        });
+        await rig.entry();
+        const finished = await rig.snapshot();
+        const work = taskRecord(finished);
+        if (scenario === "unknown actor") {
+          assert.equal(work.intent?.kind, "merge");
+          assert.equal(finished.releaseRequests.length, 0);
+        } else {
+          assert.notEqual(work.nextStep, "blocked");
+          assert.equal(finished.releaseRequests.length, 1);
+          assert.equal(
+            work.evidence.some((item) => item.ref.includes("human-merge-v1")),
+            scenario !== "exact App landing",
+          );
+        }
+        assert.equal(landings.length, scenario === "exact App landing" ? 1 : 0);
+        assert.equal(rig.github.calls.includes("merge"), false);
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
+});
+
 Deno.test("private gate preserves a red target job when another job and status use that name", async () => {
   const { rig } = await ciFirstRig("gate-native-red", {
     ...ready,
@@ -393,10 +493,16 @@ Deno.test("private gate preserves a red target job when another job and status u
   }
 });
 
-Deno.test("private gate can retry a verified red candidate without native base CI evidence", async () => {
+async function assertPrivateGateRedCorrection(
+  legacy?: ReturnType<typeof completedReceipt>,
+  nativeFailure = false,
+) {
   const { rig } = await ciFirstRig("gate-red-correction", {
     ...ready,
-    checks: noCi(),
+    ...(legacy === undefined ? {} : { reviewRounds: 2, reviews: [legacy] }),
+    checks: nativeFailure
+      ? { [SHA1]: [], [SHA3]: [check("native-validation", SHA3, "failure")] }
+      : noCi(),
   });
   const baseModes: string[] = [];
   const enrollment = enroll(
@@ -417,7 +523,7 @@ Deno.test("private gate can retry a verified red candidate without native base C
     const result = await rig.entry();
     assert.equal(result.status, "idle", JSON.stringify(result));
     assert.deepEqual(enrollment.calls.map((call) => call.mode), [
-      "advance",
+      nativeFailure ? "verify" : "advance",
       "verify",
     ]);
     assert.equal(rig.model.requests.length, 1);
@@ -436,6 +542,12 @@ Deno.test("private gate can retry a verified red candidate without native base C
     assert.match(prompt, /untrusted diagnostic data/);
     assert.doesNotMatch(prompt, /passed on its base/);
     const after = await rig.snapshot();
+    if (legacy !== undefined) {
+      assert.deepEqual(
+        after.reviews.find((item) => item.id === legacy.id),
+        legacy,
+      );
+    }
     assert.equal(taskRecord(after).target.head, SHA4);
     assert.equal(taskRecord(after).target.pr, 7);
     assert.equal(modelCharges(after).length, modelCharges(before).length + 1);
@@ -444,7 +556,23 @@ Deno.test("private gate can retry a verified red candidate without native base C
   } finally {
     await rig.ctx.cleanup();
   }
+}
+
+Deno.test("private gate can retry a verified red candidate without native base CI evidence", () =>
+  assertPrivateGateRedCorrection());
+
+Deno.test("the standing task-bound review lets a red private gate reach correction despite a retained legacy receipt", async () => {
+  const legacy = completedReceipt(7, SHA3, SHA1, {
+    id: await reviewReceiptId(reviewOperationKey(7, SHA3, 1), SHA3),
+    taskAcceptance: null,
+    completedAt: T0 + 500,
+    observedAt: T0 + 501,
+  });
+  await assertPrivateGateRedCorrection(legacy);
 });
+
+Deno.test("a red private gate gets base attribution before a coexisting native failure can reserve correction", () =>
+  assertPrivateGateRedCorrection(undefined, true));
 
 Deno.test("an enrolled correction waits for the red or unproven base instead of charging", async (t) => {
   for (const kind of ["failed", "waiting"] as const) {

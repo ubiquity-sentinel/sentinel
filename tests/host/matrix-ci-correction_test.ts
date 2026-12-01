@@ -20,6 +20,7 @@ import {
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
+import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import {
   planMatrixWave,
   runMatrixPlanEntrypoint,
@@ -28,6 +29,10 @@ import {
   HOSTED_CI_CORRECTIONS,
   isCiCorrectionFinding,
 } from "../../src/repair/ci-rejection.ts";
+import { reviewOperationKey, reviewReceiptId } from "../../src/repair/keys.ts";
+import { applyObservedReview } from "../../src/repair/loop-review-result.ts";
+import { loadRepairContext } from "../../src/repair/loop-state.ts";
+import { advanceToCorrection } from "../../src/repair/transitions.ts";
 import { SHA2, T0, workRecord } from "../state/helpers.ts";
 import { exactOpenPr } from "../repair/loop-candidate-fixtures.ts";
 import { completedReceipt } from "../repair/loop-review-fixtures.ts";
@@ -54,6 +59,59 @@ function check(
   };
 }
 
+/** Use the receipt the real numbered review path writes before CI correction. */
+async function persistMatrixGateReview(
+  rig: Awaited<ReturnType<typeof makeRig>>,
+  record: WorkRecordV1,
+  taskDigest: string,
+) {
+  const deadline = T0 + 60 * 60_000;
+  const context = await loadRepairContext(rig.deps, {
+    runDeadline: deadline,
+    modelCutoff: deadline,
+  });
+  assert.ok(context);
+  const operationKey = reviewOperationKey(
+    7,
+    SHA2,
+    record.counters.reviewRounds,
+  );
+  const applied = await applyObservedReview(rig.deps, context, record, {
+    status: "completed",
+    requestId: `review-${operationKey}`,
+    reviewer: rig.github.reviewerIdentity,
+    resultId: "fixture-current-review-result",
+    completedAt: T0,
+    observedHead: SHA2,
+    observedBase: rig.base,
+    findings: [],
+    summary: null,
+    receivedAt: T0,
+    taskAcceptance: {
+      issueNumber: 401,
+      taskDigest,
+      verdict: "fulfilled",
+      evidence: ["exact reviewed change"],
+    },
+  }, operationKey);
+  assert.equal(applied.kind, "progress", JSON.stringify(applied));
+  const read = await rig.store.readRepair();
+  assert.ok(read.ok && read.value.status === "found");
+  const { snapshot, head } = read.value;
+  assert.equal(
+    snapshot.reviews[0]?.id,
+    await reviewReceiptId(operationKey, SHA2),
+  );
+  assert.equal(snapshot.work[0]?.nextStep, "delivery");
+  const queued = await rig.store.writeRepair({
+    ...snapshot,
+    sequence: snapshot.sequence + 1,
+    stateHead: head,
+    work: [advanceToCorrection(snapshot.work[0]!, T0)],
+  }, head);
+  assert.ok(queued.ok && queued.value.status === "applied");
+}
+
 async function reviewedRig(
   baseConclusion: GitHubCheckV1["conclusion"],
   taskDigest?: string,
@@ -69,30 +127,21 @@ async function reviewedRig(
       head: SHA2,
       pr: 7,
     },
-    nextStep: "work",
+    nextStep: taskDigest === undefined ? "work" : "review",
     counters: { attempts: 1, retries: 0, reviewRounds: 1 },
     firstSeenAt: T0 - 60_000,
   });
   const seeded = parseRepairStateSnapshotV1({
     ...seedSnapshot([record]),
-    reviews: [
-      completedReceipt(
-        7,
-        SHA2,
-        rig.base,
-        taskDigest === undefined ? {} : {
-          taskAcceptance: {
-            issueNumber: 401,
-            taskDigest,
-            verdict: "fulfilled",
-            evidence: ["exact reviewed change"],
-          },
-        },
-      ),
-    ],
+    reviews: taskDigest === undefined
+      ? [completedReceipt(7, SHA2, rig.base)]
+      : [],
   });
   const written = await rig.store.writeRepair(seeded, null);
   assert.ok(written.ok && written.value.status === "applied");
+  if (taskDigest !== undefined) {
+    await persistMatrixGateReview(rig, record, taskDigest);
+  }
   const checks: Record<string, GitHubCheckV1[]> = {
     [SHA2]: [check("validate", SHA2, "failure")],
     [rig.base]: [check("validate", rig.base, baseConclusion)],

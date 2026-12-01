@@ -74,7 +74,7 @@ import {
 } from "./loop-review-records.ts";
 import { recoverClosedReviewWait } from "./loop-review-recovery.ts";
 import { legacyCutoff, reviewRoundsSpentOut } from "./loop-review-round-cap.ts";
-import { deliveryQueueDeferral } from "./loop-delivery-queue.ts";
+import { deliveryRefreshQueueDeferral } from "./private-gate-delivery.ts";
 import {
   executeCarriedDelivery,
   spentOnMovedBase,
@@ -557,7 +557,7 @@ export async function refreshMovedBaseBeforeMerge(
       if (spent) {
         return await spentOnMovedBase(deps, context, record, observedBase);
       }
-      return deliveryQueueDeferral(deps, context, record, observedBase);
+      return deliveryRefreshQueueDeferral(deps, context, record, observedBase);
     },
   );
 }

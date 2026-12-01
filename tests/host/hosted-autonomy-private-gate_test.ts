@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHostedSourceReads } from "../../ops/hosted-autonomy-source-reads.ts";
 import { checkRunWire, checksPageWire, issueWire } from "../github/helpers.ts";
 import { createHostedAutonomyGitHub } from "../../ops/hosted-autonomy-github.ts";
+import { runHostedClosurePass } from "../../ops/hosted-autonomy-closure-pass.ts";
 import { runHostedDeliveryPass } from "../../ops/hosted-autonomy-delivery-pass.ts";
 import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
 import {
@@ -57,6 +58,7 @@ async function runDelivery(
   rig: RigV1,
   surface: HostedAutonomyGitHubV1,
   extra: Partial<HostedAutonomyDepsV1> = {},
+  runPass = runHostedDeliveryPass,
 ) {
   const repair = await rig.state.readRepair();
   const release = await rig.state.readRelease();
@@ -82,7 +84,7 @@ async function runDelivery(
     foreignMerged: new Map(),
     dedicatedReservations: new Set(),
   };
-  await runHostedDeliveryPass(context);
+  await runPass(context);
   return context;
 }
 
@@ -175,7 +177,7 @@ async function enrolledFixture(
     },
     head: HEAD,
     tip: BASE,
-    landingTree: SHA2,
+    landingTree: SHA2 as typeof SHA2 | null,
     checks: [] as readonly GitHubCheckV1[],
     verify: passed as (
       subject: PrivateGateSubjectV1,
@@ -467,6 +469,171 @@ Deno.test("enrolled launcher persists the owner handoff with the exact changed C
     assert.equal(fixture.rig.writes, 1);
   } finally {
     await fixture.cleanup();
+  }
+});
+
+Deno.test("the launcher returns a verified red private gate to runtime despite native failure", async () => {
+  const fixture = await enrolledFixture(
+    "private-gate-launcher-red-attribution",
+  );
+  try {
+    fixture.fixtures.checks = [targetFailure()];
+    fixture.fixtures.verify = async (subject) => {
+      const result = await passed(subject);
+      assert.equal(result.kind, "passed");
+      return {
+        kind: "failed",
+        receipt: {
+          ...result.receipt,
+          outcome: "failed",
+          jobs: result.receipt.jobs.map((job) => ({
+            ...job,
+            conclusion: "failure",
+          })),
+        },
+      };
+    };
+    const result = await fixture.run();
+    assert.match(result.actions.join("\n"), /private_gate_failed/);
+    assert.equal(fixture.rig.merges, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("launcher closure preserves an enrolled off-tip park without tested-tree proof", async (t) => {
+  for (
+    const [label, landedTree] of [
+      ["different tree", SHA3],
+      ["unreadable tree", null],
+      ["exact tree", SHA2],
+    ] as const
+  ) {
+    await t.step(label, async () => {
+      const record = foreignRecord({
+        nextStep: "blocked",
+        blocker: {
+          kind: "other",
+          since: T0,
+          message: "the merge landed off its reviewed base: fixture",
+        },
+      });
+      const fixture = await enrolledFixture(
+        "private-gate-closure-proof",
+        record,
+      );
+      try {
+        fixture.fixtures.pull = landedPull();
+        fixture.fixtures.landingTree = landedTree;
+        const context = await runDelivery(
+          fixture.rig,
+          {
+            ...fixture.surface,
+            hasAllChecksGreen: () => Promise.resolve(true),
+          },
+          {},
+          runHostedClosurePass,
+        );
+        const current = await fixture.readWork();
+        if (label === "exact tree") {
+          assert.equal(current.nextStep, "done");
+          assert.deepEqual(fixture.rig.closed, [FOREIGN_TASK.issueNumber]);
+          assert.equal(context.foreignMerged.size, 1);
+        } else {
+          assert.equal(current.nextStep, "blocked");
+          assert.deepEqual(current.blocker, record.blocker);
+          assert.deepEqual(fixture.rig.closed, []);
+          assert.equal(context.foreignMerged.size, 0);
+        }
+        assert.deepEqual(fixture.landings, []);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+});
+
+Deno.test("enrolled launcher records the CI owner handoff before native CI precheck can refuse", async () => {
+  const fixture = await enrolledFixture("private-gate-ci-owner-before-native");
+  const path = ".github/ci-helper.ts";
+  let nativeReads = 0;
+  try {
+    fixture.fixtures.verify = () =>
+      Promise.resolve({ kind: "changed_ci", paths: [path] });
+    const context = await runDelivery(fixture.rig, {
+      ...fixture.surface,
+      listPullFiles: () => Promise.resolve([path]),
+      targetCiSuccessNames: () => {
+        nativeReads++;
+        return Promise.resolve(null);
+      },
+    });
+    const current = await fixture.readWork();
+    assert.deepEqual(
+      current.ownerLanding?.paths,
+      [path],
+      context.actions.join("\n"),
+    );
+    assert.equal(current.wait?.reason, "manual");
+    assert.equal(current.intent, null);
+    assert.equal(nativeReads, 0);
+    assert.equal(fixture.rig.merges, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("launcher routes another merger or destination out of gate credit", async (t) => {
+  for (const scenario of ["maintainer", "different destination"] as const) {
+    await t.step(scenario, async () => {
+      const record = foreignRecord();
+      const review = foreignReceipt();
+      const fixture = await enrolledFixture("private-gate-closure-external", {
+        ...record,
+        intent: {
+          kind: "merge",
+          key: privateGateMergeIntentKey(FOREIGN_PR, HEAD, {
+            requestKey: "a".repeat(64),
+            runId: 101,
+            attempt: 1,
+          }),
+          startedAt: T0,
+          branch: record.target.branch,
+          pr: FOREIGN_PR,
+          expectedHead: HEAD,
+          observedBase: BASE,
+          requestId: review.requestId,
+          resultId: review.resultId,
+        },
+      });
+      try {
+        const maintained = scenario === "maintainer";
+        fixture.fixtures.pull = {
+          ...landedPull(),
+          ...(maintained
+            ? { mergedBy: "maintainer" }
+            : { baseRef: "release", revisionOnBaseBranch: false }),
+        };
+        const seen: string[] = [];
+        const context = await runDelivery(fixture.rig, {
+          ...fixture.surface,
+          privateGate: {
+            ...fixture.surface.privateGate!,
+            recordLanding: (_landing, observation) => {
+              seen.push(observation.baseRef);
+              return Promise.resolve(portOk("other_destination"));
+            },
+          },
+        });
+        assert.match(context.actions.join("\n"), /landed_without_gate_receipt/);
+        assert.deepEqual(seen, maintained ? [] : ["release"]);
+        assert.deepEqual(fixture.landings, []);
+        assert.equal(context.foreignMerged.size, maintained ? 1 : 0);
+        assert.notEqual((await fixture.readWork()).nextStep, "blocked");
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   }
 });
 
@@ -860,6 +1027,7 @@ Deno.test("private gate launcher hands its exact stored intent to ordinary repai
     Object.assign(runtime.rig.github, {
       privateGate: gate,
       reviewerIdentity: "ubiquity-sentinel[bot]",
+      publicationIdentity: "ubiquity-sentinel[bot]",
       readIssue: async (issueNumber: number) => {
         const issue = await originalReadIssue(issueNumber);
         return issue.ok && issue.value !== null

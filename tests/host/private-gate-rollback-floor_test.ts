@@ -246,7 +246,10 @@ async function writeJournal(
     tree: address.tree,
   };
   assert.deepEqual(
-    await recordPrivateGateLanding(store, fixture.enrollment, landing),
+    await recordPrivateGateLanding(store, fixture.enrollment, landing, {
+      baseRef: address.baseRef,
+      parents: [address.base, address.head],
+    }),
     { ok: true, value: undefined },
   );
   return {

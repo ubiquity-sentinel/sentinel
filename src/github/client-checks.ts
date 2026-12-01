@@ -109,6 +109,7 @@ function headStatuses(
   runs: readonly GitHubCheckV1[],
   statuses: readonly GitHubCheckV1[],
   now: number,
+  retainAdvisories = false,
 ): GitHubCheckV1[] {
   if (
     runs.length === 0 ||
@@ -118,17 +119,29 @@ function headStatuses(
   }
   const lastCompleted = Math.max(...runs.map((run) => run.completedAt!));
   if (now - lastCompleted < PENDING_STATUS_GRACE_MS) return [...statuses];
-  const latest = new Map<string, GitHubCheckV1>();
+  const latest = new Map<string | GitHubCheckV1, GitHubCheckV1>();
+  const key = (status: GitHubCheckV1) => {
+    if (!retainAdvisories) return status.name;
+    const producer = status.origin?.producer;
+    // An unknown origin may not mask any other observation of this name.
+    return producer == null ? status : JSON.stringify([producer, status.name]);
+  };
   const time = (status: GitHubCheckV1) => status.startedAt ?? -1;
   for (const status of statuses) {
-    const previous = latest.get(status.name);
+    const group = key(status);
+    const previous = latest.get(group);
     if (previous === undefined || time(status) > time(previous)) {
-      latest.set(status.name, status);
+      latest.set(group, status);
     }
   }
-  return statuses.filter((status) =>
-    latest.get(status.name)?.status === "completed"
-  );
+  const active = (status: GitHubCheckV1) =>
+    latest.get(key(status))?.status === "completed";
+  // The enrolled required-context predicate still needs the raw observation.
+  return retainAdvisories
+    ? statuses.map((status) =>
+      active(status) ? status : { ...status, advisory: true }
+    )
+    : statuses.filter(active);
 }
 
 function withCheckOrigin(
@@ -397,8 +410,13 @@ export abstract class GitHubClientChecks extends GitHubClientIssues {
     // A name-filtered read (the base attribution of given head failures)
     // judges no other check run of the commit: its statuses are as recorded.
     checks.push(
-      ...(names === undefined && options?.includeAllRuns !== true
-        ? headStatuses(checks, statuses, this.options.clock.now())
+      ...(names === undefined
+        ? headStatuses(
+          checks,
+          statuses,
+          this.options.clock.now(),
+          options?.includeAllRuns === true,
+        )
         : statuses),
     );
     return portOk({ head: sha, checks });

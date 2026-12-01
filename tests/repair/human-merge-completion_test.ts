@@ -576,11 +576,16 @@ Deno.test("human merge: merge intent recovery completes a moved head without bin
         ? { ...mergedPr(MERGED_HEAD), headRef: "unrelated-branch" }
         : mergedPr(MERGED_HEAD);
       const rig = await closedIssueRig("human-merge-intent-head-moved", merged);
+      let gateLandings = 0;
       if (scenario !== "ordinary") {
         Object.defineProperty(rig.github, "privateGate", {
           value: {
             evaluate: () =>
               assert.fail("a completed human landing has no gate subject"),
+            recordLanding: () => {
+              gateLandings++;
+              return Promise.resolve(portOk(undefined));
+            },
           },
         });
       }
@@ -617,9 +622,8 @@ Deno.test("human merge: merge intent recovery completes a moved head without bin
         assert.equal(outcome.status, "idle", JSON.stringify(outcome));
         const state = await rig.snapshot();
         const work = state.work[0]!;
-        if (
-          scenario === "another branch" || scenario === "receipt-bound intent"
-        ) {
+        assert.equal(gateLandings, 0);
+        if (scenario === "another branch") {
           assert.equal(work.nextStep, "blocked");
           assert.match(
             work.blocker?.message ?? "",
@@ -642,6 +646,10 @@ Deno.test("human merge: merge intent recovery completes a moved head without bin
         ]);
         assert.equal(state.releaseRequests.length, 1);
         assert.equal(state.releaseRequests[0]!.revision, SHA2);
+        assert.equal(
+          state.releaseRequests[0]!.source.reviewRequestId,
+          humanMergeRequestId(7, MERGED_HEAD, SHA2),
+        );
         assert.equal(state.releaseRequests[0]!.source.reviewReceiptId, null);
         assert.equal(rig.model.requests.length, 0);
         assert.equal(
@@ -657,6 +665,7 @@ Deno.test("human merge: merge intent recovery completes a moved head without bin
           "recovery is durable across restart",
         );
         assert.deepEqual(restarted.releaseRequests, state.releaseRequests);
+        assert.equal(gateLandings, 0);
       } finally {
         await rig.ctx.cleanup();
       }

@@ -102,6 +102,12 @@ export interface GitHubPort {
   /** Trusted queue custody capability; absent gateway effect authority fails closed. */
   readonly nativeQueue?: NativeQueueGuardV1;
   readonly privateGate?: PrivateGateDeliveryPortV1;
+  /** Complete enrolled merge predicate with no merge write. */
+  canMergePrivateGate?(
+    request: MergeRequestV1,
+    proof: PrivateGateMergeProofV1,
+    takeover?: TakeoverEffectAuthorization,
+  ): Promise<boolean>;
   /**
    * Exact trusted review publisher identity configured for this port. The
    * repair loop uses this value for every review request and receipt binding;

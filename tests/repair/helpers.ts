@@ -262,6 +262,7 @@ export function authorOf(
 
 /** Recording fake GitHubPort; product logic never lives here. */
 export class FakeGithub implements GitHubPort {
+  declare readonly publicationIdentity?: string;
   nativeQueue: NativeQueueGuardV1 | undefined;
   /** Explicit trusted publisher identity; the loop must use this value. */
   readonly reviewerIdentity: string = "chatgpt-codex-connector[bot]";
@@ -853,6 +854,9 @@ export class FakeGithub implements GitHubPort {
             mergeSha: outcome.mergeSha,
             mergedAt: T0,
             updatedAt: T0,
+            ...(this.publicationIdentity === undefined
+              ? {}
+              : { mergedBy: this.publicationIdentity }),
           });
         }
       }

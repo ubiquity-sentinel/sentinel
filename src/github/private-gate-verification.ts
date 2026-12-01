@@ -276,34 +276,34 @@ export async function verifyGateAttempt<
     };
   }
 
+  const aggregateConclusion = native.conclusion;
+  if (aggregateConclusion !== null && typeof aggregateConclusion !== "string") {
+    gateFailure("run_mismatch");
+  }
   const unproven = async (reason: PrivateGateUnprovenReasonV1) => {
-    await requireCurrentGateRun(gate, request, run, native.conclusion);
+    await requireCurrentGateRun(gate, request, run, aggregateConclusion);
     return { kind: "unproven" as const, reason };
   };
-  if (native.conclusion !== "success" && native.conclusion !== "failure") {
-    return await unproven(unprovenRunReason(native.conclusion));
-  }
 
+  const jobs = await gate.pages(attemptPath + "/jobs", "jobs");
   let evidence: JobsResult;
   try {
-    evidence = verifyJobs(
-      await gate.pages(attemptPath + "/jobs", "jobs"),
-      request,
-      run,
-    );
+    evidence = verifyJobs(jobs, request, run);
   } catch {
     return await unproven("job_unproven");
   }
   const failed = evidence.jobs.find((job) => job.conclusion === "failure");
   if (
-    (failed === undefined) !== (native.conclusion === "success") ||
-    (failed === undefined &&
-      evidence.jobs.length !== request.binding.expectedJobs.length)
+    failed === undefined &&
+    evidence.jobs.length !== request.binding.expectedJobs.length
   ) {
+    if (aggregateConclusion === "failure" && evidence.neverStarted) {
+      return await unproven("never_started");
+    }
     return await unproven(
-      native.conclusion === "failure" && evidence.neverStarted
-        ? "never_started"
-        : "job_unproven",
+      aggregateConclusion === "success" || aggregateConclusion === "failure"
+        ? "job_unproven"
+        : unprovenRunReason(aggregateConclusion),
     );
   }
 
@@ -312,7 +312,7 @@ export async function verifyGateAttempt<
     : await failingJobFeedback(gate, http, failed.id);
   // Provider reruns can change the active attempt while its prior attempt's
   // exact endpoints still answer. Check the active attempt last.
-  await requireCurrentGateRun(gate, request, run, native.conclusion);
+  await requireCurrentGateRun(gate, request, run, aggregateConclusion);
   const outcome = failed === undefined ? "passed" : "failed";
   return {
     kind: outcome,
@@ -321,6 +321,9 @@ export async function verifyGateAttempt<
       request,
       run,
       outcome,
+      ...(aggregateConclusion === (failed === undefined ? "success" : "failure")
+        ? {}
+        : { aggregateConclusion }),
       jobs: evidence.jobs,
       url: privateGateRunUrl(request, run),
       ...(feedback === undefined ? {} : { feedback }),

@@ -94,8 +94,10 @@ export function headAcceptedByReview(
 
 /**
  * An issue task's head is reviewed clean on its base by a change-only
- * verdict: some completed review refusing nothing on this exact PR/head/base
- * carries no task acceptance. The merge gate refuses such a verdict with a
+ * verdict: a completed review refusing nothing on this exact PR/head/base
+ * carries no task acceptance. Enrolled delivery supplies its exact standing
+ * receipt. The ordinary recovery continues to inspect its review history.
+ * The merge gate refuses a change-only verdict with a
  * run-level `TASK_ACCEPTANCE_MISSING_DETAIL` state_error whenever it is the
  * receipt it selects, so a head carrying one is returned to `review`, never
  * to delivery: there the standing review is re-observed and either delivers
@@ -105,9 +107,15 @@ export function headAcceptedByReview(
 export function headTaskAcceptanceMissing(
   snapshot: RepairStateSnapshotV1,
   record: WorkRecordV1,
+  standing?: ReviewReceiptV1 | null,
 ): boolean {
   if (record.related.issueNumber === null) return false;
-  return snapshot.reviews.some((review) =>
+  const reviews = standing === undefined
+    ? snapshot.reviews
+    : standing === null
+    ? []
+    : [standing];
+  return reviews.some((review) =>
     sameRepositoryIdentity(review.repository, record.repository) &&
     review.pullRequest.number === record.target.pr &&
     review.pullRequest.head === record.target.head &&

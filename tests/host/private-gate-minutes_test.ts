@@ -20,6 +20,7 @@ import {
 import {
   type PrivateGateMinutesScopeV1,
   readPrivateGateMonthMinutes,
+  readPrivateGateRunMinutes,
 } from "../../ops/private-gate-minutes.ts";
 import {
   emitPrivateGateMinutesSummary,
@@ -40,6 +41,7 @@ function run(id: number, attempts = 1, extra: Record<string, unknown> = {}) {
     run_attempt: attempts,
     head_sha: HEAD,
     status: "completed",
+    created_at: STARTED,
     repository: {
       id: GATE.id,
       private: true,
@@ -98,7 +100,7 @@ function fixture(data: Record<string, unknown[]>) {
 
 Deno.test("private gate month counts completed jobs from all attempts and all runs in each enrolled repo once", async () => {
   const { open, reads } = fixture({
-    "/actions/runs>=2026-11-01": [
+    "/actions/runs": [
       run(91, 2),
       run(92),
       run(93, 1, { event: "push" }),
@@ -136,7 +138,7 @@ Deno.test("private gate month counts completed jobs from all attempts and all ru
   );
   assert.deepEqual(reads, [
     "repo",
-    "/actions/runs>=2026-11-01",
+    "/actions/runs",
     "/actions/runs/91/attempts/1/jobs",
     "/actions/runs/91/attempts/2/jobs",
     "/actions/runs/92/attempts/1/jobs",
@@ -162,7 +164,7 @@ Deno.test("private gate month leaves unenrolled usage empty and identifies an un
     ]
   ) {
     const { open } = fixture({
-      "/actions/runs>=2026-11-01": [run(91)],
+      "/actions/runs": [run(91)],
       "/actions/runs/91/attempts/1/jobs": badJobs,
     });
     assert.deepEqual(
@@ -202,7 +204,7 @@ Deno.test("private gate usage skips the credentials and network on both profiles
 
 Deno.test("private gate month retains completed run minutes when another attempt is unmeasurable", async () => {
   const { open } = fixture({
-    "/actions/runs>=2026-11-01": [run(91), run(92), run(93)],
+    "/actions/runs": [run(91), run(92), run(93)],
     "/actions/runs/91/attempts/1/jobs": [job(91, 1, 1, 121)],
     "/actions/runs/92/attempts/1/jobs": [],
     "/actions/runs/93/attempts/1/jobs": [job(92, 1, 2, 121)],
@@ -830,4 +832,114 @@ Deno.test("private gate finalizer does no state, journal or landing reads withou
     incompleteDeliveries: false,
     incompleteRequests: false,
   });
+});
+
+Deno.test("private gate month counts a first attempt by each job start across UTC midnight", async () => {
+  const previousMonth = "2026-10-31T23:58:00Z";
+  const current = run(90);
+  const { open, reads } = fixture({
+    "/actions/runs>=2026-11-01": [current],
+    "/actions/runs": [
+      current,
+      run(91, 1, { created_at: previousMonth, updated_at: STARTED }),
+      run(92, 1, { created_at: previousMonth, updated_at: previousMonth }),
+    ],
+    "/actions/runs/90/attempts/1/jobs": [
+      job(90, 1, 1, 60),
+      job(90, 1, 2, 0, {
+        started_at: "2026-12-01T00:00:00Z",
+        completed_at: "2026-12-01T00:09:00Z",
+      }),
+    ],
+    "/actions/runs/91/attempts/1/jobs": [
+      job(91, 1, 3, 0, {
+        started_at: "2026-10-31T23:59:30Z",
+        completed_at: "2026-11-01T00:01:00Z",
+      }),
+      job(91, 1, 4, 125, { started_at: "2026-11-02T00:00:05Z" }),
+    ],
+  });
+  assert.deepEqual(
+    await readPrivateGateMonthMinutes("2026-11-01", [GATE], open),
+    { minutes: 1 + 2, unavailableRepositories: 0 },
+  );
+  assert(!reads.some((path) => path.includes("/92/")));
+});
+
+Deno.test("private gate usage settles authenticated terminal attempts with no runner allocation", async () => {
+  const { open } = fixture({
+    "/actions/runs/91/attempts/1/jobs": [],
+    "/actions/runs/91/attempts/2/jobs": [
+      job(91, 2, 1, 0, { runner_id: 0, conclusion: "failure" }),
+      job(91, 2, 2, 0, { runner_id: null, conclusion: "cancelled" }),
+      job(91, 2, 3, 0, { runner_id: 0, conclusion: "timed_out" }),
+      job(91, 2, 4, 0, { runner_id: null, conclusion: "skipped" }),
+      job(91, 2, 5, 0, {
+        runner_id: null,
+        status: "queued",
+        conclusion: null,
+        started_at: null,
+        completed_at: null,
+      }),
+    ],
+    "/actions/runs/92/attempts/1/jobs": [],
+  });
+  const scope = await open(GATE);
+  assert.deepEqual(
+    await readPrivateGateRunMinutes(scope, {
+      id: 91,
+      attempt: 2,
+      head: HEAD,
+      completed: true,
+    }),
+    { minutes: 0, complete: true },
+  );
+  for (const completed of [true, false]) {
+    assert.deepEqual(
+      await readPrivateGateRunMinutes(scope, {
+        id: 92,
+        attempt: 1,
+        head: HEAD,
+        completed,
+      }),
+      { minutes: 0, complete: completed },
+    );
+  }
+});
+
+Deno.test("private gate usage retains executed jobs when the runner id is missing", async () => {
+  const started = new Date(STARTED);
+  const ended = new Date(started.getTime() + 61_000).toISOString();
+  const executed = job(91, 1, 1, 61, {
+    runner_id: null,
+    steps: [{
+      status: "completed",
+      conclusion: "success",
+      started_at: STARTED,
+      completed_at: ended,
+    }],
+  });
+  const { open } = fixture({
+    "/actions/runs/91/attempts/1/jobs": [executed],
+    "/actions/runs/92/attempts/1/jobs": [{
+      ...executed,
+      id: 2,
+      run_id: 92,
+      completed_at: null,
+    }],
+  });
+  const scope = await open(GATE);
+  for (
+    const [id, minutes, complete] of [[91, 2, true], [92, 0, false]] as const
+  ) {
+    assert.deepEqual(
+      await readPrivateGateRunMinutes(scope, {
+        id,
+        attempt: 1,
+        head: HEAD,
+        completed: true,
+      }),
+      { minutes, complete },
+    );
+  }
 });

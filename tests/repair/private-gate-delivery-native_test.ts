@@ -20,6 +20,8 @@ import {
   issueWire,
   makePort,
   mergeResponseWire,
+  pullRequestRuleWire,
+  reviewDecisionGraphqlWire,
   rulesetWire,
   type ScriptEntry,
   SHA1,
@@ -135,6 +137,7 @@ function nativePort(options: {
   editedIssueBody?: string;
   optedOutIssue?: boolean;
   requiredChecks?: string[];
+  approval?: "APPROVED" | "REVIEW_REQUIRED";
   omitGate?: boolean;
   gateDecision?(subject: PrivateGateSubjectV1): PrivateGateDecisionV1;
   actionsJobs?: Record<number, unknown>;
@@ -150,18 +153,34 @@ function nativePort(options: {
     reviewsRead([completion.review]),
     commentsRead([]),
     ...rulesRead(
-      options.requiredChecks !== undefined
-        ? [statusChecksRuleWire({
+      [
+        ...(options.requiredChecks === undefined ? [] : [statusChecksRuleWire({
           parameters: {
             required_status_checks: options.requiredChecks.map((context) => ({
               context,
             })),
             strict_required_status_checks_policy: false,
           },
-        })]
+        })]),
+        ...(options.approval === undefined ? [] : [pullRequestRuleWire({
+          parameters: {
+            required_approving_review_count: 1,
+            required_review_thread_resolution: false,
+          },
+        })]),
+      ],
+      options.requiredChecks !== undefined || options.approval !== undefined
+        ? [rulesetWire()]
         : [],
-      options.requiredChecks !== undefined ? [rulesetWire()] : [],
     ),
+    ...(options.approval === undefined ? [] : [
+      httpRespond(
+        "POST",
+        "/graphql",
+        200,
+        reviewDecisionGraphqlWire(options.approval),
+      ),
+    ]),
     ...checksRead(
       options.requiredChecks !== undefined ? latest : [],
       false,
@@ -348,6 +367,49 @@ Deno.test("enrolled required contexts substitute only never-started jobs and gen
   }
 });
 
+Deno.test("a private gate rerun cannot clear a failure when either attempt has a same-name sibling", async (t) => {
+  for (
+    const [name, runId, attempt, expected] of [
+      ["skipped sibling of the failed job", 71, 1, "checks_failed"],
+      ["skipped sibling of the successful job", 71, 2, "checks_failed"],
+      ["same name in a different workflow run", 72, 2, "merged"],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport } = nativePort({
+        liveRuns: [
+          actionsCheck(501),
+          actionsCheck(502, { conclusion: "skipped" }),
+          actionsCheck(503, { conclusion: "success" }),
+        ],
+        actionsJobs: {
+          501: actionsJob(501),
+          502: actionsJob(502, {
+            run_id: runId,
+            run_attempt: attempt,
+            conclusion: "skipped",
+            runner_id: null,
+            steps: [],
+          }),
+          503: actionsJob(503, { run_attempt: 2, conclusion: "success" }),
+        },
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      if (expected === "merged") {
+        assert.ok(result.ok && result.value.outcome === "merged");
+      } else {
+        assert.equal(blockedReason(result), expected);
+      }
+      assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
+
 Deno.test("a verified private gate cannot waive an unrelated required context", async (t) => {
   for (
     const [name, liveStatuses, expected] of [
@@ -389,6 +451,62 @@ Deno.test("a verified private gate cannot waive an unrelated required context", 
         assert.equal(blockedReason(result), expected);
       }
       assert.equal(putCount(transport), expected === "merged" ? 1 : 0);
+    });
+  }
+});
+
+Deno.test("a private gate substitutes never-started required checks only for its expected job names", async () => {
+  const { port, transport } = nativePort({
+    requiredChecks: ["validate", "security"],
+    liveRuns: [actionsCheck(501), actionsCheck(502, { name: "security" })],
+    actionsJobs: {
+      501: actionsJob(501, { runner_id: 0, steps: [] }),
+      502: actionsJob(502, { name: "security", runner_id: 0, steps: [] }),
+    },
+  });
+  const result = await port.mergePullRequest(
+    request,
+    undefined,
+    undefined,
+    proof,
+  );
+  assert.equal(blockedReason(result), "checks_failed");
+  assert.equal(putCount(transport), 0);
+});
+
+Deno.test("a covered required context can be absent but waits when its native job is pending", async (t) => {
+  for (
+    const [name, liveRuns] of [
+      ["no target job started", []],
+      ["native job queued", [actionsCheck(502, {
+        status: "queued",
+        conclusion: null,
+        started_at: null,
+        completed_at: null,
+      })]],
+    ] as const
+  ) {
+    await t.step(name, async () => {
+      const { port, transport } = nativePort({
+        requiredChecks: ["validate"],
+        liveRuns: [...liveRuns],
+      });
+      const result = await port.mergePullRequest(
+        request,
+        undefined,
+        undefined,
+        proof,
+      );
+      if (liveRuns.length === 0) {
+        assert.ok(
+          result.ok && result.value.outcome === "merged",
+          JSON.stringify(result),
+        );
+        assert.equal(putCount(transport), 1);
+      } else {
+        assert.equal(blockedReason(result), "checks_pending");
+        assert.equal(putCount(transport), 0);
+      }
     });
   }
 });
@@ -637,6 +755,20 @@ Deno.test("private gate native entrypoint refuses moved base and stale gate tree
     "checks_pending",
   );
   assert.equal(putCount(stale.transport), 0);
+});
+
+Deno.test("the enrolled native election query observes required approvals and never writes a merge", async (t) => {
+  for (const approval of ["REVIEW_REQUIRED", "APPROVED"] as const) {
+    await t.step(approval, async () => {
+      const { port, transport } = nativePort({ approval });
+      assert.equal(
+        await port.canMergePrivateGate!(request, proof),
+        approval === "APPROVED",
+      );
+      assert.equal(putCount(transport), 0);
+      assert.ok(transport.requests.some(({ url }) => url.endsWith("/graphql")));
+    });
+  }
 });
 
 Deno.test("private gate native entrypoint requests all target runs and preserves an older failure", async () => {

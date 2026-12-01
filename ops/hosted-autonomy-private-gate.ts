@@ -10,7 +10,6 @@ import {
   reviewTaskStatementDigest,
   type ReviewTaskStatementV1,
 } from "../src/contracts/review-receipt.ts";
-import { hasTakeoverCustody } from "../src/github/existing-pr-takeover-provenance.ts";
 import {
   isLocalRepairIssue,
   issueAuthorAdmitted,
@@ -21,7 +20,7 @@ import {
   privateGateMergeIntentReference,
   privateGateReceiptReference,
 } from "../src/repair/keys.ts";
-import { privateGateQueueAhead } from "../src/repair/private-gate-delivery-queue.ts";
+import { privateGateQueuePeers } from "../src/repair/private-gate-delivery-queue.ts";
 import { currentMergeReviewReceipt } from "../src/repair/private-gate-delivery.ts";
 import {
   evaluatePrivateGate,
@@ -58,7 +57,6 @@ import {
 import {
   headIsGreen,
   HOSTED_AUTONOMY_SPENT_MOVED_BASE_MERGE,
-  latestAuthorizingReceipt,
   movedBaseRefusal,
   parkedStep,
   spentDeliveryAdmissible,
@@ -203,6 +201,18 @@ type GateRead =
   | { kind: "owner"; reason: string; paths: readonly string[] }
   | { kind: "authorized"; reference: PrivateGateMergeReceiptReferenceV1 };
 
+const enrolledScopes = new WeakSet<HostedAutonomyScopeV1>();
+
+/** A positive binding remains authoritative for this pass if the port drops. */
+export function observesHostedPrivateGate(
+  scope: HostedAutonomyScopeV1,
+): boolean {
+  if (enrolledScopes.has(scope)) return true;
+  if (scope.surface?.privateGate === undefined) return false;
+  enrolledScopes.add(scope);
+  return true;
+}
+
 /** Verify an already-merged enrolled pull before the launcher can book it. */
 export async function settleHostedPrivateGateLanding(
   scope: HostedAutonomyScopeV1,
@@ -215,30 +225,42 @@ export async function settleHostedPrivateGateLanding(
   const mergeSha = pull.mergeCommitSha;
   if (
     surface === null || gate === undefined || pr === null ||
-    pull.number !== pr || pull.headSha !== head ||
-    !isGitSha(base) || !isGitSha(head) || !isGitSha(mergeSha) ||
-    pull.baseRef !== scope.baseBranch || !pull.revisionOnBaseBranch
+    pull.number !== pr || !pull.merged ||
+    !isGitSha(base) || !isGitSha(head) || !isGitSha(mergeSha)
   ) return "unavailable";
   const ref = record.intent?.kind === "merge"
     ? privateGateMergeIntentReference(record.intent.key, pr, head)
     : null;
-  const parents = pull.parents;
-  const twoParents = parents.length === 2 && parents[0] === base &&
-    parents[1] === head;
+  if (ref !== null) {
+    if (
+      (isGitSha(pull.headSha) && pull.headSha !== head) ||
+      (pull.mergedBy && pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR)
+    ) return "without_receipt";
+    if (pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR) {
+      return "unavailable";
+    }
+  }
   if (
-    !twoParents && (ref !== null || parents.length !== 1 || parents[0] !== base)
-  ) {
-    return "off_tip";
+    pull.headSha !== head || pull.baseRef === null ||
+    (ref === null &&
+      (!pull.revisionOnBaseBranch || pull.baseRef !== scope.baseBranch))
+  ) return "unavailable";
+  const parents = pull.parents.filter(isGitSha);
+  if (parents.length !== pull.parents.length || parents.length === 0) {
+    return "unavailable";
   }
   try {
-    const [tree, headTree] = await Promise.all([
-      surface.readCommitTree?.(mergeSha),
-      surface.readCommitTree?.(head),
-    ]);
-    if (!isGitSha(tree) || !isGitSha(headTree)) return "unavailable";
-    if (tree !== headTree) return "off_tip";
-    if (ref === null || pull.mergedBy !== HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR) {
-      return "without_receipt";
+    const tree = await surface.readCommitTree?.(mergeSha);
+    if (!isGitSha(tree)) return "unavailable";
+    if (ref === null) {
+      const twoParents = parents.length === 2 && parents[0] === base &&
+        parents[1] === head;
+      if (!twoParents && (parents.length !== 1 || parents[0] !== base)) {
+        return "off_tip";
+      }
+      const headTree = await surface.readCommitTree?.(head);
+      if (!isGitSha(headTree)) return "unavailable";
+      return tree === headTree ? "without_receipt" : "off_tip";
     }
     const settled = await gate.recordLanding?.({
       reference: ref,
@@ -248,8 +270,10 @@ export async function settleHostedPrivateGateLanding(
       head,
       mergeSha,
       tree,
-    });
-    return settled?.ok ? "gated" : "unavailable";
+    }, { baseRef: pull.baseRef, parents });
+    if (!settled?.ok) return "unavailable";
+    if (settled.value === "other_destination") return "without_receipt";
+    return settled.value === "off_tip" ? "off_tip" : "gated";
   } catch {
     return "unavailable";
   }
@@ -361,9 +385,7 @@ async function preMergeGate(
 async function readPrivateGateMerge(
   input: GateAdmission,
   gate: PrivateGateDeliveryPortV1,
-  beforeIntent: (
-    current: Extract<SubjectRead, { kind: "current" }>,
-  ) => Promise<string | null>,
+  ordinaryPrecheck: () => Promise<string | null>,
 ): Promise<GateRead> {
   const { context, scope, record, review } = input;
   if (
@@ -397,6 +419,10 @@ async function readPrivateGateMerge(
       "verify",
       record.repository,
     );
+    if (verified.kind !== "changed_ci") {
+      const refusal = await ordinaryPrecheck();
+      if (refusal != null) return { kind: "refused", reason: refusal };
+    }
     if (verified.kind === "parked") {
       return { kind: "runtime", reason: "private_gate_attempts_exhausted" };
     }
@@ -406,10 +432,6 @@ async function readPrivateGateMerge(
     const target = checks == null
       ? null
       : privateGateTargetCheckState(record.repository, checks);
-    if (verified.kind === "passed" && target?.kind === "ready") {
-      const refusal = await beforeIntent(current);
-      if (refusal !== null) return { kind: "refused", reason: refusal };
-    }
     const finalRead = await readSubject(input);
     if (finalRead.kind === "refused") return finalRead;
     if (await context.readTip(scope) !== subject.base) {
@@ -421,6 +443,9 @@ async function readPrivateGateMerge(
         reason: "private_gate_changed_ci",
         paths: verified.paths,
       };
+    }
+    if (verified.kind === "failed") {
+      return { kind: "runtime", reason: "private_gate_failed" };
     }
     if (target === null) {
       return { kind: "refused", reason: "target_checks_unavailable" };
@@ -439,9 +464,6 @@ async function readPrivateGateMerge(
         reason: `private_gate_wait:${verified.reason}`,
       };
     }
-    if (verified.kind === "failed") {
-      return { kind: "runtime", reason: "private_gate_failed" };
-    }
     const reference = privateGateReceiptReference(verified.receipt);
     const intentKey = record.intent?.key;
     if (
@@ -459,42 +481,6 @@ async function readPrivateGateMerge(
   }
 }
 
-/** Use the launcher's own live merge checks when testing another row's place. */
-async function verifiedPrivateGatePeer(
-  input: GateAdmission,
-  gate: PrivateGateDeliveryPortV1,
-  record: HostedAutonomyRecordV1,
-): Promise<boolean> {
-  const { context, scope } = input;
-  if (
-    hasTakeoverCustody(record) ||
-    (parkedStep(record) && !spentDeliveryAdmissible(record, context.snapshot))
-  ) return false;
-  const review = await currentMergeReviewReceipt(context.snapshot, record);
-  if (review === null) return false;
-  const result = await readPrivateGateMerge(
-    { ...input, record, review },
-    gate,
-    async ({ subject, pull, task }) => {
-      const latest = latestAuthorizingReceipt(context.snapshot, record, task);
-      if (latest.kind !== "authorized" || latest.receipt.id !== review.id) {
-        return "private_gate_current_head_review_required";
-      }
-      const { refusal } = await preMergeGate({
-        context,
-        scope,
-        record,
-        review,
-        pull,
-        baseTip: subject.base,
-        tipGreen: new Map(),
-      }, gate);
-      return refusal;
-    },
-  );
-  return result.kind === "authorized";
-}
-
 export async function readLauncherMergeAuthorization(
   input: Parameters<typeof preMergeGate>[0],
   eligible: (record: HostedAutonomyRecordV1) => boolean,
@@ -505,24 +491,22 @@ export async function readLauncherMergeAuthorization(
   // Pin the binding through admission and verification. Losing the binding
   // cannot switch a private handoff into an ordinary launcher merge.
   const gate = scope.surface?.privateGate;
-  const admission = await preMergeGate(input, gate);
-  if (gate === undefined) return { kind: "ordinary", ...admission };
-  if (admission.refusal !== null) {
-    return { kind: "refused", reason: admission.refusal };
+  if (gate === undefined) {
+    return { kind: "ordinary", ...await preMergeGate(input, gate) };
   }
-  return await readPrivateGateMerge(input, gate, async ({ subject }) => {
-    const deadlineReached = () => hostedPassDeadlineReached(context);
-    const ahead = await privateGateQueueAhead(
-      context.snapshot,
-      record,
-      subject.base,
-      deadlineReached,
-      (peer) =>
-        eligible(peer)
-          ? verifiedPrivateGatePeer(input, gate, peer)
-          : Promise.resolve(false),
-    );
-    if (deadlineReached()) return "private_gate_deadline";
-    return ahead === null ? null : `private_gate_queue:${ahead.id}`;
-  });
+  const result = await readPrivateGateMerge(
+    input,
+    gate,
+    async () => (await preMergeGate(input, gate)).refusal,
+  );
+  // The protected runtime re-observes native review and provider requirements.
+  // A proposed new intent must not change its election while a peer could qualify.
+  if (
+    result.kind === "authorized" && record.intent === null &&
+    record.target.base !== null &&
+    privateGateQueuePeers(context.snapshot, record, record.target.base).some(
+      eligible,
+    )
+  ) return { kind: "runtime", reason: "private_gate_runtime_election" };
+  return result;
 }

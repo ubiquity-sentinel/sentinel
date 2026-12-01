@@ -1,7 +1,9 @@
 import {
+  type PrivateGateCommentStateV1,
   type PrivateGateReceiptV1,
   type PrivateGateRequestV1,
   privateGateRunUrl,
+  type PrivateGateRunV1,
 } from "../contracts/private-gate.ts";
 import {
   requireGateOpenPull,
@@ -87,6 +89,80 @@ export async function privateGateCommentDeleted(
   return true;
 }
 
+function privateGateCommentBody(
+  request: PrivateGateRequestV1,
+  run: PrivateGateRunV1,
+  outcome: PrivateGateReceiptV1["outcome"],
+  marker: string,
+): string {
+  const { base, tree } = request.binding;
+  return [
+    marker,
+    "",
+    `Sentinel private CI gate ${outcome}.`,
+    "",
+    `Tested base \`${base}\``,
+    `Tree \`${tree.slice(0, 12)}\``,
+    `[Gate run](${privateGateRunUrl(request, run)})`,
+  ].join("\n");
+}
+
+async function standingGateComment(
+  target: PrivateGateRepoRead,
+  issue: string,
+  owned: (value: unknown) => GateComment | null,
+  knownId: number | null,
+): Promise<GateComment | undefined> {
+  const standing = (await target.pages(issue + "/comments"))
+    .map(owned).filter((comment) => comment !== null);
+  if (
+    standing.length > 1 || (knownId !== null && standing[0]?.id !== knownId)
+  ) {
+    gateFailure("comment_mismatch");
+  }
+  return standing[0];
+}
+
+async function readBackGateComment(
+  target: PrivateGateRepoRead,
+  owned: (value: unknown) => GateComment | null,
+  expected: GateComment,
+): Promise<GateComment> {
+  const observed = owned(await target.json(commentPath(expected.id)));
+  if (observed?.id !== expected.id || observed.body !== expected.body) {
+    gateFailure("comment_mismatch");
+  }
+  return observed;
+}
+
+/** Recover the exact prior effect without requiring its run to still be active. */
+export async function recoverPrivateGateComment(
+  target: PrivateGateRepoRead,
+  request: PrivateGateRequestV1,
+  claim: PrivateGateCommentStateV1,
+  author: PrivateGateCommentAuthor,
+): Promise<number | null> {
+  if (claim.key !== request.key || claim.settled || claim.commentId !== null) {
+    gateFailure("comment_mismatch");
+  }
+  const { issue, marker, owned } = commentScope(target, request, author);
+  const comment = await standingGateComment(target, issue, owned, null);
+  if (comment === undefined) return null;
+  // Legacy claims predate the saved outcome. Either exact body for the old
+  // binding proves the App comment's identity, without giving it gate credit.
+  const outcomes = claim.outcome === undefined
+    ? (["passed", "failed"] as const)
+    : [claim.outcome];
+  if (
+    comment.id === claim.replaces ||
+    !outcomes.some((outcome) =>
+      comment.body ===
+        privateGateCommentBody(request, claim.run, outcome, marker)
+    )
+  ) gateFailure("comment_mismatch");
+  return (await readBackGateComment(target, owned, comment)).id;
+}
+
 export async function publishPrivateGateComment(
   target: PrivateGateRepoRead,
   gate: PrivateGateRepoRead,
@@ -110,15 +186,12 @@ export async function publishPrivateGateComment(
 
   const { binding } = request;
   const { issue, marker, owned } = commentScope(target, request, author);
-  const body = [
+  const body = privateGateCommentBody(
+    request,
+    receipt.run,
+    receipt.outcome,
     marker,
-    "",
-    `Sentinel private CI gate ${receipt.outcome}.`,
-    "",
-    `Tested base \`${binding.base}\``,
-    `Tree \`${binding.tree.slice(0, 12)}\``,
-    `[Gate run](${receipt.url})`,
-  ].join("\n");
+  );
 
   async function live() {
     await Promise.all([
@@ -127,29 +200,20 @@ export async function publishPrivateGateComment(
         gate,
         request,
         receipt.run,
-        receipt.outcome === "passed" ? "success" : "failure",
+        receipt.aggregateConclusion === undefined
+          ? (receipt.outcome === "passed" ? "success" : "failure")
+          : receipt.aggregateConclusion,
       ),
     ]);
   }
 
-  const standing = (await target.pages(issue + "/comments"))
-    .map(owned).filter((comment) => comment !== null);
-  if (
-    standing.length > 1 || (knownId !== null && standing[0]?.id !== knownId)
-  ) {
-    gateFailure("comment_mismatch");
-  }
-  let comment = standing[0];
+  let comment = await standingGateComment(target, issue, owned, knownId);
   if (comment !== undefined) {
     if (
       replaces !== undefined &&
       (comment.id === replaces || comment.body !== body)
     ) gateFailure("comment_mismatch");
-    const observed = owned(await target.json(commentPath(comment.id)));
-    if (observed?.id !== comment.id || observed.body !== comment.body) {
-      gateFailure("comment_mismatch");
-    }
-    comment = observed;
+    comment = await readBackGateComment(target, owned, comment);
   }
   await live();
 
@@ -165,10 +229,7 @@ export async function publishPrivateGateComment(
   ) {
     gateFailure("comment_mismatch");
   }
-  const readback = owned(await target.json(commentPath(ack.id)));
-  if (readback?.id !== ack.id || readback.body !== body) {
-    gateFailure("comment_mismatch");
-  }
+  await readBackGateComment(target, owned, ack);
   await live();
   return ack.id;
 }

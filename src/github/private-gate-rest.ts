@@ -9,6 +9,7 @@ import {
   type PrivateGateCommentAuthor,
   privateGateCommentDeleted,
   publishPrivateGateComment,
+  recoverPrivateGateComment,
 } from "./private-gate-comment.ts";
 import {
   gateWorkflowPath,
@@ -97,12 +98,12 @@ export function createPrivateGateRestV1(
         const { target, gate } = await openRequest(request);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
-        await requireGateDefaultTip(gate, defaultTip);
         if (request.binding.kind !== "base") {
           await requireGateOpenPull(target, request.binding);
         }
         const ready = await beforeWrite();
         if (!ready.ok) return ready;
+        await requireGateDefaultTip(gate, defaultTip);
         // The 2026-03-10 wire replies with a run id. A lost or unreadable
         // acknowledgement is reconciled by ref on the next controller pass.
         const response = await gate.request(
@@ -196,6 +197,23 @@ export function createPrivateGateRestV1(
             target,
             request,
             id,
+            options.appAuthor,
+          ),
+        );
+      } catch (error) {
+        return portFailure(error);
+      }
+    },
+
+    async recoverComment(request, claim) {
+      try {
+        await requirePrivateGateRequest(request);
+        const target = await open(request.binding.target);
+        return portOk(
+          await recoverPrivateGateComment(
+            target,
+            request,
+            claim,
             options.appAuthor,
           ),
         );

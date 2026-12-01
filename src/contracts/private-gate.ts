@@ -128,6 +128,8 @@ export interface PrivateGateReceiptV1<
   request: PrivateGateRequestV1<Binding>;
   run: PrivateGateRunV1;
   outcome: "passed" | "failed";
+  /** Authenticated workflow conclusion when it differs from the verified jobs. */
+  aggregateConclusion?: string | null;
   jobs: readonly PrivateGateJobV1[];
   /** GitHub HTML URL independently bound to the gate repository and run ID. */
   url: string;
@@ -162,6 +164,7 @@ export const PRIVATE_GATE_UNPROVEN_REASONS = [
   ...PRIVATE_GATE_ADOPTABLE_TERMINAL_REASONS,
   "run_unproven",
   "job_unproven",
+  "dispatch_unobservable",
 ] as const;
 
 export type PrivateGateUnprovenReasonV1 =
@@ -199,7 +202,13 @@ export interface PrivateGateMergeProofV1 {
   reference?: PrivateGateMergeReceiptReferenceV1;
 }
 
+export const PRIVATE_GATE_CANDIDATE_ABSENT = "private gate request is absent";
+
 export interface PrivateGateDeliveryPortV1 {
+  candidateOwner?(
+    baseRef: string,
+  ): Promise<PortResultV1<PrivateGateSubjectV1 | null>>;
+  retireCandidate?(subject: PrivateGateSubjectV1): Promise<PortResultV1<void>>;
   /** Only advance may stage, dispatch or publish a comment. Verify is read-only. */
   evaluate(
     subject: PrivateGateSubjectV1,
@@ -211,8 +220,13 @@ export interface PrivateGateDeliveryPortV1 {
     mode: "advance" | "verify",
   ): Promise<PrivateGateBaseDecisionV1>;
   /** Records a landing after its immutable parents and tree were observed. */
-  recordLanding?(landing: PrivateGateLandingV1): Promise<PortResultV1<void>>;
+  recordLanding?(
+    landing: PrivateGateLandingV1,
+    observation: { baseRef: string; parents: readonly GitSha[] },
+  ): Promise<PortResultV1<void | "other_destination" | "off_tip">>;
 }
+
+export const PRIVATE_GATE_SENDS_PER_GENERATION = 2;
 
 export interface PrivateGateSendV1 {
   passId: string;
@@ -231,6 +245,8 @@ export interface PrivateGateStateV1<
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1<Binding> | null;
   landing?: PrivateGateLandingV1;
+  /** A proven obsolete or parked repair released this candidate lane. */
+  candidateRetired?: true;
   /** The first repair that requested this base attribution, for accounting. */
   attributionWorkId?: string;
   commentId: number | null;
@@ -248,6 +264,8 @@ export interface PrivateGateCommentStateV1 {
   passId: string;
   at: number;
   commentId: number | null;
+  /** The exact comment body is bound before publication. */
+  outcome?: PrivateGateReceiptV1["outcome"];
   /** Known comment confirmed deleted before reserving a replacement. */
   replaces?: number;
   settled: boolean;
@@ -266,6 +284,14 @@ export interface PrivateGateRevisionV1<T> {
 type PrivateGateWriteV1 = "applied" | "conflict" | "ambiguous";
 
 export interface PrivateGateStoreV1 {
+  readCandidate(
+    targetId: number,
+    baseRef: string,
+  ): Promise<
+    PortResultV1<
+      PrivateGateRevisionV1<PrivateGateStateV1<PrivateGateExecutionBindingV1>>
+    >
+  >;
   read(key: string): Promise<
     PortResultV1<
       PrivateGateRevisionV1<PrivateGateStateV1<PrivateGateExecutionBindingV1>>
@@ -274,6 +300,7 @@ export interface PrivateGateStoreV1 {
   write(
     expectedRevision: GitSha | null,
     next: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+    claimCandidate?: boolean,
   ): Promise<PortResultV1<PrivateGateWriteV1>>;
   listForTree(
     targetId: number,
@@ -353,6 +380,10 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1,
     id: number,
   ): Promise<PortResultV1<boolean>>;
+  recoverComment(
+    request: PrivateGateRequestV1,
+    claim: PrivateGateCommentStateV1,
+  ): Promise<PortResultV1<number | null>>;
   publishComment(
     request: PrivateGateRequestV1,
     receipt: PrivateGateReceiptV1,

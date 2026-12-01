@@ -89,7 +89,7 @@ export function intentFor(
 }
 
 class MigrationGitHub extends FakeGithub {
-  readonly publicationIdentity = APP;
+  override readonly publicationIdentity = APP;
   readonly priorIssuePublicationIdentity = "github-actions[bot]";
   readonly restoreCalls: WorkRecordV1[] = [];
   readonly treeReads: GitSha[] = [];

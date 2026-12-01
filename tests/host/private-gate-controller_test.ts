@@ -72,6 +72,7 @@ class Fixture {
   dispatchInterrupted = false;
   beforeDispatchWrite: (() => void) | null = null;
   beforeListingResult: (() => Promise<void>) | null = null;
+  beforeVerify: ((run: PrivateGateRunV1) => void) | null = null;
   runs = new Map<string, PrivateGateRunV1[]>();
   runsById = new Map<number, PrivateGateRunV1>();
   readRunIds: number[] = [];
@@ -99,6 +100,8 @@ class Fixture {
   observeAtAcknowledgement = false;
 
   readonly store: PrivateGateStoreV1 = {
+    readCandidate: () =>
+      Promise.resolve(portOk({ value: null, revision: null })),
     listForTree: (targetId, workflowBlob, tree) =>
       Promise.resolve(
         portOk(
@@ -224,6 +227,16 @@ class Fixture {
   };
 
   readonly remote: PrivateGateRemoteV1 = {
+    recoverComment: (request, claim) => {
+      const existing = this.comments.get(request.binding.head);
+      return Promise.resolve(portOk(
+        existing?.receipt.request.key === request.key &&
+          existing.receipt.run.id === claim.run.id &&
+          existing.receipt.run.attempt === claim.run.attempt
+          ? existing.id
+          : null,
+      ));
+    },
     commentDeleted: () => Promise.resolve(portOk(false)),
     checkEnrollment: () => {
       this.enrollmentCalls++;
@@ -268,6 +281,7 @@ class Fixture {
       );
     },
     verify: (request, run) => {
+      this.beforeVerify?.(run);
       this.verified.push(run);
       const unproven = this.unproven.get(run.id);
       if (unproven !== undefined) {
@@ -1015,4 +1029,344 @@ Deno.test("private gate reconciles a late earlier base run before using a saved 
       }
     });
   }
+});
+
+Deno.test("private gate closes an unobservable generation after exactly one recovery POST", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  for (
+    let generation = 0;
+    generation < REPEAT_FAILURE_PARK_THRESHOLD;
+    generation++
+  ) {
+    const first = await rig.pass(`first-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(first.kind, "waiting");
+    const stalled = rig.state();
+    assert.equal(stalled.request.generation ?? 0, generation);
+    rig.now += REVIEW_BOUND_MS - 1;
+    assert.equal(
+      (await rig.pass(`early-${generation}`).evaluate(SUBJECT, "advance")).kind,
+      "waiting",
+    );
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      1,
+    );
+    rig.now++;
+    await rig.pass(`recover-${generation}`).evaluate(SUBJECT, "advance");
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      2,
+    );
+    rig.now += REVIEW_BOUND_MS;
+    rig.incompleteList = true;
+    const unknown = await rig.pass(`unknown-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(unknown.kind, "waiting");
+    assert.equal(rig.state(stalled.request.key).unproven, undefined);
+    rig.incompleteList = false;
+    const closed = await rig.pass(`close-${generation}`).evaluate(
+      SUBJECT,
+      "advance",
+    );
+    assert.equal(
+      rig.sends.filter((ref) => ref === stalled.request.ref).length,
+      2,
+    );
+    assert.deepEqual(rig.state(stalled.request.key).unproven, {
+      at: rig.now,
+      reason: "dispatch_unobservable",
+    });
+    assert.equal(
+      closed.kind,
+      generation + 1 === REPEAT_FAILURE_PARK_THRESHOLD ? "parked" : "waiting",
+    );
+    assert("reason" in closed);
+    assert.match(closed.reason, /dispatch was not observable/);
+    rig.now += REVIEW_BOUND_MS;
+  }
+});
+
+Deno.test("private gate reconciles a late earlier generation before opening or accepting its successor", async (t) => {
+  for (
+    const when of [
+      "before opening",
+      "before accepting a saved pass",
+      "during successor verification",
+    ]
+  ) {
+    await t.step(when, async () => {
+      const rig = new Fixture();
+      rig.nextRun = RUN_2;
+      rig.dispatchInterrupted = true;
+      await rig.pass("lost-first").evaluate(SUBJECT, "advance");
+      const first = rig.request();
+      rig.unproven.set(RUN_2.id, "run_cancelled");
+      await rig.pass("cancelled").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(first.key).unproven?.reason, "run_cancelled");
+      rig.now += REVIEW_BOUND_MS;
+      rig.nextRun = { id: 23, attempt: 1, runNumber: 7 };
+      rig.dispatchInterrupted = false;
+
+      if (when !== "before opening") {
+        await rig.pass("successor").evaluate(SUBJECT, "advance");
+        rig.verdicts.set(rig.nextRun.id, "passed");
+        if (when === "before accepting a saved pass") {
+          assert.equal(
+            (await rig.pass("successor-green").evaluate(SUBJECT, "advance"))
+              .kind,
+            "passed",
+          );
+        }
+      }
+      const revealEarlierRun = () => {
+        rig.runs.get(first.ref)!.push(RUN_1);
+        rig.verdicts.set(RUN_1.id, "failed");
+      };
+      if (when === "during successor verification") {
+        rig.beforeVerify = (run) => {
+          if (run.id === rig.nextRun?.id) revealEarlierRun();
+        };
+      } else revealEarlierRun();
+
+      if (when === "before accepting a saved pass") {
+        assert.equal(
+          (await rig.pass("confirm-green").evaluate(SUBJECT, "verify")).kind,
+          "waiting",
+        );
+      }
+      const result = await rig.pass("reconcile-prior").evaluate(
+        SUBJECT,
+        "advance",
+      );
+      assert.equal(result.kind, "failed");
+      assert.equal(result.receipt.request.key, first.key);
+      assert.deepEqual(result.receipt.run, RUN_1);
+      assert.equal(rig.state(first.key).unproven, undefined);
+      assert.deepEqual(rig.state(first.key).duplicates, [RUN_2.id]);
+      assert.equal(rig.sends.length, when === "before opening" ? 1 : 2);
+    });
+  }
+});
+
+Deno.test("private gate reconciles predecessors when a retry or closed successor turns green", async (t) => {
+  for (
+    const route of [
+      "retry listing",
+      "reopened successor",
+      "nested predecessor",
+    ] as const
+  ) {
+    await t.step(route, async () => {
+      const rig = new Fixture();
+      rig.nextRun = RUN_2;
+      rig.dispatchInterrupted = true;
+      await rig.pass("first-lost").evaluate(SUBJECT, "advance");
+      const first = rig.request();
+      rig.unproven.set(RUN_2.id, "run_cancelled");
+      await rig.pass("first-closed").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(first.key).unproven?.reason, "run_cancelled");
+
+      rig.now += REVIEW_BOUND_MS;
+      const successorRun = { id: 23, attempt: 1, runNumber: 7 };
+      rig.nextRun = route === "retry listing" ? null : successorRun;
+      await rig.pass("successor-lost").evaluate(SUBJECT, "advance");
+      const successor = rig.request();
+      assert.equal(successor.generation, 1);
+      let final: ReturnType<typeof rig.request> | undefined;
+      if (route === "retry listing") {
+        rig.beforeDispatchWrite = () =>
+          rig.runs.set(successor.ref, [successorRun]);
+        rig.verdicts.set(successorRun.id, "passed");
+      } else {
+        rig.unproven.set(successorRun.id, "job_unproven");
+        await rig.pass("successor-closed").evaluate(SUBJECT, "advance");
+        assert.equal(rig.state(successor.key).unproven?.reason, "job_unproven");
+        if (route === "nested predecessor") {
+          rig.now += REVIEW_BOUND_MS;
+          rig.nextRun = { id: 24, attempt: 1, runNumber: 8 };
+          await rig.pass("final-open").evaluate(SUBJECT, "advance");
+          final = rig.request();
+          assert.equal(final.generation, 2);
+          rig.verdicts.set(rig.nextRun.id, "passed");
+        } else {
+          rig.unproven.delete(successorRun.id);
+          rig.verdicts.set(successorRun.id, "passed");
+        }
+      }
+      const sends = [...rig.sends];
+      rig.now += REVIEW_BOUND_MS;
+      rig.beforeVerify = (run) => {
+        if (route === "nested predecessor" && run.id === rig.nextRun?.id) {
+          rig.unproven.delete(successorRun.id);
+          rig.verdicts.set(successorRun.id, "passed");
+        }
+        if (run.id === successorRun.id && rig.verdicts.has(run.id)) {
+          const earlier = rig.runs.get(first.ref)!;
+          if (!earlier.some(({ id }) => id === RUN_1.id)) earlier.push(RUN_1);
+          rig.verdicts.set(RUN_1.id, "failed");
+        }
+      };
+
+      const result = await rig.pass("final-read").evaluate(SUBJECT, "advance");
+      assert.equal(result.kind, "failed");
+      assert.equal(result.receipt.request.key, first.key);
+      assert.deepEqual(result.receipt.run, RUN_1);
+      assert.equal(rig.state(first.key).receipt?.outcome, "failed");
+      assert.equal(rig.state(successor.key).receipt, null);
+      if (final !== undefined) assert.equal(rig.state(final.key).receipt, null);
+      assert.deepEqual(rig.sends, sends);
+    });
+  }
+});
+
+Deno.test("private gate retries the final admission read after the complete retry listing", async () => {
+  const rig = new Fixture();
+  rig.nextRun = null;
+  await rig.pass("lost").evaluate(SUBJECT, "advance");
+  rig.now += REVIEW_BOUND_MS;
+  let lists = 0;
+  rig.beforeListingResult = () => {
+    if (++lists === 2) rig.liveBase = asGitSha("f".repeat(40));
+    return Promise.resolve();
+  };
+  assert.deepEqual(await rig.pass("retry").evaluate(SUBJECT, "advance"), {
+    kind: "waiting",
+    reason: "moved base",
+  });
+  assert.equal(lists, 2);
+  assert.deepEqual(rig.sends, [rig.request().ref]);
+});
+
+Deno.test("private gate base reuse cannot bypass a closed earlier generation that now has jobs", async (t) => {
+  for (const changedIdentity of [false, true]) {
+    await t.step(
+      changedIdentity ? "earlier run appears" : "same attempt gains proof",
+      async () => {
+        const rig = new Fixture();
+        rig.nextRun = RUN_2;
+        rig.dispatchInterrupted = true;
+        await rig.pass("lost-first").evaluate(SUBJECT, "advance");
+        const first = rig.request();
+        rig.unproven.set(RUN_2.id, "job_unproven");
+        await rig.pass("closed").evaluate(SUBJECT, "advance");
+        assert.equal(rig.state(first.key).unproven?.reason, "job_unproven");
+
+        rig.now += REVIEW_BOUND_MS;
+        rig.nextRun = { id: 23, attempt: 1, runNumber: 7 };
+        rig.dispatchInterrupted = false;
+        await rig.pass("successor").evaluate(SUBJECT, "advance");
+        rig.verdicts.set(rig.nextRun.id, "passed");
+        assert.equal(
+          (await rig.pass("successor-green").evaluate(SUBJECT, "advance")).kind,
+          "passed",
+        );
+
+        const firstCreated = changedIdentity ? RUN_1 : RUN_2;
+        if (changedIdentity) rig.runs.get(first.ref)!.push(RUN_1);
+        rig.unproven.delete(firstCreated.id);
+        rig.verdicts.set(firstCreated.id, "failed");
+
+        const testedBase = await rig.pass("base").evaluateBase(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(testedBase.kind, "failed");
+        assert.equal(rig.sends.length, 2);
+        const exact = await rig.pass("earlier-job-proof").evaluate(
+          SUBJECT,
+          "advance",
+        );
+        assert.equal(exact.kind, "failed");
+        assert.deepEqual(exact.receipt.run, firstCreated);
+        assert.equal(rig.state(first.key).unproven, undefined);
+      },
+    );
+  }
+});
+
+Deno.test("private gate base reuse rechecks predecessors of a newly green closed generation", async (t) => {
+  for (const mode of ["verify", "advance"] as const) {
+    await t.step(mode, async () => {
+      const rig = new Fixture();
+      rig.nextRun = RUN_2;
+      rig.dispatchInterrupted = true;
+      await rig.pass("first-lost").evaluate(SUBJECT, "advance");
+      const first = rig.request();
+      rig.unproven.set(RUN_2.id, "run_cancelled");
+      await rig.pass("first-closed").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(first.key).unproven?.reason, "run_cancelled");
+
+      rig.now += REVIEW_BOUND_MS;
+      const middleRun = { id: 23, attempt: 1, runNumber: 7 };
+      rig.nextRun = middleRun;
+      await rig.pass("middle-open").evaluate(SUBJECT, "advance");
+      const middle = rig.request();
+      rig.unproven.set(middleRun.id, "job_unproven");
+      await rig.pass("middle-closed").evaluate(SUBJECT, "advance");
+      assert.equal(rig.state(middle.key).unproven?.reason, "job_unproven");
+
+      rig.now += REVIEW_BOUND_MS;
+      const lastRun = { id: 24, attempt: 1, runNumber: 8 };
+      rig.nextRun = lastRun;
+      rig.dispatchInterrupted = false;
+      await rig.pass("last-open").evaluate(SUBJECT, "advance");
+      const last = rig.request();
+      rig.verdicts.set(lastRun.id, "passed");
+      assert.equal(
+        (await rig.pass("last-proved").evaluate(SUBJECT, "advance")).kind,
+        "passed",
+      );
+      assert.equal(last.generation, 2);
+
+      rig.unproven.delete(middleRun.id);
+      rig.verdicts.set(middleRun.id, "passed");
+      rig.beforeVerify = (run) => {
+        if (run.id !== middleRun.id) return;
+        const earlier = rig.runs.get(first.ref)!;
+        if (!earlier.some(({ id }) => id === RUN_1.id)) earlier.push(RUN_1);
+        rig.verdicts.set(RUN_1.id, "failed");
+      };
+      const before = [...rig.sends];
+      assert.deepEqual(
+        await rig.pass("base-reuse").evaluateBase(SUBJECT, mode),
+        { kind: "failed" },
+      );
+      assert.deepEqual(rig.verified.at(-1), RUN_1);
+      assert.deepEqual(rig.sends, before);
+      assert.equal(rig.state(middle.key).receipt, null);
+    });
+  }
+});
+
+Deno.test("private gate base reuse waits on unreadable candidate jobs before paying for attribution", async () => {
+  const rig = new Fixture();
+  rig.verdicts.set(RUN_1.id, "passed");
+  await rig.pass("candidate").evaluate(SUBJECT, "advance");
+  assert.equal(
+    (await rig.pass("candidate-proved").evaluate(SUBJECT, "advance")).kind,
+    "passed",
+  );
+  const candidate = rig.request();
+  rig.verdicts.delete(RUN_1.id);
+  assert.deepEqual(
+    await rig.pass("jobs-unreadable").evaluateBase(SUBJECT, "advance"),
+    {
+      kind: "waiting",
+      reason: "fixture run is pending",
+    },
+  );
+  assert.deepEqual(rig.sends, [candidate.ref]);
+
+  rig.verdicts.set(RUN_1.id, "passed");
+  assert.deepEqual(
+    await rig.pass("jobs-healthy").evaluateBase(SUBJECT, "advance"),
+    { kind: "passed" },
+  );
+  assert.deepEqual(rig.sends, [candidate.ref]);
 });

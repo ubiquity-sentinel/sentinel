@@ -1,7 +1,9 @@
 /** Settle the exact enrolled merge before consuming its durable intent. */
 import type { GitSha } from "../contracts/brands.ts";
+import type { GitHubPullRequestV1 } from "../contracts/ports.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import { privateGateMergeIntentReference } from "./keys.ts";
+import { completeHumanMerge } from "./human-merge.ts";
 import { CHECK_POLL_MS } from "./loop-bounds.ts";
 import { persistWork } from "./loop-state.ts";
 import type {
@@ -9,26 +11,28 @@ import type {
   RepairCycleDepsV1,
   StepResultV1,
 } from "./loop-types.ts";
-import { mergedExactlyOnBase, mergedOffTipMessage } from "./merge-off-tip.ts";
+import { mergedOffTipMessage } from "./merge-off-tip.ts";
 import { clearIntent, markBlocked, setWait } from "./transitions.ts";
+
+export function privateGateLandingReference(record: WorkRecordV1) {
+  const { pr, head } = record.target;
+  return record.intent?.kind !== "merge" || pr === null || head === null
+    ? null
+    : privateGateMergeIntentReference(record.intent.key, pr, head);
+}
 
 export async function settlePrivateGateLanding(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   record: WorkRecordV1,
   mergeSha: GitSha | null,
+  observedPull?: GitHubPullRequestV1,
 ): Promise<StepResultV1 | null> {
-  const gate = deps.github.privateGate;
-  const intent = record.intent;
-  const { base, head, pr } = record.target;
-  if (
-    gate === undefined || intent?.kind !== "merge" || head === null ||
-    pr === null
-  ) {
-    return null;
-  }
-  const reference = privateGateMergeIntentReference(intent.key, pr, head);
+  const reference = privateGateLandingReference(record);
   if (reference === null) return null;
+  const gate = deps.github.privateGate;
+  if (gate === undefined) return null;
+  const { base, head, pr, branch } = record.target;
   const wait = () => {
     const now = deps.clock.now();
     return persistWork(
@@ -41,20 +45,48 @@ export async function settlePrivateGateLanding(
       }, now),
     );
   };
-  if (gate.recordLanding === undefined || mergeSha === null) {
+  if (mergeSha === null || pr === null || head === null) {
     return await wait();
   }
   try {
+    const read = observedPull === undefined
+      ? await deps.github.readPullRequest(pr)
+      : null;
+    const pull = observedPull ?? (read?.ok ? read.value : null);
+    if (
+      pull === null || pull.number !== pr || pull.headRef !== branch ||
+      pull.state !== "merged" || pull.mergeSha !== mergeSha
+    ) return await wait();
+    const actor = deps.github.publicationIdentity;
+    if (
+      pull.head !== head || (actor && pull.mergedBy && pull.mergedBy !== actor)
+    ) {
+      return await completeHumanMerge(deps, context, record, pull, mergeSha);
+    }
+    if (!actor || pull.mergedBy !== actor || gate.recordLanding === undefined) {
+      return await wait();
+    }
     const [parents, tree] = await Promise.all([
       deps.github.readCommitParents?.(mergeSha),
       deps.github.readCommitTree?.(mergeSha),
     ]);
     if (
       !parents?.ok || parents.value === null || !tree?.ok || tree.value === null
-    ) {
-      return await wait();
+    ) return await wait();
+    const saved = await gate.recordLanding({
+      reference,
+      workId: record.id,
+      pullNumber: pr,
+      base,
+      head,
+      mergeSha,
+      tree: tree.value,
+    }, { baseRef: pull.baseRef, parents: parents.value });
+    if (!saved.ok) return await wait();
+    if (saved.value === "other_destination") {
+      return await completeHumanMerge(deps, context, record, pull, mergeSha);
     }
-    if (!mergedExactlyOnBase(parents.value, base, head)) {
+    if (saved.value === "off_tip") {
       const now = deps.clock.now();
       return await persistWork(
         deps,
@@ -72,16 +104,7 @@ export async function settlePrivateGateLanding(
         ),
       );
     }
-    const saved = await gate.recordLanding({
-      reference,
-      workId: record.id,
-      pullNumber: pr,
-      base,
-      head,
-      mergeSha,
-      tree: tree.value,
-    });
-    return saved.ok ? null : await wait();
+    return null;
   } catch {
     return await wait();
   }

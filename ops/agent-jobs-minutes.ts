@@ -1,3 +1,4 @@
+import { PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR } from "../src/contracts/private-gate-enrollment.ts";
 import type { AgentJobRunner, AgentJobsPlanV1 } from "./agent-jobs-plan.ts";
 import {
   type EnrolledGateMinutes,
@@ -69,12 +70,15 @@ export async function readPrivateActionsMinutes(
   }).output();
   const stdout = new TextDecoder().decode(output.stdout).trim();
   if (!output.success || !/^(0|[1-9][0-9]*)$/.test(stdout)) return NaN;
-  const gate = readGateMinutes === undefined
+  const gate: EnrolledGateMinutes = readGateMinutes === undefined
     ? { minutes: 0, partial: false }
     : await readGateMinutes(month);
   const total = Number(stdout) + gate.minutes;
   if (gate.minutes < 0 || !Number.isSafeInteger(total)) return NaN;
   if (gate.partial) {
+    if (gate.documentFault) {
+      console.warn(PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR);
+    }
     console.warn(
       `${PRIVATE_GATE_MONTH_MINUTES_PARTIAL} (measured subtotal=${total})`,
     );

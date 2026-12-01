@@ -108,19 +108,18 @@ function parseTarget(
   };
 }
 
-/** No private data is parsed or echoed by a public controller. Bad named entries only hold their own target. */
+/** No private data is parsed or echoed by a public controller. */
 export function readPrivateGateEnrollmentV1(
   profile: HostedControllerProfileV1,
   raw: string | null | undefined,
 ): PrivateGateRegistryV1 {
-  const entries = new Map<string, PrivateGateEnrollmentV1 | "invalid">();
-  const errors = new Set<string>();
-  let documentFault = false;
-  const result = (): PrivateGateRegistryV1 => ({
-    enrollments: [...entries.values()].filter((
-      entry,
-    ): entry is PrivateGateEnrollmentV1 => entry !== "invalid"),
-    errors: [...errors],
+  const entries = new Map<string, PrivateGateEnrollmentV1>();
+  const result = (
+    errors: readonly string[] = [],
+    documentFault = false,
+  ): PrivateGateRegistryV1 => ({
+    enrollments: documentFault ? [] : [...entries.values()],
+    errors,
     documentFault,
     lookup: ({ owner, name }) =>
       documentFault
@@ -128,47 +127,31 @@ export function readPrivateGateEnrollmentV1(
         : entries.get(`${owner}/${name}`.toLowerCase()) ?? null,
   });
   if (!raw) return result();
-  if (profile.privateGate !== true) {
-    errors.add("private gate enrollment refused on public controller");
-    return result();
+  if (!profile.privateGate) {
+    return result(["private gate enrollment refused on public controller"]);
   }
+  const fault = () => result([PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR], true);
   let input: Record<string, unknown> | null;
   try {
     input = object(JSON.parse(raw));
   } catch {
-    input = null;
+    return fault();
   }
-  if (input?.version !== 1 || !Array.isArray(input.targets)) {
-    documentFault = true;
-    errors.add(PRIVATE_GATE_ENROLLMENT_DOCUMENT_ERROR);
-    return result();
-  }
-  const resources = new Map<string, string>();
+  if (input?.version !== 1 || !Array.isArray(input.targets)) return fault();
+
+  const resources = new Set<string | number>();
   for (const item of input.targets) {
     const row = object(item);
-    const name = repoName(object(row?.target)?.fullName);
-    if (!row || !name) {
-      errors.add("unidentified private gate target");
-      continue;
-    }
-    const enrollment = parseTarget(row, profile);
-    const duplicate = entries.has(name);
-    if (!enrollment || duplicate) {
-      entries.set(name, "invalid");
-      errors.add("invalid private gate target enrollment");
-      continue;
-    }
-    entries.set(name, enrollment);
+    const enrollment = row && parseTarget(row, profile);
+    if (!enrollment) return fault();
     for (const repo of [enrollment.target, enrollment.gate]) {
-      for (const identity of [repo.fullName, String(repo.id)]) {
-        const previous = resources.get(identity);
-        if (previous !== undefined && previous !== name) {
-          errors.add("private gate repository identity conflict");
-          entries.set(previous, "invalid");
-          entries.set(name, "invalid");
-        } else resources.set(identity, name);
+      if (resources.has(repo.fullName) || resources.has(repo.id)) {
+        return fault();
       }
+      resources.add(repo.fullName);
+      resources.add(repo.id);
     }
+    entries.set(enrollment.target.fullName, enrollment);
   }
   return result();
 }

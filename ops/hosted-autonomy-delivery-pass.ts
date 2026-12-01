@@ -89,7 +89,6 @@ import {
   privateGateMergeIntent,
   privateGateOwnerHandoff,
   readLauncherMergeAuthorization,
-  settleHostedPrivateGateLanding,
 } from "./hosted-autonomy-private-gate.ts";
 
 export async function runHostedDeliveryPass(
@@ -432,20 +431,6 @@ async function deliveryPass(
     let revision: string | null = null;
     let foreignProof: HostedDeliveryProof | null = null;
     if (!self && pull.merged) {
-      if (scope.surface.privateGate !== undefined) {
-        const landing = await settleHostedPrivateGateLanding(
-          scope,
-          record,
-          pull,
-        );
-        if (landing === "unavailable" || landing === "off_tip") {
-          actions.push(`delivery:${record.id}:private_gate_landing_${landing}`);
-          continue;
-        }
-        if (landing === "without_receipt") {
-          actions.push(`delivery:${record.id}:landed_without_gate_receipt`);
-        }
-      }
       foreignProof = await resolveHostedDelivery(
         context,
         record,
@@ -454,6 +439,9 @@ async function deliveryPass(
         parked ? "adoption" : "delivery",
       );
       if (hostedPassDeadlineReached(context)) return defer();
+      if (scope.surface.privateGate !== undefined && foreignProof === null) {
+        continue;
+      }
     }
     // True when this record is merged (or adopted) under the spent rule: a
     // parked record always, a review/delivery record only onto a moved base.

@@ -43,6 +43,7 @@ import {
 } from "./loop-review-records.ts";
 import { legacyCutoff } from "./loop-review-round-cap.ts";
 import {
+  currentMergeReviewReceipt,
   privateGateCorrectionFinding,
   readPrivateGateSubject,
 } from "./private-gate-delivery.ts";
@@ -50,7 +51,6 @@ import {
   evaluatePrivateGate,
   privateGateTargetCheckState,
 } from "./private-gate-target-checks.ts";
-import { latestCompletedReview } from "./review-round-cap.ts";
 import { reviewAuthorizesMerge } from "./review-gate.ts";
 import { persistWork } from "./loop-state.ts";
 import { BASE_RED_WAIT_CAUSE, causedWait } from "./loop-wait-cause.ts";
@@ -375,8 +375,12 @@ export async function confirmCiCorrection(
   | StepResultV1
 > {
   const gate = deps.github.privateGate;
+  const standing = gate === undefined
+    ? undefined
+    : await currentMergeReviewReceipt(context.snapshot, record);
   if (
-    gate !== undefined && !headTaskAcceptanceMissing(context.snapshot, record)
+    gate !== undefined &&
+    !headTaskAcceptanceMissing(context.snapshot, record, standing)
   ) {
     const live = await readPrivateGateSubject(deps, record);
     if (live.kind === "base_moved") {
@@ -389,7 +393,7 @@ export async function confirmCiCorrection(
     if (
       live.kind !== "current" ||
       !reviewAuthorizesMerge(
-        latestCompletedReview(context.snapshot, record),
+        standing,
         record,
         deps.github.reviewerIdentity,
         live.task,
@@ -437,7 +441,7 @@ export async function confirmCiCorrection(
     };
   }
   const now = deps.clock.now();
-  if (headTaskAcceptanceMissing(context.snapshot, record)) {
+  if (headTaskAcceptanceMissing(context.snapshot, record, standing)) {
     return persistWork(
       deps,
       context,
