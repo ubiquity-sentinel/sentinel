@@ -346,11 +346,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           const live = await validate(subject);
           if (!live.ok) return waiting(live.error.detail);
         }
-        return waiting(
-          mode === "settle" && closed.length > 0
-            ? "private gate earlier generation finished without a verdict"
-            : PRIVATE_GATE_CANDIDATE_ABSENT,
-        );
+        return waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
       }
       if (!isGitSha(revision) || !sameGateValue(value.request, request)) {
         return waiting("private gate request does not match saved state");
@@ -377,7 +373,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         if (
           decision.kind === "parked" ||
           pass.startedAt < value.unproven.at + REVIEW_BOUND_MS
-        ) return decision;
+        ) {
+          return mode === "settle"
+            ? waiting(PRIVATE_GATE_CANDIDATE_ABSENT)
+            : decision;
+        }
         closed.push(saved);
         continue;
       }
@@ -399,12 +399,12 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       const { canonical, duplicates } = runs.value;
       if (canonical === null) {
         if (mode !== "verify" && duplicates.length === 0) {
-          if (value.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION) {
-            return await this.closeUnobservable(saved, closed.length + 1);
-          }
-          if (maySend) {
-            return await this.send(subject, saved, plan, closed);
-          }
+          const mayRecover = maySend &&
+            value.sends.length < PRIVATE_GATE_SENDS_PER_GENERATION &&
+            value.lastUnsent?.passId !== pass.id;
+          return mayRecover
+            ? await this.send(subject, saved, plan, closed)
+            : await this.closeUnobservable(saved, closed.length + 1, mode);
         }
         return waiting(
           draining ? PRIVATE_GATE_DRAINING : "private gate exact run is absent",
@@ -539,6 +539,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async closeUnobservable(
     saved: SavedRequest,
     failures: number,
+    mode: Mode = "advance",
   ): Promise<GateDecision> {
     const { pass, clock } = this.deps;
     if (privateGateDispatchSettling(saved.value, pass)) {
@@ -553,9 +554,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ...saved.value,
       unproven: { at, reason },
     });
-    return settled.ok
-      ? privateGateUnprovenDecision(reason, failures)
-      : waiting(settled.error.detail);
+    if (!settled.ok) return waiting(settled.error.detail);
+    return mode === "settle"
+      ? waiting(PRIVATE_GATE_CANDIDATE_ABSENT)
+      : privateGateUnprovenDecision(reason, failures);
   }
 
   private async abandon(
@@ -583,40 +585,25 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return waiting("private gate dispatch is settling");
     }
 
-    const refusal: { reason?: string } = {};
-    const checkAdmission = async () => {
-      const result = await validate(subject);
-      if (!result.ok) refusal.reason = result.error.detail;
-      return result;
-    };
-    const releaseRejected = async (reason: string) => {
-      if (value.sends.length === 0) return await this.abandon(saved, reason);
-      if (value.request.binding.kind === "base") return waiting(reason);
-      const released = await this.candidates.retire(subject, value.request.key);
-      return waiting(released.ok ? reason : released.error.detail);
-    };
+    const refused = (reason: string) =>
+      last === undefined
+        ? this.abandon(saved, reason)
+        : this.closeUnobservable(saved, closed.length + 1);
     const staged = await (async () => {
-      const current = await checkAdmission();
+      const current = await validate(subject);
       if (!current.ok) return current;
       const ownership = await this.candidates.beforeStage(value.request);
       return ownership.ok
-        ? git.stage(enrollment, plan, checkAdmission)
+        ? git.stage(enrollment, plan, () => validate(subject))
         : ownership;
     })().catch(() =>
       portError("unavailable", "private gate staging unavailable")
     );
-    if (!staged.ok) {
-      return refusal.reason === undefined
-        ? await this.abandon(saved, staged.error.detail)
-        : await releaseRejected(refusal.reason);
-    }
+    if (!staged.ok) return refused(staged.error.detail);
 
     const at = clock.now();
     if (!isGateTime(at) || at < pass.startedAt || at < value.requestedAt) {
-      return await this.abandon(
-        saved,
-        "private gate clock precedes this request",
-      );
+      return refused("private gate clock precedes this request");
     }
     const intent = { passId: pass.id, at, runId: null };
     const { candidateRetired: _retired, ...active } = value;
@@ -624,8 +611,8 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       ...active,
       sends: [...value.sends, intent],
     }, true);
-    if (!admitted.ok) return await this.abandon(saved, admitted.error.detail);
-    const discovered: { runs?: ObservedRuns } = {};
+    if (!admitted.ok) return refused(admitted.error.detail);
+    const discovered: { runs?: ObservedRuns; unreadable?: true } = {};
     const ownsIntent = async () => {
       const current = await this.deps.store.read(value.request.key);
       if (!current.ok) return current;
@@ -646,7 +633,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           this.deps.remote,
           admitted.value.value,
         );
-        if (!latest.ok) return latest;
+        if (!latest.ok) {
+          discovered.unreadable = true;
+          return latest;
+        }
         // A response to an earlier POST may settle while the list is in flight.
         const current = await ownsIntent();
         if (!current.ok) return current;
@@ -660,31 +650,35 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           );
         }
       }
-      const fresh = await checkAdmission();
+      const fresh = await validate(subject);
       if (!fresh.ok) return fresh;
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");
     }, plan.defaultTip);
-    let observed = admitted.value;
     if (!dispatched.ok && dispatched.notSent === true) {
       const reverted = await this.discardUnsent(admitted.value);
       if (!reverted.ok) return waiting(reverted.error.detail);
-      if (refusal.reason !== undefined && value.sends.length > 0) {
-        return await releaseRejected(refusal.reason);
+      const prior = reverted.value.value;
+      if (discovered.runs?.canonical != null) {
+        const { canonical, duplicates } = discovered.runs;
+        return this.observe(
+          subject,
+          "advance",
+          reverted.value,
+          canonical,
+          duplicates,
+          closed,
+        );
       }
-      observed = reverted.value;
-    }
-    if (discovered.runs?.canonical != null) {
-      const { canonical, duplicates } = discovered.runs;
-      return this.observe(
-        subject,
-        "advance",
-        observed,
-        canonical,
-        duplicates,
-        closed,
-      );
+      if (
+        last !== undefined && !discovered.unreadable &&
+        prior.canonical === null &&
+        !privateGateDispatchSettling(prior, pass)
+      ) {
+        return this.closeUnobservable(reverted.value, closed.length + 1);
+      }
+      return waiting(dispatched.error.detail);
     }
     if (!dispatched.ok || !isGateNumber(dispatched.value)) {
       return waiting(
@@ -845,7 +839,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       : await this.save(saved.revision, next);
     if (!observed.ok) return waiting(observed.error.detail);
     if (result.kind === "unproven") {
-      return privateGateUnprovenDecision(result.reason, closed.length + 1);
+      return mode === "settle"
+        ? waiting(PRIVATE_GATE_CANDIDATE_ABSENT)
+        : privateGateUnprovenDecision(result.reason, closed.length + 1);
     }
     if (result.kind === "waiting") return result;
 

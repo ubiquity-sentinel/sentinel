@@ -28,10 +28,9 @@ export function privateGateDispatchSettling(
   pass: { id: string; startedAt: number },
 ): boolean {
   const last = state.sends.at(-1);
-  return state.lastUnsent?.passId === pass.id ||
-    state.sends.some((send) =>
-      send.passId === pass.id || send.runId !== null
-    ) ||
+  return state.sends.some((send) =>
+    send.passId === pass.id || send.runId !== null
+  ) ||
     (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS);
 }
 

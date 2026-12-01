@@ -11,7 +11,6 @@ import {
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
   isPrivateGateAdoptableTerminalReason,
-  PRIVATE_GATE_SENDS_PER_GENERATION,
   PRIVATE_GATE_UNPROVEN_REASONS,
   type PrivateGateBaseBindingV1,
   type PrivateGateCommentAddressV1,
@@ -909,7 +908,7 @@ async function isStoredState(
       (row.unproven === undefined ||
         (settled?.reason === "dispatch_unobservable" &&
           isGateTime(settled.at) && settled.at >= previous &&
-          row.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION &&
+          row.sends.length > 0 &&
           row.sends.every((send) => send.runId === null)));
   }
   if (row.unproven !== undefined) {
@@ -954,6 +953,8 @@ function allowsTransition(
     !sameGateValue(after.request, before.request) ||
     after.adopted !== before.adopted ||
     after.attributionWorkId !== before.attributionWorkId ||
+    (before.unproven !== undefined &&
+      after.sends.length !== before.sends.length) ||
     (before.landing !== undefined &&
       !sameGateValue(before.landing, after.landing)) ||
     (before.unproven !== undefined && after.receipt === null &&
