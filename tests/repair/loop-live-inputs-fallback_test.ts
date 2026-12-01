@@ -319,14 +319,18 @@ Deno.test("repair fallback: queued reads do not start after the run deadline", a
   };
   rig.github.readRef = (ref) => net.read(() => readRef(ref));
   rig.github.readChecks = () => {
+    beforeRead();
     checkReads++;
     return Promise.resolve(portError("unavailable", "check read unavailable"));
   };
 
   const live = new PassLiveInputs(rig.deps, rig.bounds);
   await live.prime(rig.work);
-  assert.deepEqual(net.stats(), { active: 0, peak: 8, calls: 9 });
-  assert.ok(readStarts.every((start) => start < rig.bounds.runDeadline));
+  assert.deepEqual(net.stats(), { active: 0, peak: 8, calls: 16 });
+  assert.ok(
+    readStarts.every((start) => start < rig.bounds.runDeadline),
+    "issue, PR and check reads must all start before the deadline",
+  );
   assert.equal(checkReads, 0, "queued checks do not start after the deadline");
   assert.equal(
     live.metrics.recordsRead,
@@ -336,4 +340,69 @@ Deno.test("repair fallback: queued reads do not start after the run deadline", a
   for (const record of rig.work.slice(0, 8)) {
     assert.equal(await live.inputsFor(record), null);
   }
+});
+
+Deno.test("repair fallback: a slow base tip overlaps live reads for 60 records", async () => {
+  const rig = makeRig();
+  const net = network(rig.clock);
+  const readIssue = rig.github.readIssue.bind(rig.github);
+  const readPull = rig.github.readPullRequest.bind(rig.github);
+  const readChecks = rig.github.readChecks.bind(rig.github);
+  const readRef = rig.github.readRef.bind(rig.github);
+  rig.github.readIssue = (number) => net.read(() => readIssue(number));
+  rig.github.readPullRequest = (number) => net.read(() => readPull(number));
+  rig.github.readChecks = (head) => net.read(() => readChecks(head));
+  let releaseTip!: () => void;
+  const tip = new Promise<void>((resolve) => releaseTip = resolve);
+  let tipReads = 0;
+  rig.github.readRef = async (ref) => {
+    tipReads++;
+    await tip;
+    return await readRef(ref);
+  };
+
+  const start = rig.clock.now();
+  const pending = pass(rig);
+  // Let independent reads settle while the shared base-tip response is held.
+  // Neither a real timer nor an unbounded wait belongs in this fake transport.
+  for (let i = 0; i < 1_000; i++) await Promise.resolve();
+  const overlapping = net.stats();
+  rig.clock.advance(Math.max(0, start + 10_000 - rig.clock.now()));
+  releaseTip();
+  const first = await pending;
+  assert.ok(
+    overlapping.calls > 0,
+    "a pending base tip must not block independent issue and PR/check reads",
+  );
+  assert.equal(tipReads, 1, "the slow branch read is still shared");
+  assert.equal(
+    overlapping.peak,
+    7,
+    "the pending tip consumes one of the eight request slots",
+  );
+  assert.deepEqual(net.stats(), { active: 0, peak: 8, calls: 180 });
+  assert.ok(
+    rig.clock.now() - start <= 30_000,
+    `overlap the first records with the ten-second tip read; took ${
+      rig.clock.now() - start
+    }ms`,
+  );
+  assert.equal(first.summary.recordsRead, 60);
+  assert.equal(first.summary.batchUnavailable, 1);
+  assert.equal(first.summary.recordsStepped, 60);
+  assert.equal(
+    rig.state.repair!.work.filter((record) => record.stepInputs !== undefined)
+      .length,
+    60,
+  );
+
+  // The next pass retains the same digest and performs no write or charge.
+  rig.github.readRef = (ref) => net.read(() => readRef(ref));
+  rig.clock.advance(5 * 60_000);
+  const head = rig.state.repairHead;
+  const unchanged = await pass(rig);
+  assert.deepEqual(unchanged.stepped, []);
+  assert.equal(unchanged.summary.recordsSkipped, 60);
+  assert.equal(rig.state.repairHead, head);
+  assert.deepEqual(rig.state.repair!.reservations, []);
 });

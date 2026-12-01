@@ -79,7 +79,7 @@ export class PassLiveInputs {
   private readonly records = new Map<string, RecordLiveInputsV1 | null>();
   private readonly fallbackTips = new Map<
     string,
-    Promise<GitSha | null | "failed">
+    Promise<GitSha | null | "failed"> | "failed"
   >();
   private fallbackReads = 0;
   private readonly fallbackWaiters: (() => void)[] = [];
@@ -296,12 +296,14 @@ export class PassLiveInputs {
     );
     if (cooling.kind !== "ok") return null;
     try {
-      const baseTip = await this.fallbackTip(record, config.baseBranch);
-      if (baseTip === "failed") return null;
-      // Issue state and the PR/check chain are independent. Bound individual
-      // reads, not whole records: a finished issue read frees capacity for
-      // another chain. Drain both even after a throw; no read may leak a slot.
-      const [issue, pull] = await Promise.allSettled([
+      const tip = this.fallbackTip(record, config.baseBranch);
+      if (tip === "failed") return null;
+      // The shared base tip, issue state and PR/check chain are independent.
+      // Keep all reads under the same request bound; a slow branch read must
+      // not serialize the first records' issue and PR/check reads. Drain every
+      // chain even after a throw so no read outlives this fallback.
+      const [baseTip, issue, pull] = await Promise.allSettled([
+        tip,
         (async (): Promise<RecordLiveInputsV1["issue"] | undefined> => {
           if (record.related.issueNumber === null) return "none";
           const number = record.related.issueNumber;
@@ -338,6 +340,7 @@ export class PassLiveInputs {
         })(),
       ]);
       if (
+        baseTip.status !== "fulfilled" || baseTip.value === "failed" ||
         issue.status !== "fulfilled" || pull.status !== "fulfilled" ||
         issue.value === undefined || pull.value === undefined
       ) return null;
@@ -345,7 +348,7 @@ export class PassLiveInputs {
         source: "fallback",
         issue: issue.value,
         pull: pull.value,
-        baseTip,
+        baseTip: baseTip.value,
       };
     } catch {
       return null;
@@ -355,7 +358,7 @@ export class PassLiveInputs {
   private fallbackTip(
     record: WorkRecordV1,
     branch: string,
-  ): Promise<GitSha | null | "failed"> {
+  ): Promise<GitSha | null | "failed"> | "failed" {
     const key = `${repositoryKey(record.repository)}#${branch}`;
     const cached = this.fallbackTips.get(key);
     if (cached !== undefined) return cached;
@@ -368,6 +371,16 @@ export class PassLiveInputs {
       return read.ok ? read.value?.sha ?? null : "failed" as const;
     })();
     this.fallbackTips.set(key, tip);
+    // Already-started chains drain, but a known failed tip must not trigger
+    // independent reads for every remaining record of this repository.
+    void tip.then(
+      (value) => {
+        if (value === "failed") this.fallbackTips.set(key, "failed");
+      },
+      () => {
+        this.fallbackTips.set(key, "failed");
+      },
+    );
     return tip;
   }
 }
