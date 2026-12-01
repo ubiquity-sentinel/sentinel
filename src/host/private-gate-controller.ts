@@ -723,7 +723,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     canonical: PrivateGateRunV1,
     duplicates: readonly number[],
     closed: readonly SavedRequest[],
-    proved?: GateResult,
+    proved?: PrivateGateVerificationV1<PrivateGateExecutionBindingV1>,
   ): Promise<GateDecision> {
     const { validate, remote, store, clock } = this.deps;
     const { value } = saved;
@@ -822,6 +822,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     claimCandidate = false,
   ): Promise<PortResultV1<SavedRequest>> {
     const { store } = this.deps;
+    if (claimCandidate && expectedRevision === null) {
+      const prior = await this.candidates.retireSuperseded(
+        value.request,
+        this.observe.bind(this),
+      );
+      if (!prior.ok) return prior;
+    }
     const written = await store.write(expectedRevision, value, claimCandidate);
     if (!written.ok) return written;
     if (written.value !== "applied") {
