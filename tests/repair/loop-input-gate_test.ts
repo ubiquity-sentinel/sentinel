@@ -658,7 +658,8 @@ Deno.test("input gate: concurrent fallbacks share failed base-tip observations",
     );
     assert.equal(
       rig.github.calls.filter((call) => call.startsWith("readIssue:")).length,
-      0,
+      4,
+      "only already-started reads settle; a known failed tip stops the next records",
     );
     assert.deepEqual(rig.state.repair!.reservations, []);
   }
