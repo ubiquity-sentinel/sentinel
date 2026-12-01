@@ -248,6 +248,7 @@ export async function routeGateFailure(
   context: LoopContextV1,
   record: WorkRecordV1,
   subject: PrivateGateSubjectV1,
+  mode: "advance" | "verify",
 ): Promise<StepResultV1> {
   const now = deps.clock.now();
   const ready = clearIntent(record, now);
@@ -268,7 +269,7 @@ export async function routeGateFailure(
     context,
     ready,
     subject,
-    "advance",
+    mode,
   );
   if (hold !== null) return hold;
   return persistWork(deps, context, advanceToCorrection(ready, now));

@@ -1,4 +1,5 @@
 import {
+  PRIVATE_GATE_RUN_PENDING,
   type PrivateGateExecutionBindingV1,
   type PrivateGateJobV1,
   type PrivateGateRequestV1,
@@ -271,7 +272,7 @@ export async function verifyGateAttempt<
       kind: "waiting",
       reason: typeof native.status === "string" && PENDING.has(native.status) &&
           native.conclusion === null
-        ? "run_pending"
+        ? PRIVATE_GATE_RUN_PENDING
         : "run_unproven",
     };
   }

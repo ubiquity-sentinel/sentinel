@@ -56,7 +56,8 @@ export async function readPrivateGateRuns(
   state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
 ): Promise<PortResultV1<ObservedRuns>> {
   const ids = new Set(
-    state.sends.map((send) => send.runId).filter(isGateNumber),
+    [...state.sends.map((send) => send.runId), state.canonical?.id]
+      .filter(isGateNumber),
   );
   const [listed, acknowledged] = await Promise.all([
     remote.listRuns(state.request),

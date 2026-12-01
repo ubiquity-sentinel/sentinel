@@ -416,7 +416,7 @@ Deno.test("host private gate records local dispatch refusals without spending a 
                 state: "active",
               });
             }
-            if (resource === "actions/workflows/" + WORKFLOW_ID + "/runs") {
+            if (resource === "actions/runs") {
               return Response.json({ total_count: 0, workflow_runs: [] });
             }
             assert.fail("Unexpected provider fixture path " + url.pathname);

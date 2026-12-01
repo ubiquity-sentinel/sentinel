@@ -13,10 +13,10 @@ import type {
   PrivateGateExecutionBindingV1,
   PrivateGateGitV1,
   PrivateGatePlanV1,
-  PrivateGateReceiptV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
   PrivateGateRunV1,
+  PrivateGateSettlementInputV1,
   PrivateGateStateV1,
   PrivateGateStoreV1,
   PrivateGateSubjectV1,
@@ -32,7 +32,6 @@ import { REVIEW_BOUND_MS } from "../repair/loop-bounds.ts";
 import { withoutUnsentPrivateGateSend } from "../state/private-gate-send-transition.ts";
 import {
   isGateNumber,
-  isGateReceipt,
   isGateRequest,
   isGateTime,
   sameGateValue,
@@ -47,6 +46,11 @@ import {
 } from "./private-gate-generations.ts";
 
 import { createPrivateGateCandidateLane } from "./private-gate-candidate-lane.ts";
+import {
+  observedPrivateGateRow,
+  terminalPrivateGateReceipt,
+} from "./private-gate-observation.ts";
+import { settlePrivateGateTarget } from "./private-gate-settlement.ts";
 import {
   commentPending,
   matchesComment,
@@ -95,6 +99,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
 
   candidateOwner(baseRef: string) {
     return this.candidates.owner(baseRef);
+  }
+
+  settleTarget(input: PrivateGateSettlementInputV1) {
+    return settlePrivateGateTarget(this.deps, input, this.send.bind(this));
   }
 
   async evaluate(
@@ -214,7 +222,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (observed.kind === "unproven") return portOk(null);
       if (
         !sameGateValue(
-          terminalReceipt(observed, state.request, canonical),
+          terminalPrivateGateReceipt(observed, state.request, canonical),
           receipt,
         )
       ) {
@@ -228,7 +236,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (!earlier.ok) return earlier;
       const prior = earlier.value;
       if (prior !== null) {
-        const verified = terminalReceipt(
+        const verified = terminalPrivateGateReceipt(
           prior.result,
           prior.state.request,
           prior.run,
@@ -499,7 +507,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       (result.kind === "unproven" &&
         !isPrivateGateAdoptableTerminalReason(result.reason))
     ) return waiting("private gate orphan run verification is incomplete");
-    const receipt = terminalReceipt(result, request, canonical);
+    const receipt = terminalPrivateGateReceipt(result, request, canonical);
     if (receipt === "invalid") {
       return waiting("private gate orphan run contradicts its binding");
     }
@@ -785,7 +793,11 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
     }
-    const terminal = terminalReceipt(result, value.request, canonical);
+    const terminal = terminalPrivateGateReceipt(
+      result,
+      value.request,
+      canonical,
+    );
     if (terminal === "invalid") {
       return waiting("private gate result contradicts the canonical run");
     }
@@ -814,32 +826,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return fresh.ok ? result : waiting(fresh.error.detail);
     }
 
-    const unproven = result.kind === "unproven"
-      ? { at: clock.now(), reason: result.reason }
-      : undefined;
-    if (
-      unproven !== undefined &&
-      (!isGateTime(unproven.at) || unproven.at < value.requestedAt)
-    ) {
-      return waiting("private gate clock precedes this request");
-    }
-    const { unproven: _closed, ...open } = value;
-    const next: GateState = {
-      ...open,
-      ...(unproven === undefined ? {} : { unproven }),
+    const next = observedPrivateGateRow(
+      value,
       canonical,
-      duplicates: [
-        ...new Set([
-          ...value.duplicates,
-          ...duplicates,
-        ]),
-      ].filter((id) => id !== canonical.id).sort((a, b) => a - b),
-      receipt: terminal ?? knownReceipt,
-      commentId: matchesRun ? value.commentId : null,
-    };
-    const observed = sameGateValue(value, next)
+      duplicates,
+      result,
+      terminal,
+      () => clock.now(),
+    );
+    if (!next.ok) return waiting(next.error.detail);
+    const observed = sameGateValue(value, next.value)
       ? portOk(saved)
-      : await this.save(saved.revision, next);
+      : await this.save(saved.revision, next.value);
     if (!observed.ok) return waiting(observed.error.detail);
     if (result.kind === "unproven") {
       return mode === "settle"
@@ -948,35 +946,6 @@ function sameGateWorkflow(
       [...left.expectedJobs].sort(),
       [...right.expectedJobs].sort(),
     );
-}
-
-function terminalReceipt(
-  result: PrivateGateVerificationV1<PrivateGateExecutionBindingV1>,
-  request: GateRequest,
-  run: PrivateGateRunV1,
-): PrivateGateReceiptV1<PrivateGateExecutionBindingV1> | "invalid" | null {
-  if (result.kind === "waiting" || result.kind === "unproven") return null;
-  if (
-    result.receipt.outcome !== result.kind ||
-    !isGateReceipt(result.receipt, request, run)
-  ) return "invalid";
-  // The verifier can supply fresh private diagnostics to the correction, but
-  // logs never enter the durable sidecar or any publication.
-  const { version, outcome, aggregateConclusion, jobs, url } = result.receipt;
-  return {
-    version,
-    request,
-    run,
-    outcome,
-    ...(aggregateConclusion === undefined ? {} : { aggregateConclusion }),
-    jobs: jobs.map(({ id, name, runnerId, conclusion }) => ({
-      id,
-      name,
-      runnerId,
-      conclusion,
-    })).sort((a, b) => a.id - b.id),
-    url,
-  };
 }
 
 function waiting(reason: string): Extract<GateDecision, { kind: "waiting" }> {

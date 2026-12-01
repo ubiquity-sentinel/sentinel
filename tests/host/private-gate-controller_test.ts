@@ -677,22 +677,22 @@ Deno.test("private gate adopts one fully proved orphan run and holds orphan stag
   }
 });
 
-Deno.test("private gate holds if a complete listing omits its observed canonical run", async () => {
+Deno.test("private gate reads its saved canonical run directly when a complete listing omits it", async () => {
   const rig = new Fixture();
   rig.dispatchInterrupted = true;
   await rig.pass("sent").evaluate(SUBJECT, "advance");
   await rig.pass("observe").evaluate(SUBJECT, "advance");
-  assert.deepEqual(rig.state().canonical, RUN_1);
   const ref = rig.request().ref;
   rig.now += REVIEW_BOUND_MS;
   for (const listed of [[], [RUN_2]]) {
     rig.runs.set(ref, listed);
     assert.deepEqual(await rig.pass("missing").evaluate(SUBJECT, "advance"), {
       kind: "waiting",
-      reason: "private gate run listing contradicts saved state",
+      reason: "fixture run is pending",
     });
   }
   assert.deepEqual(rig.sends, [ref]);
+  assert.deepEqual(rig.readRunIds, [RUN_1.id, RUN_1.id]);
   assert.deepEqual(rig.state().canonical, RUN_1);
 });
 

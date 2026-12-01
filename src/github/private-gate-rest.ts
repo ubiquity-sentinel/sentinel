@@ -69,6 +69,7 @@ export function createPrivateGateRestV1(
 
   async function openRequest(
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+    requireActiveWorkflow: boolean,
   ) {
     await requirePrivateGateRequest(request);
     const { binding } = request;
@@ -76,8 +77,17 @@ export function createPrivateGateRestV1(
       open(binding.target),
       open(binding.gate),
     ]);
-    await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
+    if (requireActiveWorkflow) {
+      await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
+    }
     return { target, gate };
+  }
+
+  async function openRunRepository(
+    request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
+  ) {
+    await requirePrivateGateRequest(request);
+    return await open(request.binding.gate);
   }
 
   return {
@@ -107,7 +117,7 @@ export function createPrivateGateRestV1(
     async dispatch(request, beforeWrite, defaultTip) {
       let attempted = false;
       try {
-        const { target, gate } = await openRequest(request);
+        const { target, gate } = await openRequest(request, true);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
         if (request.binding.kind !== "base") {
@@ -138,12 +148,22 @@ export function createPrivateGateRestV1(
 
     async listRuns(request) {
       try {
-        const { gate } = await openRequest(request);
-        const runs = (await gate.pages(
-          `/actions/workflows/${request.binding.workflowId}/runs`,
+        const gate = await openRunRepository(request);
+        // A workflow can disappear from the registry while its runs remain.
+        // Discover by the exact staged branch and event on the gate repository.
+        const listed = await gate.pages(
+          "/actions/runs",
           "workflow_runs",
           { branch: request.ref, event: request.binding.event },
-        )).map((run) => parseNativeGateRun(run, request, false));
+        );
+        const runs = [];
+        for (const row of listed) {
+          const workflowId = gateObject(row).workflow_id;
+          if (!gatePositiveId(workflowId)) gateFailure("run_mismatch");
+          if (workflowId === request.binding.workflowId) {
+            runs.push(parseNativeGateRun(row, request, false));
+          }
+        }
         // run_number is GitHub's per-workflow creation sequence and does
         // not change on reruns. Keep later duplicates for accounting.
         runs.sort((a, b) => a.identity.runNumber - b.identity.runNumber);
@@ -172,7 +192,7 @@ export function createPrivateGateRestV1(
 
     async stageState(request) {
       try {
-        const { gate } = await openRequest(request);
+        const { gate } = await openRequest(request, true);
         return portOk(await readGateStagedRef(gate, request));
       } catch (error) {
         return portFailure(error);
@@ -182,7 +202,7 @@ export function createPrivateGateRestV1(
     async readRun(request, id) {
       try {
         if (!gatePositiveId(id)) gateFailure("run_mismatch");
-        const { gate } = await openRequest(request);
+        const gate = await openRunRepository(request);
         const { identity } = parseNativeGateRun(
           await gate.json(`/actions/runs/${id}`),
           request,
@@ -196,7 +216,7 @@ export function createPrivateGateRestV1(
 
     async verify(request, run) {
       try {
-        const { target, gate } = await openRequest(request);
+        const { target, gate } = await openRequest(request, false);
         await requireGateGitBinding(target, gate, request);
         return await verifyGateAttempt(gate, http, request, run);
       } catch (error) {
@@ -249,7 +269,7 @@ export function createPrivateGateRestV1(
       previousBodies,
     ) {
       try {
-        const { target, gate } = await openRequest(request);
+        const { target, gate } = await openRequest(request, true);
         const id = await publishPrivateGateComment(
           target,
           gate,

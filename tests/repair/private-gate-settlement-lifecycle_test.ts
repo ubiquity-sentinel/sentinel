@@ -15,7 +15,10 @@ import {
   type PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
-import { CHECK_POLL_MS } from "../../src/repair/loop-bounds.ts";
+import {
+  CHECK_POLL_MS,
+  REVIEW_BOUND_MS,
+} from "../../src/repair/loop-bounds.ts";
 import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
 import {
   makeRemoteCtx,
@@ -33,6 +36,7 @@ import {
   SHA4,
   taskRecord,
 } from "./ci-first-rig.ts";
+import { makeRig, seededSnapshot } from "./loop-rig.ts";
 
 const enrollment = {
   target: { fullName: `${REPO.owner}/${REPO.name}`, id: 8 },
@@ -86,7 +90,7 @@ async function seedSentRun(
   store: GitPrivateGateStore,
   request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   subject: PrivateGateSubjectV1,
-  run: PrivateGateRunV1,
+  run: PrivateGateRunV1 | null,
   at: number,
 ) {
   const initial: PrivateGateStateV1<PrivateGateExecutionBindingV1> = {
@@ -111,11 +115,257 @@ async function seedSentRun(
   assert.deepEqual(
     await store.write(saved.value.revision, {
       ...initial,
-      sends: [{ passId: "initial", at, runId: run.id }],
+      sends: [{ passId: "initial", at, runId: run?.id ?? null }],
     }),
     portOk("applied"),
   );
 }
+
+async function settleHistoricalJournal(exhaustDeadline: boolean) {
+  const rig = await makeRig("gate-pass-journal", {
+    github: { openIssues: [] },
+    summaries: false,
+  });
+  try {
+    const empty = await rig.store.writeRepair(seededSnapshot([]), null);
+    assert.ok(empty.ok && empty.value.status === "applied");
+    const store = new GitPrivateGateStore({
+      scratchDir: `${rig.ctx.tmp}/gate-journal`,
+      remoteUrl: rig.ctx.remoteUrl,
+    });
+    const subject = {
+      workId: "issue-41",
+      pullNumber: 71,
+      issueNumber: 41,
+      taskDigest: "c".repeat(64),
+      base: SHA1,
+      head: SHA3,
+      baseRef: "development",
+      headRef: "sentinel/repair/issue-41",
+    };
+    const requests = [
+      (await plannedRequest(subject, "candidate")).request,
+      (await plannedRequest(subject, "base")).request,
+    ];
+    const ordered = [...requests].sort((a, b) => a.key.localeCompare(b.key));
+    const runs = new Map<string, PrivateGateRunV1>();
+    for (const [index, request] of requests.entries()) {
+      const run = { id: 31 + index, runNumber: 1 + index, attempt: 2 };
+      runs.set(request.key, run);
+      await seedSentRun(store, request, subject, run, T0);
+    }
+    const observed: string[] = [];
+    let intake = 0;
+    rig.github.listOpenIssues = async () => {
+      intake++;
+      for (const request of requests) {
+        const read = await store.read(request.key);
+        assert.ok(read.ok && read.value.value?.receipt);
+      }
+      return portOk([]);
+    };
+    const remote: PrivateGateRemoteV1 = {
+      checkEnrollment: () =>
+        assert.fail("historical settlement is not live admission"),
+      stageState: () =>
+        assert.fail("historical settlement does not inspect staging"),
+      dispatch: () => assert.fail("historical settlement does not dispatch"),
+      listRuns: () => Promise.resolve(portOk([])),
+      readRun: (request, id) => {
+        const run = runs.get(request.key);
+        assert.equal(id, run?.id);
+        observed.push(request.key);
+        return Promise.resolve(portOk(run!));
+      },
+      verify: (request, run) => {
+        assert.equal(request.binding.workflowBlob, enrollment.workflowBlob);
+        if (exhaustDeadline && observed.length === 1) {
+          rig.clock.advance(2 * 60_000);
+          return Promise.resolve({ kind: "waiting", reason: "run_pending" });
+        }
+        const outcome = request.binding.kind === "base" ? "failed" : "passed";
+        return Promise.resolve({
+          kind: outcome,
+          receipt: {
+            version: 1,
+            request,
+            run,
+            outcome,
+            jobs: [{
+              id: run.id,
+              name: "validate",
+              runnerId: 8,
+              conclusion: outcome === "passed" ? "success" : "failure",
+            }],
+            url: privateGateRunUrl(request, run),
+          },
+        });
+      },
+      commentDeleted: () =>
+        assert.fail("historical settlement does not publish"),
+      recoverComment: () =>
+        assert.fail("historical settlement does not publish"),
+      publishComment: () =>
+        assert.fail("historical settlement does not publish"),
+    };
+    const pass = (id: string) => {
+      const privateGate = createPrivateGateController({
+        enrollment: { ...enrollment, workflowBlob: SHA3 },
+        store,
+        remote,
+        clock: rig.clock,
+        pass: { id, startedAt: rig.clock.now() },
+        validate: () =>
+          assert.fail("historical settlement does not validate a live PR"),
+        git: {
+          prepare: () => assert.fail("historical settlement does not prepare"),
+          stage: () => assert.fail("historical settlement does not stage"),
+        },
+      });
+      Object.assign(rig.github, { privateGate });
+      return rig.entry(6 * 60_000);
+    };
+    const result = await pass("first");
+    if (exhaustDeadline) {
+      assert.deepEqual(observed, [ordered[0].key]);
+      assert.equal(intake, 0);
+      assert.equal(result.status, "margin");
+      assert.match(result.detail, new RegExp(ordered[1].key));
+      const next = await pass("second");
+      assert.equal(next.status, "idle");
+      assert.deepEqual(observed, [
+        ordered[0].key,
+        ordered[1].key,
+        ordered[0].key,
+      ]);
+    } else {
+      assert.deepEqual(observed, ordered.map((request) => request.key));
+      assert.equal(result.status, "idle");
+    }
+    assert.equal(intake, 1);
+    assert.deepEqual((await rig.snapshot()).work, []);
+    for (const request of requests) {
+      const read = await store.read(request.key);
+      assert.ok(read.ok && read.value.value?.receipt);
+      assert.deepEqual(read.value.value.receipt.request, request);
+      assert.deepEqual(read.value.value.receipt.run, runs.get(request.key));
+    }
+    assert.deepEqual(
+      await store.readCandidate(enrollment.target.id, subject.baseRef),
+      portOk({ value: null, revision: null }),
+    );
+  } finally {
+    await rig.ctx.cleanup();
+  }
+}
+
+Deno.test("trusted repair settles historical candidate and base before intake with no work rows", () =>
+  settleHistoricalJournal(false));
+
+Deno.test("trusted repair resumes the first unvisited gate request after a deadline and restart", () =>
+  settleHistoricalJournal(true));
+
+Deno.test("trusted repair recovers only a current dispatch-capable request before intake", async (t) => {
+  for (const native of ["success", "failure"] as const) {
+    await t.step(native, async () => {
+      const { rig, record } = await ciFirstRig("gate-journal-recovery", {
+        nextStep: "delivery",
+        reviewed: true,
+        reviewRounds: 1,
+        checks: {
+          [SHA1]: [check("native-validation", SHA1, "success")],
+          [SHA3]: [check("native-validation", SHA3, native)],
+        },
+      });
+      try {
+        const store = new GitPrivateGateStore({
+          scratchDir: `${rig.ctx.tmp}/gate-journal`,
+          remoteUrl: rig.ctx.remoteUrl,
+        });
+        const digest = (await rig.snapshot()).reviews[0].taskAcceptance
+          ?.taskDigest;
+        assert.ok(digest);
+        for (const [number, pull] of rig.github.candidatePullRequests) {
+          rig.github.candidatePullRequests.set(number, {
+            ...pull,
+            author: rig.github.reviewerIdentity,
+          });
+        }
+        Object.assign(rig.github, {
+          publicationIdentity: rig.github.reviewerIdentity,
+        });
+        const subject: PrivateGateSubjectV1 = {
+          workId: record.id,
+          issueNumber: record.related.issueNumber!,
+          pullNumber: record.target.pr!,
+          taskDigest: digest,
+          base: record.target.base!,
+          head: record.target.head!,
+          baseRef: "development",
+          headRef: record.target.branch!,
+        };
+        const plan = await plannedRequest(subject, "candidate");
+        const at = rig.clock.now();
+        await seedSentRun(
+          store,
+          plan.request,
+          subject,
+          null,
+          at - REVIEW_BOUND_MS,
+        );
+        const posts: string[] = [];
+        let beforeIntake = false;
+        rig.github.listOpenIssues = async () => {
+          const saved = await store.read(plan.request.key);
+          assert.ok(saved.ok && saved.value.value);
+          assert.equal(
+            saved.value.value.sends.length,
+            native === "success" ? 2 : 1,
+          );
+          assert.equal(
+            saved.value.value.unproven?.reason,
+            native === "failure" ? "dispatch_unobservable" : undefined,
+          );
+          beforeIntake = true;
+          return portOk([]);
+        };
+        Object.assign(rig.github, {
+          privateGate: createPrivateGateController({
+            enrollment,
+            store,
+            clock: rig.clock,
+            pass: { id: "recovery", startedAt: at },
+            validate: () => Promise.resolve(portOk(undefined)),
+            git: {
+              prepare: () => Promise.resolve(portOk(plan)),
+              stage: (_enrollment, _plan, authorize) => authorize(),
+            },
+            remote: {
+              checkEnrollment: () => Promise.resolve(portOk({ workflowId: 3 })),
+              stageState: () => Promise.resolve(portOk("exact")),
+              listRuns: () => Promise.resolve(portOk([])),
+              dispatch: async (request, authorize) => {
+                assert.ok((await authorize()).ok);
+                posts.push(request.ref);
+                return portError("unavailable", "fixture lost POST response");
+              },
+              readRun: () => assert.fail("no acknowledged run"),
+              verify: () => assert.fail("no visible run"),
+              commentDeleted: () => assert.fail(),
+              recoverComment: () => assert.fail(),
+              publishComment: () => assert.fail(),
+            },
+          }),
+        });
+        await rig.entry();
+        assert.equal(beforeIntake, true);
+        assert.deepEqual(posts, native === "success" ? [plan.request.ref] : []);
+      } finally {
+        await rig.ctx.cleanup();
+      }
+    });
+  }
+});
 
 Deno.test("the repair runtime settles a real red candidate and attributes its gate base before native correction", async () => {
   const { rig, record } = await ciFirstRig("gate-settlement-before-native", {
@@ -192,7 +442,7 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
         if (isBase && !basePassed) {
           return Promise.resolve({
             kind: "waiting",
-            reason: "base run in progress",
+            reason: "run_pending",
           });
         }
         const outcome = isBase ? "passed" : "failed";
@@ -265,7 +515,7 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
     assert.ok(claim.ok && claim.value.value?.settled);
     assert.equal(claim.value.value.commentId, 34);
     assert.deepEqual(await gate.candidateOwner(subject.baseRef), portOk(null));
-    assert.ok(observed.indexOf("verify-base") > observed.indexOf("comment"));
+    assert.ok(observed.indexOf("verify-base") < observed.indexOf("comment"));
     assert.ok(observed.includes("comment"));
     assert.equal(taskRecord(await rig.snapshot()).wait?.reason, "ci_pending");
 

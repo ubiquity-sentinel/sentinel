@@ -204,8 +204,20 @@ export interface PrivateGateMergeProofV1 {
 }
 
 export const PRIVATE_GATE_CANDIDATE_ABSENT = "private gate request is absent";
+export const PRIVATE_GATE_RUN_PENDING = "run_pending";
+
+export interface PrivateGateSettlementInputV1 {
+  deadline: number;
+  recoverySubject(
+    state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+  ): Promise<PrivateGateSubjectV1 | null>;
+}
 
 export interface PrivateGateDeliveryPortV1 {
+  /** Trusted pass start. Returns the journal keys still awaiting observation. */
+  settleTarget?(
+    input: PrivateGateSettlementInputV1,
+  ): Promise<PortResultV1<readonly string[]>>;
   candidateOwner?(
     baseRef: string,
   ): Promise<PortResultV1<PrivateGateSubjectV1 | null>>;
@@ -299,6 +311,13 @@ export interface PrivateGateRevisionV1<T> {
 type PrivateGateWriteV1 = "applied" | "conflict" | "ambiguous";
 
 export interface PrivateGateStoreV1 {
+  listPending?(
+    targetId: number,
+  ): Promise<PortResultV1<{ keys: readonly string[]; cursor: string | null }>>;
+  markSettlementVisit?(
+    targetId: number,
+    key: string,
+  ): Promise<PortResultV1<PrivateGateWriteV1>>;
   readCandidate(
     targetId: number,
     baseRef: string,

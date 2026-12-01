@@ -266,7 +266,7 @@ function fixture(
     if (resource === `/actions/workflows/${WORKFLOW_ID}/dispatches`) {
       return Promise.resolve(json({ workflow_run_id: RUN.id }));
     }
-    if (resource === `/actions/workflows/${WORKFLOW_ID}/runs`) {
+    if (resource === `/actions/runs`) {
       return Promise.resolve(
         json({ total_count: 1, workflow_runs: [exactRun] }),
       );
@@ -464,7 +464,7 @@ Deno.test("private gate verifies the native selected attempt, including a later 
   const { remote } = fixture(exact, ({ url }) => {
     const path = url.pathname.slice(GATE_SCOPE.length);
     const run = runWire(exact.ref, { run_attempt: rerun.attempt });
-    if (path === `/actions/workflows/${WORKFLOW_ID}/runs`) {
+    if (path === `/actions/runs`) {
       return json({ total_count: 1, workflow_runs: [run] });
     }
     if (path === `/actions/runs/${RUN.id}` || path === rerunPath) {
@@ -881,7 +881,7 @@ async function commentRestart(
       return json({ workflow_run_id: RUN.id });
     }
     if (
-      url.pathname === `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/runs` &&
+      url.pathname === `${GATE_SCOPE}/actions/runs` &&
       dispatches === 0
     ) {
       return json({ total_count: 0, workflow_runs: [] });
@@ -906,7 +906,7 @@ async function commentRestart(
       });
     }
     if (
-      url.pathname === `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/runs`
+      url.pathname === `${GATE_SCOPE}/actions/runs`
     ) {
       return json({ total_count: 1, workflow_runs: [run] });
     }

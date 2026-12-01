@@ -9,6 +9,7 @@ import type {
   PrivateGateMergeProofV1,
   PrivateGateMergeReceiptReferenceV1,
   PrivateGateReceiptV1,
+  PrivateGateSettlementInputV1,
   PrivateGateSubjectV1,
 } from "../contracts/private-gate.ts";
 import {
@@ -49,7 +50,12 @@ import {
   checkExistingPrCustody,
   prepareExistingPrEffect,
 } from "./loop-existing-pr.ts";
-import { configFor, sameRepositoryIdentity } from "./loop-records.ts";
+import {
+  configFor,
+  legacyDependenciesDone,
+  releaseRequestMatchesDelivery,
+  sameRepositoryIdentity,
+} from "./loop-records.ts";
 import { standingReviewAttempt } from "./loop-review-records.ts";
 import {
   mergeIntentKey,
@@ -62,6 +68,7 @@ import { persistWork } from "./loop-state.ts";
 import type {
   LoopContextV1,
   RepairCycleDepsV1,
+  RepairCycleOutcomeV1,
   StepResultV1,
 } from "./loop-types.ts";
 import { capChars } from "./ci-evidence-sanitize.ts";
@@ -386,13 +393,11 @@ function targetJobEvidenceUnavailable(
   );
 }
 
-/** A request can be elected only after its exact live subject and gate are readable. */
-async function privateGateCandidateEligibility(
-  gate: PrivateGateDeliveryPortV1,
+async function readDispatchablePrivateGateSubject(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   peer: WorkRecordV1,
-): Promise<PrivateGateCandidateEligibility | null> {
+): Promise<PrivateGateSubjectV1 | null> {
   const review = await currentMergeReviewReceipt(context.snapshot, peer);
   if (review === null) return null;
   const live = await readPrivateGateSubject(deps, peer);
@@ -418,9 +423,21 @@ async function privateGateCandidateEligibility(
     privateGateTargetCheckState(peer.repository, checks.value.checks).kind ===
       "failed"
   ) return null;
+  return live.subject;
+}
+
+/** A request can be elected only after its exact live subject and gate are readable. */
+async function privateGateCandidateEligibility(
+  gate: PrivateGateDeliveryPortV1,
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  peer: WorkRecordV1,
+): Promise<PrivateGateCandidateEligibility | null> {
+  const subject = await readDispatchablePrivateGateSubject(deps, context, peer);
+  if (subject === null) return null;
   const decision = await evaluatePrivateGate(
     gate,
-    live.subject,
+    subject,
     "verify",
     peer.repository,
   );
@@ -464,6 +481,78 @@ async function candidateGateHold(
     ? "delivery"
     : "candidate request";
   return `${operation} for ${ahead.peer.id} goes first`;
+}
+
+export async function settlePrivateGateBeforeIntake(
+  deps: RepairCycleDepsV1,
+  context: LoopContextV1,
+  excluded?: ReadonlySet<string>,
+): Promise<RepairCycleOutcomeV1 | null> {
+  const gate = deps.github.privateGate;
+  if (gate?.settleTarget === undefined) return null;
+  const recoverySubject: PrivateGateSettlementInputV1["recoverySubject"] =
+    async ({ request: { binding }, attributionWorkId }) => {
+      const workId = binding.kind === "base"
+        ? attributionWorkId
+        : binding.workId;
+      const record = context.snapshot.work.find((row) =>
+        row.id === workId && row.nextStep === "delivery" &&
+        `${row.repository.owner}/${row.repository.name}`.toLowerCase() ===
+          binding.target.fullName.toLowerCase()
+      );
+      if (
+        record === undefined || excluded?.has(record.id) ||
+        record.ownerLanding !== undefined ||
+        !legacyDependenciesDone(context.snapshot, record) ||
+        context.snapshot.releaseRequests.some((request) =>
+          releaseRequestMatchesDelivery(request, record)
+        ) ||
+        (record.wait !== null &&
+          (record.wait.until === null || record.wait.until > deps.clock.now()))
+      ) return null;
+      const subject = await readDispatchablePrivateGateSubject(
+        deps,
+        context,
+        record,
+      );
+      if (
+        subject === null || subject.base !== binding.base ||
+        subject.baseRef !== binding.baseRef ||
+        deps.clock.now() >= context.bounds.runDeadline
+      ) return null;
+      if (binding.kind === "base") {
+        const candidate = await evaluatePrivateGate(
+          gate,
+          subject,
+          "verify",
+          record.repository,
+        );
+        return candidate.kind === "failed" ? subject : null;
+      }
+      if (
+        subject.head !== binding.head || subject.headRef !== binding.headRef ||
+        subject.taskDigest !== binding.taskDigest ||
+        subject.pullNumber !== binding.pullNumber ||
+        subject.issueNumber !== binding.issueNumber
+      ) return null;
+      return subject;
+    };
+  const deadline = context.bounds.runDeadline;
+  const result = await gate.settleTarget({ deadline, recoverySubject }).catch(
+    () => null,
+  );
+  if (!result?.ok) {
+    return {
+      status: "state_error",
+      detail: result?.error.detail ?? "private gate settlement unavailable",
+    };
+  }
+  const outOfTime = deps.clock.now() >= deadline;
+  if (!outOfTime && result.value.length === 0) return null;
+  const detail = result.value.length === 0
+    ? "private gate settlement crossed the run deadline"
+    : `private gate settlement outstanding: ${result.value.join(", ")}`;
+  return { status: outOfTime ? "margin" : "idle", detail };
 }
 
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */
@@ -599,10 +688,13 @@ export async function gateReviewedDelivery(
       detail: "private gate crossed the run deadline",
     });
   }
+  const mode = target.kind === "failed" || candidateHold !== null
+    ? "settle"
+    : "advance";
   const decision = await evaluatePrivateGate(
     gate,
     live.subject,
-    target.kind === "failed" || candidateHold !== null ? "settle" : "advance",
+    mode,
     record.repository,
   );
   if (
@@ -628,7 +720,15 @@ export async function gateReviewedDelivery(
     case "parked":
       return park(decision.reason);
     case "failed":
-      return step(await routeGateFailure(deps, context, record, live.subject));
+      return step(
+        await routeGateFailure(
+          deps,
+          context,
+          record,
+          live.subject,
+          mode === "settle" ? "verify" : "advance",
+        ),
+      );
     case "passed": {
       if (target.kind === "waiting") return wait("target checks still running");
       const deliveryOrder = () =>

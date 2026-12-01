@@ -528,7 +528,10 @@ async function assertPrivateGateRedCorrection(
     ]);
     assert.equal(rig.model.requests.length, 1);
     const request = rig.model.requests[0]!;
-    assert.deepEqual(baseModes, ["advance", "verify"]);
+    assert.deepEqual(baseModes, [
+      nativeFailure ? "verify" : "advance",
+      "verify",
+    ]);
     assert.equal(request.checkoutBase, SHA3);
     assert.equal(request.base, SHA1);
     assert.equal(request.reviewFindings?.[0]?.origin, "private_gate");
