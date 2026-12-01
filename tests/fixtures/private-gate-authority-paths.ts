@@ -29,5 +29,6 @@ export const PRIVATE_GATE_AUTHORITY_PATHS: readonly string[] = [
   "src/repair/private-gate-target-checks.ts",
   "src/state/private-gate-candidate-index.ts",
   "src/state/private-gate-landing.ts",
+  "src/state/private-gate-send-transition.ts",
   "src/state/private-gate-store.ts",
 ];

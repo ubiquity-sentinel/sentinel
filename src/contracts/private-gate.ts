@@ -241,6 +241,8 @@ export interface PrivateGateStateV1<
   request: PrivateGateRequestV1<Binding>;
   requestedAt: number;
   sends: readonly PrivateGateSendV1[];
+  /** Last intent the transport confirmed never reached the dispatch POST. */
+  lastUnsent?: Pick<PrivateGateSendV1, "passId" | "at">;
   canonical: PrivateGateRunV1 | null;
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1<Binding> | null;
@@ -355,6 +357,10 @@ export interface PrivateGateGitV1 {
 
 export type PrivateGateWriteGuardV1 = () => Promise<PortResultV1<void>>;
 
+export type PrivateGateDispatchResultV1 =
+  | { ok: true; value: number }
+  | { ok: false; error: PortErrorV1; notSent?: true };
+
 export interface PrivateGateRemoteV1 {
   checkEnrollment(
     enrollment: PrivateGateEnrollmentV1,
@@ -363,7 +369,7 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
     beforeWrite: PrivateGateWriteGuardV1,
     defaultTip: PrivateGateDefaultTipV1,
-  ): Promise<PortResultV1<number>>;
+  ): Promise<PrivateGateDispatchResultV1>;
   listRuns(
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   ): Promise<PortResultV1<readonly PrivateGateListedRunV1[]>>;

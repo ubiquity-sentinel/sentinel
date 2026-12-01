@@ -407,11 +407,8 @@ Deno.test("private gate validates identities, workflow blob, and staged ref befo
     const { remote, calls } = fixture(exact, ({ url }) => {
       if (url.pathname === path) return json(body);
     });
-    assert.equal(
-      (await remote.dispatch(exact, allowWrite, DEFAULT_TIP)).ok,
-      false,
-      path,
-    );
+    const refused = await remote.dispatch(exact, allowWrite, DEFAULT_TIP);
+    assert(!refused.ok && refused.notSent === true, path);
     assert(!calls.some(({ method }) => method === "POST"), path);
   }
 });
@@ -842,9 +839,11 @@ function commentWire(body: string, id = COMMENT_ID) {
 async function commentRestart(
   t: Deno.TestContext,
   scenario: "ordinary" | "duplicate" | "stale replacement" | "never applied",
+  checkDispatch = false,
 ) {
   const exact = await request();
   let dispatches = 0;
+  let refuseTip = false;
   let staged = false;
   let nextCommentId = COMMENT_ID;
   const replacementId = COMMENT_ID + (scenario === "duplicate" ? 2 : 1);
@@ -857,6 +856,12 @@ async function commentRestart(
   let losePatch = false;
   const { remote, calls } = fixture(exact, ({ url, method, body }) => {
     if (
+      refuseTip &&
+      url.pathname === `${GATE_SCOPE}/git/ref/heads/${DEFAULT_TIP.branch}`
+    ) {
+      return json({}, 503);
+    }
+    if (
       url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}` && !staged
     ) {
       return json({ message: "Not Found" }, 404);
@@ -866,6 +871,9 @@ async function commentRestart(
         `${GATE_SCOPE}/actions/workflows/${WORKFLOW_ID}/dispatches`
     ) {
       dispatches++;
+      if (checkDispatch) {
+        throw new Error("fixture loses an issued dispatch reply");
+      }
       return json({ workflow_run_id: RUN.id });
     }
     if (
@@ -969,6 +977,20 @@ async function commentRestart(
           },
         },
       });
+    if (checkDispatch) {
+      refuseTip = true;
+      for (const id of ["tip-first", "tip-second", "tip-third"]) {
+        const denied = await worker(id).evaluate(subject, "advance");
+        assert.equal(denied.kind, "waiting");
+        const journal = await makeStore().read(exact.key);
+        assert(journal.ok && journal.value.value);
+        assert.deepEqual(journal.value.value.sends, []);
+        assert.equal(journal.value.value.unproven, undefined);
+        assert.equal(dispatches, 0);
+        now += REVIEW_BOUND_MS;
+      }
+      refuseTip = false;
+    }
     assert.equal(
       (await worker("dispatch").evaluate(subject, "advance")).kind,
       "waiting",
@@ -1026,7 +1048,11 @@ async function commentRestart(
       ).length,
       scenario === "duplicate" ? 2 : 1,
     );
-    if (scenario === "duplicate") return;
+    if (scenario === "duplicate" || checkDispatch) {
+      assert.equal(journal.value.value.sends.length, 1);
+      if (checkDispatch) assert.equal(journal.value.value.sends[0].runId, null);
+      return;
+    }
     await t.step(
       "confirms a deleted comment and recovers exactly one replacement after a lost POST reply",
       async () => {
@@ -1158,6 +1184,9 @@ Deno.test("private gate keeps the earlier claim while a lost replacement is miss
 Deno.test("private gate replaces an earlier claim whose create never applied", (t) =>
   commentRestart(t, "never applied"));
 
+Deno.test("private gate keeps the generation open through preflight refusals and retains a lost POST", (t) =>
+  commentRestart(t, "ordinary", true));
+
 Deno.test("private gate refuses dispatch from a plan with a moved default branch tip", async () => {
   const exact = await request();
   const { remote, calls } = fixture(exact, ({ url }) => {
@@ -1171,6 +1200,7 @@ Deno.test("private gate refuses dispatch from a plan with a moved default branch
   assert.deepEqual(await remote.dispatch(exact, allowWrite, DEFAULT_TIP), {
     ok: false,
     error: { kind: "conflict", detail: "default_tip_changed" },
+    notSent: true,
   });
   assert(!calls.some(({ method }) => method === "POST"));
 });
@@ -1187,7 +1217,7 @@ Deno.test("private gate refuses an edited task after native dispatch preflight",
     );
     return Promise.resolve(portError("conflict", "edited task"));
   }, DEFAULT_TIP);
-  assert(!denied.ok);
+  assert(!denied.ok && denied.notSent === true);
   assert.equal(denied.error.detail, "edited task");
   assert(!calls.some(({ method }) => method === "POST"));
 });
@@ -1461,6 +1491,7 @@ Deno.test("private gate observes a default tip that moves during the final dispa
   assert.deepEqual(result, {
     ok: false,
     error: { kind: "conflict", detail: "default_tip_changed" },
+    notSent: true,
   });
   assert.equal(calls.at(-1)?.url.pathname, defaultRef);
   assert(!calls.some(({ method }) => method === "POST"));

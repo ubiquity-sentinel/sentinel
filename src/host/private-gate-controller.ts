@@ -30,6 +30,7 @@ import {
 } from "../contracts/private-gate.ts";
 import { REPEAT_FAILURE_PARK_THRESHOLD } from "../repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../repair/loop-bounds.ts";
+import { withoutUnsentPrivateGateSend } from "../state/private-gate-send-transition.ts";
 import {
   isGateNumber,
   isGateReceipt,
@@ -493,6 +494,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const { value, revision } = saved;
     const last = value.sends.at(-1);
     if (
+      value.lastUnsent?.passId === pass.id ||
       value.sends.some((send) =>
         send.passId === pass.id || send.runId !== null
       ) ||
@@ -576,12 +578,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");
     }, plan.defaultTip);
+    let observed = admitted.value;
+    if (!dispatched.ok && dispatched.notSent === true) {
+      const reverted = await this.discardUnsent(admitted.value);
+      if (!reverted.ok) return waiting(reverted.error.detail);
+      observed = reverted.value;
+    }
     if (discovered.runs?.canonical != null) {
       const { canonical, duplicates } = discovered.runs;
       return this.observe(
         subject,
         "advance",
-        admitted.value,
+        observed,
         canonical,
         duplicates,
         closed,
@@ -599,6 +607,30 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     return recorded.ok
       ? waiting("private gate run is pending")
       : waiting(recorded.error.detail);
+  }
+
+  private async discardUnsent(
+    admitted: SavedRequest,
+  ): Promise<PortResultV1<SavedRequest>> {
+    const intent = admitted.value.sends.at(-1)!;
+    const discard = (saved: SavedRequest) => {
+      const next = withoutUnsentPrivateGateSend(saved.value, intent);
+      return next === null
+        ? Promise.resolve(
+          portError("conflict", "private gate dispatch intent changed"),
+        )
+        : this.save(saved.revision, next);
+    };
+    const written = await discard(admitted);
+    if (written.ok) return written;
+    const current = await this.deps.store.read(admitted.value.request.key);
+    if (!current.ok) return current;
+    const { value, revision } = current.value;
+    if (value === null || !isGitSha(revision)) return written;
+    const refused = value.lastUnsent;
+    return refused?.passId === intent.passId && refused.at === intent.at
+      ? portOk({ value, revision })
+      : await discard({ value, revision });
   }
 
   private async acknowledge(

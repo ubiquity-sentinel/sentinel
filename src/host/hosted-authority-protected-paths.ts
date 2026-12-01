@@ -29,6 +29,7 @@ const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
   "src/repair/private-gate-target-checks.ts",
   "src/state/private-gate-candidate-index.ts",
   "src/state/private-gate-landing.ts",
+  "src/state/private-gate-send-transition.ts",
   "src/state/private-gate-store.ts",
 ]);
 

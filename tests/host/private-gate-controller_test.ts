@@ -265,7 +265,7 @@ class Fixture {
     dispatch: async (request, beforeWrite) => {
       this.beforeDispatchWrite?.();
       const ready = await beforeWrite();
-      if (!ready.ok) return ready;
+      if (!ready.ok) return { ...ready, notSent: true };
       assert(this.staged.has(request.ref));
       assert.equal(this.state(request.key).sends.at(-1)?.at, this.now);
       this.sends.push(request.ref);
@@ -523,6 +523,7 @@ Deno.test("private gate adopts an unacknowledged run that becomes visible at the
   assert.equal(observed.kind, "passed");
   assert.deepEqual(rig.state().canonical, RUN_1);
   assert.deepEqual(rig.sends, [ref]);
+  assert.equal(rig.state().sends.length, 1);
 });
 
 Deno.test("private gate refuses a retry when an earlier acknowledgement is saved during the final listing", async () => {
@@ -556,6 +557,7 @@ Deno.test("private gate refuses a retry when an earlier acknowledgement is saved
   });
   assert.deepEqual(rig.sends, [request.ref]);
   assert.equal(rig.state().sends[0].runId, RUN_1.id);
+  assert.equal(rig.state().sends.length, 1);
 });
 
 Deno.test("private gate closes terminal unproven generations and parks at the existing repeat failure bound", async () => {
@@ -743,7 +745,12 @@ Deno.test("private gate revalidates a closed pull, moved head/base and edited ta
       rig.driftOnValidation = { at: 3, reason };
       const result = await rig.pass("drift").evaluate(SUBJECT, "advance");
       assert.deepEqual(result, { kind: "waiting", reason });
-      assert.equal(rig.state().sends.length, 1);
+      assert.deepEqual(rig.state().sends, []);
+      const samePass = await rig.pass("drift").evaluate(SUBJECT, "advance");
+      assert.deepEqual(samePass, {
+        kind: "waiting",
+        reason: "private gate dispatch is settling",
+      });
       assert.deepEqual(rig.sends, []);
       if (reason === "moved base") {
         const prior = rig.request().ref;

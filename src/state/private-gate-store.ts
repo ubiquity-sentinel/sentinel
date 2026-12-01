@@ -27,6 +27,7 @@ import {
   type PrivateGateStoreV1,
 } from "../contracts/private-gate.ts";
 import { matchesPrivateGateLanding } from "./private-gate-landing.ts";
+import { allowsPrivateGateSendTransition } from "./private-gate-send-transition.ts";
 import {
   DenoGitRunner,
   type GitRunnerV1,
@@ -875,6 +876,14 @@ async function isStoredState(
   let previous = row.requestedAt;
   let acknowledged = false;
   const passIds = new Set<string>();
+  if (row.lastUnsent !== undefined) {
+    const refused = record(row.lastUnsent);
+    if (
+      refused === null || !nonempty(refused.passId) ||
+      !isGateTime(refused.at) || refused.at < row.requestedAt
+    ) return false;
+    passIds.add(refused.passId);
+  }
   for (const value of row.sends) {
     const send = record(value);
     if (
@@ -934,7 +943,7 @@ function allowsTransition(
   after: GateState,
 ): boolean {
   if (before === null) {
-    return after.sends.length === 0 &&
+    return after.lastUnsent === undefined && after.sends.length === 0 &&
       (after.adopted === true
         ? after.receipt !== null || after.unproven !== undefined
         : after.canonical === null);
@@ -949,20 +958,8 @@ function allowsTransition(
       (!sameGateValue(after.unproven, before.unproven) ||
         !sameGateValue(after.canonical, before.canonical))) ||
     after.requestedAt !== before.requestedAt ||
-    after.sends.length < before.sends.length ||
-    after.sends.length > before.sends.length + 1 ||
-    (after.sends.length > before.sends.length &&
-      (after.sends.length > PRIVATE_GATE_SENDS_PER_GENERATION ||
-        before.canonical !== null ||
-        before.sends.some((send) => send.runId !== null)))
+    !allowsPrivateGateSendTransition(before, after)
   ) return false;
-  for (const [index, old] of before.sends.entries()) {
-    const candidate = after.sends[index];
-    if (
-      candidate.passId !== old.passId || candidate.at !== old.at ||
-      (old.runId !== null && candidate.runId !== old.runId)
-    ) return false;
-  }
   const { canonical: earlier } = before;
   const { canonical: current } = after;
   if (earlier !== null) {
