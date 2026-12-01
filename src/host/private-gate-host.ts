@@ -124,6 +124,15 @@ export function readPrivateGateHostSettingsV1(
 export function createPrivateGateHostV1(
   input: PrivateGateHostOptionsV1,
 ): PrivateGateHostV1 {
+  const journalFor = (remainingMs: () => number): PrivateGateStoreV1 =>
+    input.store ?? new GitPrivateGateStore({
+      scratchDir: `${input.scratch}/private-gate`,
+      remoteUrl: `https://github.com/${input.profile.repository}.git`,
+      runner: input.stateRunner,
+      remainingMs,
+    });
+  const remainingTo = (deadline: number) =>
+    Math.min(input.deadline, deadline) - input.clock.now();
   const forTarget = (
     repository: RepositoryIdentityV1,
     targetToken: string | undefined,
@@ -135,7 +144,26 @@ export function createPrivateGateHostV1(
     if (enrollment === "invalid") {
       return held("private gate enrollment invalid");
     }
-    const hold = (reason: string) => held(reason, input.mode === "advance");
+    const hold = (reason: string) =>
+      held(
+        reason,
+        input.mode === "advance"
+          ? async ({ deadline }) => {
+            const journal = journalFor(() => remainingTo(deadline));
+            if (journal.listPending === undefined) {
+              return portError(
+                "unavailable",
+                "private gate journal settlement unavailable",
+              );
+            }
+            const pending = await journal.listPending(enrollment.target.id);
+            if (!pending.ok) return pending;
+            return pending.value.keys.length === 0
+              ? portOk([])
+              : portError("unavailable", reason);
+          }
+          : undefined,
+      );
     if (!enrollment.dispatchCoversPullRequest) {
       return hold("private gate dispatch coverage is unqualified");
     }
@@ -148,17 +176,11 @@ export function createPrivateGateHostV1(
       return hold("private gate credential unavailable");
     }
     let sweepDeadline = input.deadline;
-    const remainingMs = () =>
-      Math.min(input.deadline, sweepDeadline) - input.clock.now();
+    const remainingMs = () => remainingTo(sweepDeadline);
     // Reserve time to record the result of a staged or attempted write within
     // the same absolute run and credential deadline.
     const writeRemainingMs = () => remainingMs() - OPERATION_MARGIN_MS;
-    const journal = input.store ?? new GitPrivateGateStore({
-      scratchDir: `${input.scratch}/private-gate`,
-      remoteUrl: `https://github.com/${input.profile.repository}.git`,
-      runner: input.stateRunner,
-      remainingMs,
-    });
+    const journal = journalFor(remainingMs);
     const targetScope = input.targetInstallationId ?? repository.installationId;
 
     const boundedHttp = (request: HttpRequestV1, dispatch = false) => {
@@ -385,15 +407,14 @@ export function createPrivateGateHostV1(
   };
 }
 
-function held(reason: string, maySettle = false): PrivateGateTargetV1 {
+function held(
+  reason: string,
+  settleTarget?: PrivateGateDeliveryPortV1["settleTarget"],
+): PrivateGateTargetV1 {
   return {
     delivery: {
       evaluate: () => Promise.resolve({ kind: "waiting", reason }),
-      ...(maySettle
-        ? {
-          settleTarget: () => Promise.resolve(portError("unavailable", reason)),
-        }
-        : {}),
+      ...(settleTarget === undefined ? {} : { settleTarget }),
     },
     readChecks: () => Promise.resolve(null),
   };
