@@ -287,7 +287,6 @@ export function createPrivateGateHostV1(
     return {
       delivery: {
         candidateOwner: (baseRef) => coordinator.candidateOwner(baseRef),
-        retireCandidate: (subject) => coordinator.retireCandidate(subject),
         evaluate: (subject, mode) =>
           coordinator.evaluate(
             subject,

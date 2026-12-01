@@ -209,7 +209,6 @@ export interface PrivateGateDeliveryPortV1 {
   candidateOwner?(
     baseRef: string,
   ): Promise<PortResultV1<PrivateGateSubjectV1 | null>>;
-  retireCandidate?(subject: PrivateGateSubjectV1): Promise<PortResultV1<void>>;
   /** Only advance may stage, dispatch or publish a comment. Verify is read-only. */
   evaluate(
     subject: PrivateGateSubjectV1,
@@ -252,8 +251,6 @@ export interface PrivateGateStateV1<
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1<Binding> | null;
   landing?: PrivateGateLandingV1;
-  /** A proven obsolete or parked repair released this candidate lane. */
-  candidateRetired?: true;
   /** The first repair that requested this base attribution, for accounting. */
   attributionWorkId?: string;
   commentId: number | null;
@@ -263,6 +260,13 @@ export interface PrivateGateStateV1<
   unproven?: { at: number; reason: PrivateGateUnprovenReasonV1 };
   /** This generation issued no dispatch and cannot be retried. */
   abandoned?: { passId: string };
+}
+
+export function privateGateRequestPending(
+  state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+): boolean {
+  return state.receipt === null && state.unproven === undefined &&
+    state.abandoned === undefined;
 }
 
 /** One comment across all tested bases and run attempts of a published head. */
@@ -311,7 +315,6 @@ export interface PrivateGateStoreV1 {
   write(
     expectedRevision: GitSha | null,
     next: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
-    claimCandidate?: boolean,
   ): Promise<PortResultV1<PrivateGateWriteV1>>;
   listForTree(
     targetId: number,

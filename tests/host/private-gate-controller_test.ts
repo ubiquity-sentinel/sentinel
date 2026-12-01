@@ -851,9 +851,10 @@ Deno.test("private gate rerun never reuses green state from a prior attempt or a
   rig.runs.set(rig.request().ref, [rerun]);
   rig.verdicts.delete(RUN_1.id);
   assert.equal(
-    (await rig.pass("rerun-pending").evaluate(SUBJECT, "verify")).kind,
+    (await rig.pass("rerun-pending").evaluate(SUBJECT, "advance")).kind,
     "waiting",
   );
+  assert.equal(rig.state().receipt?.run.attempt, 1);
   rig.verdicts.set(RUN_1.id, "passed");
   assert.equal(
     (await rig.pass("rerun-unsettled").evaluate(SUBJECT, "verify")).kind,

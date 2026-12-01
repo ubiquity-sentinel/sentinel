@@ -7,6 +7,7 @@ import {
   type PrivateGatePlanV1,
   privateGateRef,
   type PrivateGateRemoteV1,
+  privateGateRequestForGeneration,
   type PrivateGateRequestV1,
   privateGateRunUrl,
   type PrivateGateRunV1,
@@ -87,7 +88,6 @@ async function seedSentRun(
   subject: PrivateGateSubjectV1,
   run: PrivateGateRunV1,
   at: number,
-  claimCandidate: boolean,
 ) {
   const initial: PrivateGateStateV1<PrivateGateExecutionBindingV1> = {
     version: 1,
@@ -103,7 +103,7 @@ async function seedSentRun(
       : {}),
   };
   assert.deepEqual(
-    await store.write(null, initial, claimCandidate),
+    await store.write(null, initial),
     portOk("applied"),
   );
   const saved = await store.read(request.key);
@@ -166,8 +166,8 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
     const baseRun = { id: 32, runNumber: 2, attempt: 1 };
     const runs = new Map([[candidate.key, candidateRun], [base.key, baseRun]]);
     const at = rig.clock.now();
-    await seedSentRun(store, candidate, subject, candidateRun, at, true);
-    await seedSentRun(store, base, subject, baseRun, at, false);
+    await seedSentRun(store, candidate, subject, candidateRun, at);
+    await seedSentRun(store, base, subject, baseRun, at);
 
     let basePassed = false;
     const observed: string[] = [];
@@ -288,7 +288,7 @@ Deno.test("the repair runtime settles a real red candidate and attributes its ga
   }
 });
 
-Deno.test("a finished candidate is settled and retired before the same pull requests a changed workflow", async () => {
+Deno.test("a terminal candidate frees the lane for a changed workflow before landing", async () => {
   const root = await Deno.makeTempDir({
     prefix: "gate-workflow-supersession-",
   });
@@ -313,8 +313,9 @@ Deno.test("a finished candidate is settled and retired before the same pull requ
     const previous = previousPlan.request;
     const next = await plannedRequest(subject, "candidate", nextEnrollment);
     assert.notEqual(previous.key, next.request.key);
+    const replacement = await privateGateRequestForGeneration(next.request, 1);
     const oldRun = { id: 31, runNumber: 1, attempt: 1 };
-    await seedSentRun(store, previous, subject, oldRun, T0, true);
+    await seedSentRun(store, previous, subject, oldRun, T0);
     const effects: string[] = [];
     let finished = false;
     const staged = new Set([previous.ref]);
@@ -328,7 +329,7 @@ Deno.test("a finished candidate is settled and retired before the same pull requ
       stageState: (request) =>
         Promise.resolve(portOk(staged.has(request.ref) ? "exact" : "absent")),
       dispatch: async (request, authorize) => {
-        assert.deepEqual(request, next.request);
+        assert.deepEqual(request, replacement);
         assert.ok((await authorize()).ok);
         effects.push("dispatch replacement");
         return portOk(32);
@@ -380,29 +381,30 @@ Deno.test("a finished candidate is settled and retired before the same pull requ
     const connect = (
       settings: PrivateGateEnrollmentV1,
       prepared: PrivateGatePlanV1,
+      passId: string,
     ) =>
       createPrivateGateController({
         enrollment: settings,
         store,
         clock: { now: () => T0 + 1 },
-        pass: { id: "new-workflow", startedAt: T0 + 1 },
+        pass: { id: passId, startedAt: T0 + 1 },
         remote,
         validate: () => Promise.resolve(portOk(undefined)),
         git: {
           prepare: () => Promise.resolve(portOk(prepared)),
           stage: async (_enrollment, plan, authorize) => {
-            assert.deepEqual(plan.request, next.request);
+            assert.deepEqual(plan.request, replacement);
             assert.ok((await authorize()).ok);
             const old = await readPrior();
             assert.equal(old.receipt?.request.key, previous.key);
-            assert.equal(old.candidateRetired, true);
+            assert.equal(old.landing, undefined);
             effects.push("stage replacement");
             staged.add(plan.request.ref);
             return portOk(undefined);
           },
         },
       });
-    const same = await connect(enrollment, previousPlan).evaluate(
+    const same = await connect(enrollment, previousPlan, "observe").evaluate(
       subject,
       "advance",
     );
@@ -415,12 +417,21 @@ Deno.test("a finished candidate is settled and retired before the same pull requ
       subject.baseRef,
     );
     assert.ok(before.ok && before.value.value?.request.key === previous.key);
-    const gate = connect(nextEnrollment, next);
+    const gate = connect(nextEnrollment, next, "occupied");
     assert.equal((await gate.evaluate(subject, "advance")).kind, "waiting");
     assert.deepEqual(effects, []);
-    assert.equal((await readPrior()).candidateRetired, undefined);
+    assert.equal((await readPrior()).receipt, null);
     finished = true;
-    await gate.evaluate(subject, "advance");
+    const settling = connect(enrollment, previousPlan, "settle-old");
+    assert.equal((await settling.settleCandidate(subject)).kind, "passed");
+    assert.deepEqual(
+      await settling.candidateOwner(subject.baseRef),
+      portOk(null),
+    );
+    await connect(nextEnrollment, next, "replacement").evaluate(
+      subject,
+      "advance",
+    );
     assert.deepEqual(effects, [
       "settle previous comment",
       "stage replacement",
@@ -434,7 +445,7 @@ Deno.test("a finished candidate is settled and retired before the same pull requ
       subject.baseRef,
     );
     assert.ok(
-      current.ok && current.value.value?.request.key === next.request.key,
+      current.ok && current.value.value?.request.key === replacement.key,
     );
     assert.equal(current.value.value.sends[0]?.runId, 32);
   } finally {

@@ -67,7 +67,11 @@ import type {
 import { capChars } from "./ci-evidence-sanitize.ts";
 import { MAX_CORRECTION_FINDING_CHARS } from "./review-feedback.ts";
 import { reviewAuthorizesMerge } from "./review-gate.ts";
-import { privateGateQueueAhead } from "./private-gate-delivery-queue.ts";
+import {
+  privateGateCandidateAhead,
+  type PrivateGateCandidateEligibility,
+  privateGateQueueAhead,
+} from "./private-gate-delivery-queue.ts";
 import {
   evaluatePrivateGate,
   privateGateAllowsNativeAttribution,
@@ -383,14 +387,14 @@ function targetJobEvidenceUnavailable(
 }
 
 /** A request can be elected only after its exact live subject and gate are readable. */
-async function privateGateCandidateReady(
+async function privateGateCandidateEligibility(
   gate: PrivateGateDeliveryPortV1,
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   peer: WorkRecordV1,
-): Promise<boolean> {
+): Promise<PrivateGateCandidateEligibility | null> {
   const review = await currentMergeReviewReceipt(context.snapshot, peer);
-  if (review === null) return false;
+  if (review === null) return null;
   const live = await readPrivateGateSubject(deps, peer);
   if (
     live.kind !== "current" ||
@@ -400,11 +404,11 @@ async function privateGateCandidateReady(
       deps.github.reviewerIdentity,
       live.task,
     )
-  ) return false;
+  ) return null;
   if (
     await checkExistingPrCustody(deps, context, peer, "merge") !== null ||
     await headCiChange(deps, peer) !== "none"
-  ) return false;
+  ) return null;
   const checks = await deps.github.readChecks(live.subject.head, undefined, {
     includeAllRuns: true,
   });
@@ -413,7 +417,7 @@ async function privateGateCandidateReady(
     targetJobEvidenceUnavailable(checks.value.checks) ||
     privateGateTargetCheckState(peer.repository, checks.value.checks).kind ===
       "failed"
-  ) return false;
+  ) return null;
   const decision = await evaluatePrivateGate(
     gate,
     live.subject,
@@ -421,55 +425,17 @@ async function privateGateCandidateReady(
     peer.repository,
   );
   if (decision.kind === "passed") {
-    return verifiedPrivateGatePeer(gate, deps, context, peer);
+    return await verifiedPrivateGatePeer(gate, deps, context, peer)
+      ? "delivery"
+      : null;
   }
   return decision.kind === "waiting" &&
-    decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT;
+      decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT
+    ? "request"
+    : null;
 }
 
-/** Corroborate a superseded binding when its work record still names it. */
-async function privateGateCandidateMoved(
-  deps: RepairCycleDepsV1,
-  owner: PrivateGateSubjectV1,
-): Promise<boolean> {
-  const read = await deps.github.readPullRequest(owner.pullNumber);
-  const pull = read.ok ? read.value : null;
-  if (
-    pull === null || pull.number !== owner.pullNumber ||
-    pull.headRef !== owner.headRef ||
-    (deps.github.publicationIdentity !== undefined &&
-      pull.author !== deps.github.publicationIdentity)
-  ) return false;
-  if (pull.state !== "open" && pull.head === owner.head) return true;
-  const published = await deps.github.readRef(`refs/heads/${owner.headRef}`);
-  if (!published.ok || published.value?.sha !== pull.head) return false;
-  if (
-    pull.state !== "open" || pull.head !== owner.head ||
-    pull.baseRef !== owner.baseRef
-  ) {
-    return true;
-  }
-  // Admission can hide an opted-out issue. Use the authenticated raw read
-  // when available so an absent or unreadable observation stays unresolved.
-  const issueRead =
-    await (deps.github.readUnfilteredIssue?.(owner.issueNumber) ??
-      deps.github.readIssue(owner.issueNumber));
-  const issue = issueRead.ok ? issueRead.value : null;
-  if (issue === null || issue.number !== owner.issueNumber) return false;
-  if (issue.state === "closed" || !isLocalRepairIssue(issue)) return true;
-  const text = {
-    issueNumber: issue.number,
-    title: issue.title,
-    body: issue.body,
-  };
-  const task = await checkReviewTaskStatement({
-    ...text,
-    digest: await reviewTaskStatementDigest(text),
-  });
-  return task.ok && task.statement.digest !== owner.taskDigest;
-}
-
-/** A durable incumbent retains its slot through a green result until it lands. */
+/** An issued request holds the base until the journal records its outcome. */
 async function candidateGateHold(
   gate: PrivateGateDeliveryPortV1,
   deps: RepairCycleDepsV1,
@@ -482,40 +448,22 @@ async function candidateGateHold(
   if (!observed?.ok) return "candidate request ownership is unavailable";
   const owner = observed.value;
   if (owner !== null) {
-    if (canonicalStringify(owner) === canonicalStringify(subject)) return null;
-    const prior = context.snapshot.work.find((row) =>
-      row.id === owner.workId &&
-      sameRepositoryIdentity(row.repository, record.repository)
-    );
-    const retired = owner.base !== subject.base ||
-      owner.workId === subject.workId ||
-      (prior !== undefined &&
-        (prior.nextStep === "done" || prior.nextStep === "blocked" ||
-          prior.ownerLanding !== undefined ||
-          prior.target.pr !== owner.pullNumber ||
-          prior.target.head !== owner.head ||
-          prior.target.branch !== owner.headRef ||
-          prior.target.base !== owner.base));
-    if (
-      !retired &&
-      !await privateGateCandidateMoved(deps, owner).catch(() => false)
-    ) {
-      return "another private candidate still owns this base";
-    }
-    if (deps.clock.now() >= context.bounds.runDeadline) {
-      return "candidate request ownership is unavailable";
-    }
-    const settled = await gate.retireCandidate?.(owner).catch(() => null);
-    if (!settled?.ok) return "the previous private candidate has not settled";
+    return canonicalStringify(owner) === canonicalStringify(subject)
+      ? null
+      : "another private candidate still owns this base";
   }
-  const ahead = await privateGateQueueAhead(
+  const ahead = await privateGateCandidateAhead(
     context.snapshot,
     record,
     subject.base,
     () => deps.clock.now() >= context.bounds.runDeadline,
-    (peer) => privateGateCandidateReady(gate, deps, context, peer),
+    (peer) => privateGateCandidateEligibility(gate, deps, context, peer),
   );
-  return ahead === null ? null : `candidate request for ${ahead.id} goes first`;
+  if (ahead === null) return null;
+  const operation = ahead.kind === "delivery"
+    ? "delivery"
+    : "candidate request";
+  return `${operation} for ${ahead.peer.id} goes first`;
 }
 
 /** Staging/dispatch is considered only after the runtime has accepted the current review. */

@@ -555,7 +555,6 @@ function observedCandidateLane() {
     subject: PrivateGateSubjectV1;
     settlesAt: number;
     landed: boolean;
-    retired?: true;
   }[] = [];
   let maxInFlight = 0;
   const same = (left: PrivateGateSubjectV1, right: PrivateGateSubjectV1) =>
@@ -583,27 +582,16 @@ function observedCandidateLane() {
           });
           maxInFlight = Math.max(
             maxInFlight,
-            requests.filter((row) => !row.landed && row.retired !== true)
+            requests.filter((row) => clock.now() < row.settlesAt)
               .length,
           );
           return { kind: "waiting", reason: "fixture run in progress" };
         },
         candidateOwner(baseRef) {
           const owner = requests.find((row) =>
-            row.subject.baseRef === baseRef && !row.landed &&
-            row.retired !== true
+            row.subject.baseRef === baseRef && clock.now() < row.settlesAt
           );
           return Promise.resolve(portOk(owner?.subject ?? null));
-        },
-        retireCandidate(subject) {
-          const prior = requests.find((row) => same(row.subject, subject));
-          if (!prior || clock.now() < prior.settlesAt) {
-            return Promise.resolve(
-              portError("unavailable", "fixture run has not settled"),
-            );
-          }
-          prior.retired = true;
-          return Promise.resolve(portOk(undefined));
         },
         recordLanding(landing, observation) {
           const landed = requests.find((row) =>
@@ -715,7 +703,7 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
       );
       const lowPull = rig.github.pulls.get(pullNumber(LOW))!;
       const original = lane.requests[0]!.subject;
-      let unfilteredUnavailable = change === "unreadable opt-out";
+      const unfilteredUnavailable = change === "unreadable opt-out";
       if (change === "closed pull") {
         const read = rig.github.readPullRequest.bind(rig.github);
         rig.github.readPullRequest = async (number) => {
@@ -784,7 +772,6 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
 
       // A stale subject can release its slot only once the prior paid run settles.
       await rig.drive(1, { launcher: true });
-      assert.equal(lane.requests[0]!.retired, undefined);
       assert.equal(lane.requests.length, 1);
       rig.clock.advance(21 * MINUTE);
       if (change === "unreadable branch") {
@@ -795,16 +782,6 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
               portError("unavailable", "fixture branch unavailable"),
             )
             : read(ref);
-        await rig.drive(2, { launcher: true });
-        assert.equal(lane.requests[0]!.retired, undefined);
-        assert.equal(lane.requests.length, 1);
-        rig.github.readRef = read;
-      }
-      if (change === "unreadable opt-out") {
-        await rig.drive(2, { launcher: true });
-        assert.equal(lane.requests[0]!.retired, undefined);
-        assert.equal(lane.requests.length, 1);
-        unfilteredUnavailable = false;
       }
       for (
         let cycle = 0;
@@ -827,7 +804,6 @@ Deno.test("a settled stale candidate releases its private gate lane without cred
         ).length,
         1,
       );
-      assert.equal(lane.requests[0]!.retired, true);
       assert.equal(lane.requests[0]!.landed, false);
       assert.equal(lane.requests[1]!.landed, true);
       assert.equal(lane.maxInFlight(), 1);

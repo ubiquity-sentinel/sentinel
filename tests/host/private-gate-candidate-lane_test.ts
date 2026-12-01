@@ -133,12 +133,19 @@ async function exerciseCandidateLane(
         enrollment.target.id,
         request.binding.baseRef,
       );
-      assert(held.ok && held.value.value?.request.key === request.key);
+      assert(held.ok);
+      assert.equal(
+        held.value.value?.request.key ?? null,
+        mode === "dispatch" ? request.key : null,
+      );
       linked = false;
     };
     const staged = new Set<string>();
     const runs = new Map<string, PrivateGateRunV1>();
     const posts: PrivateGateRequestV1<PrivateGateExecutionBindingV1>[] = [];
+    const firstStage = Promise.withResolvers<void>();
+    const bothStaged = Promise.withResolvers<void>();
+    const stageOwners: (string | null)[] = [];
     const concluded = new Set<number>();
     const failed = new Set<number>();
     const git: PrivateGateGitV1 = {
@@ -174,6 +181,22 @@ async function exerciseCandidateLane(
         if (mode === "stage") await unlinkOwner(plan.request);
         const ready = await guard();
         if (ready.ok) staged.add(plan.request.ref);
+        const binding = plan.request.binding;
+        if (
+          mode === "compete" && posts.length === 0 && binding.kind !== "base"
+        ) {
+          const owner = await store().readCandidate(
+            binding.target.id,
+            binding.baseRef,
+          );
+          assert(owner.ok);
+          stageOwners.push(owner.value.value?.request.key ?? null);
+          firstStage.resolve();
+          if (owner.value.value === null) {
+            if (stageOwners.length === 2) bothStaged.resolve();
+            await bothStaged.promise;
+          }
+        }
         return ready;
       },
     };
@@ -280,7 +303,7 @@ async function exerciseCandidateLane(
       }
       const saved = await store().read(plan.value.request.key);
       assert(saved.ok);
-      if (mode === "claim" || mode === "readiness") {
+      if (mode === "readiness") {
         assert.equal(saved.value.value, null);
       } else {
         assert.deepEqual(saved.value.value?.abandoned, { passId: "refused" });
@@ -330,7 +353,7 @@ async function exerciseCandidateLane(
       );
       assert.deepEqual(
         await control.candidateOwner(owner.baseRef),
-        portOk(owner),
+        portOk(null),
       );
       const saved = await store().read(accepted.receipt.request.key);
       assert(saved.ok && saved.value.value?.commentId === 91);
@@ -373,56 +396,30 @@ async function exerciseCandidateLane(
       return;
     }
 
-    const legacy = subject(3);
-    const legacyPlan = await git.prepare(enrollment, legacy, 1);
-    assert(legacyPlan.ok);
-    assert.deepEqual(
-      await store().write(null, {
-        version: 1,
-        request: legacyPlan.value.request,
-        requestedAt: 1,
-        canonical: null,
-        sends: [],
-        duplicates: [],
-        receipt: null,
-        commentId: null,
-      }),
-      portOk("applied"),
-    );
-    await pass("contender-with-pre-index-owner").evaluate(
-      subject(1),
-      "advance",
-    );
-    assert.equal(posts.length, 0);
-    assert.deepEqual(
-      await pass("pre-index-owner").candidateOwner?.(legacy.baseRef),
-      portOk(legacy),
-    );
-    assert.deepEqual(
-      await pass("retire-pre-index-owner").retireCandidate?.(legacy),
-      portOk(undefined),
-    );
-
-    await Promise.all([
-      pass("writer-1").evaluate(subject(1), "advance"),
-      pass("writer-2").evaluate(subject(2), "advance"),
-    ]);
+    const firstWrite = pass("writer-1").evaluate(subject(1), "advance");
+    await firstStage.promise;
+    const secondWrite = pass("writer-2").evaluate(subject(2), "advance");
+    await Promise.all([firstWrite, secondWrite]);
+    assert.deepEqual(stageOwners, [null, null]);
     assert.equal(posts.length, 1);
     const first = posts[0].binding;
     assert(first.kind !== "base");
     const owner = subject(first.issueNumber);
     const next = subject(first.issueNumber === 1 ? 2 : 1);
+    const contender = await git.prepare(enrollment, next, 1);
+    assert(contender.ok);
+    const lost = await store().read(contender.value.request.key);
+    assert(lost.ok && lost.value.value);
+    assert.deepEqual(lost.value.value.sends, []);
+    assert.deepEqual(lost.value.value.abandoned, {
+      passId: `writer-${next.issueNumber}`,
+    });
     await pass("new-contender").evaluate(next, "advance");
     assert.equal(posts.length, 1);
     assert.deepEqual(
       await pass("read-owner").candidateOwner?.(owner.baseRef),
       portOk(owner),
     );
-    assert.equal(
-      (await pass("park-in-flight").retireCandidate?.(owner))?.ok,
-      false,
-    );
-
     await pass("independent-base").evaluateBase(next, "advance");
     assert.equal(posts.length, 2);
     assert.equal(posts[1].binding.kind, "base");
@@ -430,9 +427,11 @@ async function exerciseCandidateLane(
     const firstRun = runs.get(posts[0].ref);
     assert(firstRun);
     concluded.add(firstRun.id);
+    const settled = pass("settle-first");
+    assert.equal((await settled.settleCandidate(owner)).kind, "passed");
     assert.deepEqual(
-      await pass("park-after-completion").retireCandidate?.(owner),
-      portOk(undefined),
+      await settled.candidateOwner(owner.baseRef),
+      portOk(null),
     );
     await pass("released-contender").evaluate(next, "advance");
     assert.equal(posts.length, 3);
@@ -447,7 +446,7 @@ async function exerciseCandidateLane(
   }
 }
 
-Deno.test("private gate concurrent controllers keep one candidate request per target base", () =>
+Deno.test("private gate claims its lane only at the first send and abandons the concurrent contender", () =>
   exerciseCandidateLane("compete"));
 Deno.test("private gate drain settles passed and failed receipts and frees the landed lane", () =>
   exerciseCandidateLane("drain"));

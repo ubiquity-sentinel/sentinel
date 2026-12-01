@@ -97,10 +97,6 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     return this.candidates.owner(baseRef);
   }
 
-  retireCandidate(subject: PrivateGateSubjectV1) {
-    return this.candidates.retire(subject);
-  }
-
   async evaluate(
     subject: PrivateGateSubjectV1,
     mode: Mode,
@@ -482,7 +478,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       }
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
-      const started = await this.save(null, initial, true);
+      const started = await this.save(null, initial);
       return started.ok
         ? await this.send(subject, started.value, plan, closed)
         : waiting(started.error.detail);
@@ -526,7 +522,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       canonical,
       receipt,
       ...(unproven === undefined ? {} : { unproven }),
-    }, true);
+    });
     if (!adopted.ok) return waiting(adopted.error.detail);
     if (result.kind === "unproven") {
       return privateGateUnprovenDecision(result.reason, closed.length + 1);
@@ -565,10 +561,17 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     reason: string,
   ): Promise<GateDecision> {
     if (saved.value.sends.length > 0) return waiting(reason);
-    const closed = await this.save(saved.revision, {
+    const terminal = {
       ...saved.value,
       abandoned: { passId: this.deps.pass.id },
-    });
+    };
+    let closed = await this.save(saved.revision, terminal);
+    if (!closed.ok && closed.error.kind === "conflict") {
+      const current = await this.deps.store.read(saved.value.request.key);
+      if (current.ok && current.value.revision === saved.revision) {
+        closed = await this.save(saved.revision, terminal);
+      }
+    }
     return waiting(closed.ok ? reason : closed.error.detail);
   }
 
@@ -593,9 +596,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       const current = await validate(subject);
       if (!current.ok) return current;
       const ownership = await this.candidates.beforeStage(value.request);
-      return ownership.ok
-        ? git.stage(enrollment, plan, () => validate(subject))
-        : ownership;
+      if (!ownership.ok) return ownership;
+      const result = await git.stage(enrollment, plan, () => validate(subject));
+      return result.ok ? await validate(subject) : result;
     })().catch(() =>
       portError("unavailable", "private gate staging unavailable")
     );
@@ -606,11 +609,10 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return refused("private gate clock precedes this request");
     }
     const intent = { passId: pass.id, at, runId: null };
-    const { candidateRetired: _retired, ...active } = value;
     const admitted = await this.save(revision, {
-      ...active,
+      ...value,
       sends: [...value.sends, intent],
-    }, true);
+    });
     if (!admitted.ok) return refused(admitted.error.detail);
     const discovered: { runs?: ObservedRuns; unreadable?: true } = {};
     const ownsIntent = async () => {
@@ -778,6 +780,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const matchesRun = sameGateValue(canonical, value.canonical);
     const knownReceipt = matchesRun ? value.receipt : null;
     const result = proved ?? await remote.verify(value.request, canonical);
+    if (result.kind === "waiting" && value.receipt !== null) return result;
     if (result.kind === "passed") {
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
@@ -869,21 +872,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
   private async save(
     expectedRevision: GitSha | null,
     value: GateState,
-    claimCandidate = false,
   ): Promise<PortResultV1<SavedRequest>> {
     const { store } = this.deps;
-    if (claimCandidate && expectedRevision === null) {
-      const prior = await this.candidates.retireSuperseded(
-        value.request,
-        this.observe.bind(this),
-      );
-      if (!prior.ok) return prior;
-      if (value.request.binding.kind !== "base") {
-        const live = await this.deps.validate(value.request.binding);
-        if (!live.ok) return live;
-      }
-    }
-    const written = await store.write(expectedRevision, value, claimCandidate);
+    const written = await store.write(expectedRevision, value);
     if (!written.ok) return written;
     if (written.value !== "applied") {
       return portError(

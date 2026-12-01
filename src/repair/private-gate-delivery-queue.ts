@@ -77,3 +77,31 @@ export async function privateGateQueueAhead(
   }
   return null;
 }
+
+export type PrivateGateCandidateEligibility = "delivery" | "request";
+
+/** Land a verified peer before spending on another candidate on the same tip. */
+export async function privateGateCandidateAhead(
+  snapshot: RepairStateSnapshotV1,
+  record: WorkRecordV1,
+  tip: GitSha,
+  deadlineReached: () => boolean,
+  eligibility: (
+    peer: WorkRecordV1,
+  ) => Promise<PrivateGateCandidateEligibility | null>,
+): Promise<
+  { peer: WorkRecordV1; kind: PrivateGateCandidateEligibility } | null
+> {
+  const peers = privateGateQueuePeers(snapshot, record, tip)
+    .sort(compareQueuePriority);
+  let request: WorkRecordV1 | null = null;
+  for (const peer of peers) {
+    if (deadlineReached()) break;
+    const kind = await eligibility(peer).catch(() => null);
+    if (kind === "delivery") return { peer, kind };
+    if (kind === "request" && compareQueuePriority(peer, record) < 0) {
+      request ??= peer;
+    }
+  }
+  return request === null ? null : { peer: request, kind: "request" };
+}
