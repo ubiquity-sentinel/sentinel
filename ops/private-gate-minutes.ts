@@ -85,8 +85,7 @@ function privateGateJobMinutes(
     return { minutes: 0, complete: false };
   }
   if (
-    job.conclusion === "skipped" || job.runner_id === null ||
-    job.runner_id === 0
+    job.conclusion === "skipped" || (job.runner_id ?? 0) === 0
   ) {
     const executionClaimed = Array.isArray(job.steps) &&
       job.steps.some((raw) => {
