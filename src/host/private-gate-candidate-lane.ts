@@ -63,7 +63,9 @@ export function createPrivateGateCandidateLane(
     if (value.candidateRetired === true) return portOk(undefined);
     const written = await store.write(revision, {
       ...value,
-      candidateRetired: true,
+      ...(value.sends.length === 0 && value.adopted !== true
+        ? { abandoned: { passId: pass.id } }
+        : { candidateRetired: true }),
     });
     if (!written.ok) return written;
     return written.value === "applied" ? portOk(undefined) : portError(
@@ -122,6 +124,9 @@ export function createPrivateGateCandidateLane(
           "invalid",
           "private gate candidate revision is unavailable",
         );
+      }
+      if (value.sends.length === 0 && value.adopted !== true) {
+        return retireRow(revision, value);
       }
       const runs = await readPrivateGateRuns(remote, value);
       if (!runs.ok) return runs;
@@ -196,12 +201,7 @@ export function createPrivateGateCandidateLane(
           "private gate candidate revision is unavailable",
         );
       }
-      // A confirmed pre-POST refusal can release an exact unsent owner
-      // from its journal. Older issued or ambiguous sends still need proof.
-      if (
-        rejectedRequestKey !== undefined && value.sends.length === 0 &&
-        value.canonical === null
-      ) {
+      if (value.sends.length === 0 && value.adopted !== true) {
         return retireRow(revision, value);
       }
       const runs = await readPrivateGateRuns(remote, value);

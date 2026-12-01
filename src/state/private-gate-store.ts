@@ -857,6 +857,9 @@ async function isStoredState(
   if (
     row?.version !== 1 || !await isGateRequest(row.request, key) ||
     !isGateTime(row.requestedAt) || !Array.isArray(row.sends) ||
+    (row.abandoned !== undefined &&
+      (!nonempty(record(row.abandoned)?.passId) || row.sends.length !== 0 ||
+        row.canonical !== null || row.unproven !== undefined)) ||
     (row.candidateRetired !== undefined && row.candidateRetired !== true) ||
     (row.adopted !== undefined &&
       (row.adopted !== true || row.sends.length > 0)) ||
@@ -874,7 +877,6 @@ async function isStoredState(
       : row.attributionWorkId !== undefined
   ) return false;
   let previous = row.requestedAt;
-  let acknowledged = false;
   const passIds = new Set<string>();
   if (row.lastUnsent !== undefined) {
     const refused = record(row.lastUnsent);
@@ -892,7 +894,6 @@ async function isStoredState(
       (send.runId !== null && !isGateNumber(send.runId))
     ) return false;
     previous = send.at;
-    acknowledged ||= send.runId !== null;
     passIds.add(send.passId);
   }
   const canonical = row.canonical;
@@ -909,7 +910,7 @@ async function isStoredState(
         (settled?.reason === "dispatch_unobservable" &&
           isGateTime(settled.at) && settled.at >= previous &&
           row.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION &&
-          !acknowledged));
+          row.sends.every((send) => send.runId === null)));
   }
   if (row.unproven !== undefined) {
     const settled = record(row.unproven);
@@ -942,6 +943,7 @@ function allowsTransition(
   before: GateState | null,
   after: GateState,
 ): boolean {
+  if (before?.abandoned !== undefined) return sameGateValue(before, after);
   if (before === null) {
     return after.lastUnsent === undefined && after.sends.length === 0 &&
       (after.adopted === true

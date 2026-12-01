@@ -261,6 +261,8 @@ export interface PrivateGateStateV1<
   adopted?: true;
   /** A completed generation that supplied neither a pass nor an executed failure. */
   unproven?: { at: number; reason: PrivateGateUnprovenReasonV1 };
+  /** This generation issued no dispatch and cannot be retried. */
+  abandoned?: { passId: string };
 }
 
 /** One comment across all tested bases and run attempts of a published head. */

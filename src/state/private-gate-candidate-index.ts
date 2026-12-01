@@ -31,7 +31,8 @@ export function candidateAddress(
 
 export function candidateInFlight(state: GateState): boolean {
   return state.candidateRetired !== true && state.landing === undefined &&
-    state.unproven === undefined && state.receipt?.outcome !== "failed";
+    state.abandoned === undefined && state.unproven === undefined &&
+    state.receipt?.outcome !== "failed";
 }
 
 export async function findPriorPrivateGateCandidate(

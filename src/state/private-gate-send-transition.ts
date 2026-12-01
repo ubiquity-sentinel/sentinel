@@ -18,10 +18,12 @@ export function withoutUnsentPrivateGateSend(
   if (tail?.runId !== null || tail.passId !== passId || tail.at !== at) {
     return null;
   }
+  const sends = state.sends.slice(0, -1);
   return {
     ...state,
-    sends: state.sends.slice(0, -1),
+    sends,
     lastUnsent: { passId, at },
+    ...(sends.length === 0 ? { abandoned: { passId } } : {}),
   };
 }
 

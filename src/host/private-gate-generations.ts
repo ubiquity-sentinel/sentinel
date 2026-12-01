@@ -12,13 +12,40 @@ import type {
   PrivateGateRunV1,
   PrivateGateStateV1,
   PrivateGateStoreV1,
+  PrivateGateUnprovenReasonV1,
   PrivateGateVerificationV1,
 } from "../contracts/private-gate.ts";
+import { REPEAT_FAILURE_PARK_THRESHOLD } from "../repair/attempt-policy.ts";
+import { REVIEW_BOUND_MS } from "../repair/loop-bounds.ts";
 import {
   isGateNumber,
   isGateRun,
   sameGateValue,
 } from "../state/private-gate-store.ts";
+
+export function privateGateDispatchSettling(
+  state: PrivateGateStateV1<PrivateGateExecutionBindingV1>,
+  pass: { id: string; startedAt: number },
+): boolean {
+  const last = state.sends.at(-1);
+  return state.lastUnsent?.passId === pass.id ||
+    state.sends.some((send) =>
+      send.passId === pass.id || send.runId !== null
+    ) ||
+    (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS);
+}
+
+export function privateGateUnprovenDecision(
+  reason: PrivateGateUnprovenReasonV1,
+  failures: number,
+): { kind: "parked" | "waiting"; reason: string } {
+  return {
+    kind: failures >= REPEAT_FAILURE_PARK_THRESHOLD ? "parked" : "waiting",
+    reason: reason === "dispatch_unobservable"
+      ? "private gate dispatch was not observable"
+      : `private gate finished without a verdict: ${reason}`,
+  };
+}
 
 export interface ObservedRuns {
   canonical: PrivateGateRunV1 | null;
@@ -150,6 +177,7 @@ export async function readEarlierGateVerdict(
         "private gate earlier generation is unavailable",
       );
     }
+    if (state.abandoned !== undefined) continue;
     const runs = await readPrivateGateRuns(remote, state);
     if (!runs.ok) return runs;
     const run = runs.value.canonical;

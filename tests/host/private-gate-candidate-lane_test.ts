@@ -283,7 +283,8 @@ async function exerciseCandidateLane(
       if (mode === "claim" || mode === "readiness") {
         assert.equal(saved.value.value, null);
       } else {
-        assert(saved.value.value?.candidateRetired);
+        assert.deepEqual(saved.value.value?.abandoned, { passId: "refused" });
+        assert(saved.value.value);
         assert.deepEqual(saved.value.value.sends, []);
       }
       assert.deepEqual(
