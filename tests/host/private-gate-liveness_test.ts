@@ -1,0 +1,650 @@
+import assert from "node:assert/strict";
+import { asCommandId } from "../../src/contracts/brands.ts";
+import {
+  type PrivateGateExecutionBindingV1,
+  privateGateRequestForGeneration,
+  type PrivateGateRunV1,
+  type PrivateGateStateV1,
+  type PrivateGateSubjectV1,
+} from "../../src/contracts/private-gate.ts";
+import { portOk } from "../../src/contracts/ports.ts";
+import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
+import { ownerLandingTouch } from "../../src/repair/owner-landing.ts";
+import {
+  gateLivenessFixture,
+  type RunPhase,
+  type SavedState,
+  TARGET,
+} from "../fixtures/private-gate-liveness.ts";
+import { withHostedGateTransportFixture } from "../fixtures/private-gate-liveness-transport.ts";
+import {
+  check,
+  ciFirstRig,
+  modelCharges,
+  SHA4,
+  taskRecord,
+} from "../repair/ci-first-rig.ts";
+import { makeRig, seededSnapshot } from "../repair/loop-rig.ts";
+import { SHA1, SHA3 } from "../state/helpers.ts";
+
+type Row = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
+type Disposition = "passed" | "failed" | "unproven" | "abandoned";
+type Gate = ReturnType<typeof gateLivenessFixture>;
+type Binding = "current" | "moved" | "former workflow";
+
+function assertDisposition(row: Row, expected: Disposition) {
+  const outcomes: Disposition[] = [];
+  if (row.receipt) outcomes.push(row.receipt.outcome);
+  if (row.unproven) outcomes.push("unproven");
+  if ("abandoned" in row && row.abandoned !== undefined) {
+    outcomes.push("abandoned");
+  }
+  assert.deepEqual(outcomes, [expected], row.request.ref);
+}
+
+async function liveRepair(name: string, nativeRed = false) {
+  const result = await ciFirstRig(name, {
+    reviewed: true,
+    reviewRounds: 1,
+    nextStep: "delivery",
+    checks: {
+      [SHA1]: [check("validate", SHA1, "success")],
+      [SHA3]: [check("validate", SHA3, nativeRed ? "failure" : "success")],
+    },
+  });
+  const { rig, record } = result;
+  for (const [number, pull] of rig.github.candidatePullRequests) {
+    rig.github.candidatePullRequests.set(number, {
+      ...pull,
+      author: rig.github.reviewerIdentity,
+    });
+  }
+  Object.assign(rig.github, {
+    publicationIdentity: rig.github.reviewerIdentity,
+  });
+  const digest = (await rig.snapshot()).reviews[0]?.taskAcceptance?.taskDigest;
+  assert(digest && record.related.issueNumber !== null);
+  assert(record.target.pr !== null && record.target.branch !== null);
+  const subject: PrivateGateSubjectV1 = {
+    workId: record.id,
+    issueNumber: record.related.issueNumber,
+    pullNumber: record.target.pr,
+    base: SHA1,
+    baseRef: "development",
+    head: SHA3,
+    headRef: record.target.branch,
+    taskDigest: digest,
+  };
+  return { ...result, subject };
+}
+
+async function withLive(
+  name: string,
+  nativeRed: boolean,
+  run: (fixture: Awaited<ReturnType<typeof liveRepair>>) => Promise<void>,
+) {
+  const live = await liveRepair(name, nativeRed);
+  try {
+    await run(live);
+  } finally {
+    await live.rig.ctx.cleanup();
+  }
+}
+
+const modes: Array<{
+  state: SavedState;
+  phase?: RunPhase;
+  finished?: RunPhase;
+  outcome: Disposition;
+}> = [
+  { state: "unsent", outcome: "abandoned" },
+  { state: "one issued", outcome: "unproven" },
+  { state: "two issued", outcome: "unproven" },
+  {
+    state: "acknowledged",
+    phase: "queued",
+    finished: "success",
+    outcome: "passed",
+  },
+  {
+    state: "acknowledged",
+    phase: "in_progress",
+    finished: "failure",
+    outcome: "failed",
+  },
+  { state: "acknowledged", phase: "success", outcome: "passed" },
+  { state: "acknowledged", phase: "failure", outcome: "failed" },
+  { state: "acknowledged", phase: "cancelled", outcome: "unproven" },
+  {
+    state: "listed",
+    phase: "in_progress",
+    finished: "success",
+    outcome: "passed",
+  },
+  { state: "listed", phase: "cancelled", outcome: "unproven" },
+  { state: "earlier unproven", outcome: "abandoned" },
+];
+
+type Mode = typeof modes[number];
+type RequestKind = "candidate" | "base";
+
+function modeName(mode: Mode): string {
+  return mode.phase === undefined ? mode.state : `${mode.state} ${mode.phase}`;
+}
+
+async function pendingKeys(gate: Gate) {
+  const pending = await gate.store.listPending(TARGET.id);
+  assert(pending.ok);
+  return pending.value.keys;
+}
+
+async function finishRestricted(
+  gate: Gate,
+  advanceInterval: () => void,
+  routed: () => boolean = () => true,
+) {
+  for (const _pass of [1, 2]) {
+    if ((await pendingKeys(gate)).length === 0 && routed()) return;
+    advanceInterval();
+    await gate.entry();
+  }
+  assert.deepEqual(await pendingKeys(gate), []);
+}
+
+async function assertFreeLane(gate: Gate, baseRef: string) {
+  assert.deepEqual(
+    await gate.store.readCandidate(TARGET.id, baseRef),
+    portOk({ value: null, revision: null }),
+  );
+}
+
+async function assertWatching(
+  gate: Gate,
+  request: Row["request"],
+  run: PrivateGateRunV1,
+  phase: RunPhase,
+) {
+  const { value } = await gate.read(request);
+  assert(value);
+  assert.equal(value.receipt, null);
+  assert.equal(value.unproven, undefined);
+  assert.equal(value.abandoned, undefined);
+  assert.deepEqual(value.canonical, {
+    id: run.id,
+    attempt: run.attempt,
+    runNumber: run.runNumber,
+  });
+  assert(
+    gate.runObservations.some((reported) =>
+      reported.id === run.id && reported.attempt === run.attempt &&
+      reported.phase === phase
+    ),
+    `GitHub did not report ${phase} for ${request.ref}`,
+  );
+  const owner = await gate.store.readCandidate(
+    TARGET.id,
+    request.binding.baseRef,
+  );
+  assert(owner.ok);
+  assert.equal(
+    owner.value.value?.request.key ?? null,
+    request.binding.kind === "base" ? null : request.key,
+  );
+}
+
+async function assertHistory(
+  gate: Gate,
+  { request, earlier }: { request: Row["request"]; earlier?: Row["request"] },
+  mode: Mode,
+) {
+  const { value } = await gate.read(request);
+  assert(value);
+  assertDisposition(value, mode.outcome);
+  const sends = mode.state === "unsent" || mode.state === "earlier unproven"
+    ? 0
+    : mode.state === "two issued"
+    ? 2
+    : 1;
+  assert.equal(value.sends.length, sends, request.ref);
+  if (mode.state === "one issued" || mode.state === "two issued") {
+    assert.equal(value.unproven?.reason, "dispatch_unobservable");
+  }
+  if (mode.phase === "cancelled") {
+    assert.equal(value.unproven?.reason, "run_cancelled");
+  }
+  if (earlier) {
+    assert.notEqual(earlier.ref, request.ref);
+    const { value: prior } = await gate.read(earlier);
+    assert(prior);
+    assertDisposition(prior, "unproven");
+    assert.equal(prior.sends.length, 2);
+  }
+}
+
+const storedSubject: PrivateGateSubjectV1 = {
+  workId: "issue-fixture",
+  pullNumber: 17,
+  issueNumber: 17,
+  taskDigest: "ab".repeat(32),
+  base: SHA1,
+  baseRef: "development",
+  head: SHA3,
+  headRef: "candidate",
+};
+
+async function drainStoredRows(binding: Binding) {
+  // All rows in this cohort share one actual target pass and state remote.
+  // Different base branches keep their candidate lanes independent.
+  const rig = await makeRig("gate-journal-drain", { summaries: false });
+  try {
+    assert((await rig.store.writeRepair(seededSnapshot([]), null)).ok);
+    const gate = gateLivenessFixture(rig, {
+      admission: "drain",
+      changedWorkflow: binding === "former workflow",
+      ...(binding === "moved"
+        ? { live: { ...storedSubject, base: SHA4 } }
+        : {}),
+    });
+    const pending = [];
+    for (const kind of ["candidate", "base"] as const) {
+      for (const [index, mode] of modes.entries()) {
+        const subject = {
+          ...storedSubject,
+          workId: storedSubject.workId + "-" + index,
+          baseRef: "topic/" + kind + "-" + index,
+        };
+        const seeded = await gate.seed(subject, kind, mode.state, mode.phase);
+        pending.push({ mode, subject, ...seeded });
+      }
+    }
+    await gate.entry();
+    for (const { mode, request, run } of pending) {
+      if (mode.finished && run) {
+        await assertWatching(gate, request, run, mode.phase!);
+        run.phase = mode.finished;
+        if (mode.state === "listed") run.hideFromListing = true;
+      }
+    }
+    await finishRestricted(gate, () => rig.clock.advance(REVIEW_BOUND_MS));
+    assert.deepEqual(gate.posts, []);
+    for (const { mode, subject, request, earlier } of pending) {
+      await assertHistory(gate, { request, earlier }, mode);
+      await assertFreeLane(gate, subject.baseRef);
+    }
+  } finally {
+    await rig.ctx.cleanup();
+  }
+}
+
+async function nativeRedStored(
+  mode: Mode,
+  binding: Binding = "current",
+  kind: RequestKind = "candidate",
+) {
+  await withLive("gate-native-red-state", true, async ({ rig, subject }) => {
+    const gate = gateLivenessFixture(rig, {
+      live: subject,
+      changedWorkflow: binding === "former workflow",
+    });
+    const source = binding === "moved" ? { ...subject, base: SHA4 } : subject;
+    if (kind === "base") {
+      await gate.seed(subject, "candidate", "acknowledged", "failure");
+    }
+    const seeded = await gate.seed(source, kind, mode.state, mode.phase);
+    const beforeCharges = modelCharges(await rig.snapshot()).length;
+    await gate.entry();
+    const { request, run } = seeded;
+    if (mode.finished && run) {
+      await assertWatching(gate, request, run, mode.phase!);
+      if (binding === "current") assert.equal(rig.model.requests.length, 0);
+      run.phase = mode.finished;
+      if (mode.state === "listed") run.hideFromListing = true;
+    }
+    const ordinary = kind === "candidate" &&
+      (binding !== "current" || mode.outcome !== "failed");
+    const attributed = kind === "base" && mode.outcome === "passed";
+    await finishRestricted(
+      gate,
+      () => rig.clock.advance(REVIEW_BOUND_MS),
+      () => !(ordinary || attributed) || rig.model.requests.length > 0,
+    );
+    await assertHistory(gate, seeded, mode);
+    await assertFreeLane(gate, subject.baseRef);
+    assert.deepEqual(gate.posts, []);
+    assert(!rig.github.calls.includes("merge"));
+
+    if (ordinary) {
+      const correction = rig.model.requests[0];
+      assert(correction, "native CI correction was not reached");
+      assert.notEqual(correction.reviewFindings?.[0]?.origin, "private_gate");
+      assert.equal(
+        modelCharges(await rig.snapshot()).length,
+        beforeCharges + 1,
+      );
+    } else if (attributed) {
+      assert.equal(
+        rig.model.requests[0]?.reviewFindings?.[0]?.origin,
+        "private_gate",
+      );
+      assert.equal(
+        modelCharges(await rig.snapshot()).length,
+        beforeCharges + 1,
+      );
+    } else {
+      assert.deepEqual(rig.model.requests, []);
+      assert.equal(modelCharges(await rig.snapshot()).length, beforeCharges);
+      assert.equal(
+        taskRecord(await rig.snapshot()).wait?.reason,
+        kind === "base" && mode.outcome === "failed" ? "backoff" : "ci_pending",
+      );
+    }
+  });
+}
+
+async function openStored(mode: Mode, kind: RequestKind) {
+  await withLive("gate-open-state", false, async ({ rig, subject }) => {
+    const gate = gateLivenessFixture(rig, { live: subject });
+    const attribution = kind === "base"
+      ? await gate.seed(
+        subject,
+        "candidate",
+        "acknowledged",
+        "failure",
+      )
+      : null;
+    const seeded = await gate.seed(subject, kind, mode.state, mode.phase);
+    const { request, run } = seeded;
+    await gate.entry();
+    if (attribution) {
+      const { value } = await gate.read(attribution.request);
+      assert(value);
+      assertDisposition(value, "failed");
+    }
+    if (mode.finished && run) {
+      await assertWatching(gate, request, run, mode.phase!);
+      assert.deepEqual(gate.posts, []);
+      if (mode.state === "listed") run.hideFromListing = true;
+      run.phase = mode.finished;
+      rig.clock.advance(REVIEW_BOUND_MS);
+      await gate.entry();
+    }
+    if (mode.state === "one issued") {
+      const { value } = await gate.read(request);
+      const second = value?.sends[1]?.runId;
+      assert(second != null);
+      assert.deepEqual(gate.posts, [request.ref]);
+      rig.clock.advance(REVIEW_BOUND_MS);
+      await gate.entry();
+      const waiting = (await gate.read(request)).value?.canonical;
+      assert(waiting && waiting.id === second);
+      await assertWatching(gate, request, waiting, "queued");
+      assert.deepEqual(gate.posts, [request.ref]);
+      return;
+    }
+    await assertHistory(gate, seeded, mode);
+    assert(
+      !gate.posts.includes(request.ref),
+      "a terminal ref dispatched again",
+    );
+    if (kind === "candidate" && mode.outcome === "abandoned") {
+      const next = await privateGateRequestForGeneration(
+        request,
+        (request.generation ?? 0) + 1,
+      );
+      rig.clock.advance(REVIEW_BOUND_MS);
+      await gate.entry();
+      assert.deepEqual(gate.posts, [next.ref]);
+      assert.notEqual(next.ref, request.ref);
+      await assertHistory(gate, seeded, mode);
+    }
+  });
+}
+
+Deno.test("private gate passes release or visibly observe every saved request", async (t) => {
+  await t.step(
+    "drain releases a candidate whose issued run is absent",
+    () =>
+      withLive("gate-drain-no-run", false, async ({ rig, subject }) => {
+        const gate = gateLivenessFixture(rig, {
+          admission: "drain",
+          live: subject,
+        });
+        const { request } = await gate.seed(subject, "candidate", "one issued");
+        await gate.entry();
+        rig.clock.advance(REVIEW_BOUND_MS);
+        await gate.entry();
+        const { value } = await gate.read(request);
+        assert(value);
+        assertDisposition(value, "unproven");
+        assert.equal(value.unproven?.reason, "dispatch_unobservable");
+        assert.equal(value.sends.length, 1);
+        assert.deepEqual(gate.posts, []);
+      }),
+  );
+
+  await t.step(
+    "a moved base settles its completed paid run before delivery",
+    () =>
+      withLive("gate-moved-base", false, async ({ rig, subject, moveBase }) => {
+        const gate = gateLivenessFixture(rig, {
+          live: { ...subject, base: SHA4 },
+        });
+        const { request, run } = await gate.seed(
+          subject,
+          "candidate",
+          "acknowledged",
+        );
+        moveBase(SHA4);
+        await gate.entry();
+        const { value } = await gate.read(request);
+        assert(value);
+        assertDisposition(value, "passed");
+        assert.equal(value.receipt?.run.id, run?.id);
+        assert(!rig.github.calls.includes("merge"));
+      }),
+  );
+
+  await t.step(
+    "an inactive former workflow does not strand an acknowledged run",
+    () =>
+      withLive("gate-inactive-workflow", false, async ({ rig, subject }) => {
+        const gate = gateLivenessFixture(rig, {
+          changedWorkflow: true,
+          live: subject,
+        });
+        const { request, run } = await gate.seed(
+          subject,
+          "candidate",
+          "acknowledged",
+        );
+        await gate.entry();
+        const { value } = await gate.read(request);
+        assert(value);
+        assertDisposition(value, "passed");
+        assert(
+          gate.effects.some((effect) =>
+            effect.endsWith("/actions/runs/" + run?.id)
+          ),
+        );
+        const jobs = gate.effects.findIndex((effect) =>
+          effect.endsWith("/jobs")
+        );
+        const stage = gate.effects.findIndex((effect) =>
+          effect.startsWith("stage ")
+        );
+        assert(jobs >= 0 && (stage < 0 || jobs < stage));
+        assert(!rig.github.calls.includes("merge"));
+      }),
+  );
+
+  await withHostedGateTransportFixture(async (run) => {
+    await t.step(
+      "a local cooldown refusal records no issued send",
+      async () => {
+        const observed = await run("cooldown");
+        assert.deepEqual(observed.postRefs, []);
+        assert.equal(observed.state.sends.length, 0);
+        assertDisposition(observed.state, "abandoned");
+      },
+    );
+    await t.step(
+      "a PR changed at dispatch releases its lane in the same pass",
+      async () => {
+        const observed = await run("pull");
+        assert.deepEqual(observed.postRefs, []);
+        assert.equal(observed.state.sends.length, 0);
+        assert.equal(observed.ownerKey, null);
+        assertDisposition(observed.state, "abandoned");
+      },
+    );
+  });
+
+  await t.step(
+    "a confirmed unsent request yields to ordinary native CI correction",
+    () =>
+      withLive(
+        "gate-confirmed-unsent-native-red",
+        true,
+        async ({ rig, subject }) => {
+          const gate = gateLivenessFixture(rig, { live: subject });
+          gate.refuseDefaultTip();
+          const { request } = await gate.prepare(subject);
+          const before = modelCharges(await rig.snapshot()).length;
+          const refused = await gate.controller().evaluate(subject, "advance");
+          assert.equal(refused.kind, "waiting");
+          assert.equal((await gate.read(request)).value?.sends.length, 0);
+          await gate.entry();
+          rig.clock.advance(REVIEW_BOUND_MS);
+          await gate.entry();
+          assert.deepEqual(gate.posts, []);
+          const requestToCorrect = rig.model.requests[0];
+          assert(
+            requestToCorrect,
+            "native red must reach its ordinary correction",
+          );
+          assert.notEqual(
+            requestToCorrect.reviewFindings?.[0]?.origin,
+            "private_gate",
+          );
+          assert.equal(modelCharges(await rig.snapshot()).length, before + 1);
+        },
+      ),
+  );
+
+  await t.step(
+    "a former workflow with no send yields its lane",
+    () =>
+      withLive("gate-unsent-workflow", false, async ({ rig, subject }) => {
+        const gate = gateLivenessFixture(rig, {
+          changedWorkflow: true,
+          live: subject,
+        });
+        const { request } = await gate.seed(subject, "candidate", "unsent");
+        await gate.entry();
+        const { value } = await gate.read(request);
+        assert(value);
+        assertDisposition(value, "abandoned");
+        const owner = await gate.store.readCandidate(
+          TARGET.id,
+          subject.baseRef,
+        );
+        assert(owner.ok && owner.value.value?.request.key !== request.key);
+      }),
+  );
+
+  await t.step("a change to the train verifier requires owner landing", () => {
+    const verifier = "ops/hosted-autonomy-train-landing.ts";
+    assert.deepEqual(
+      ownerLandingTouch(
+        {
+          commands: {
+            test: asCommandId("test"),
+            replay: asCommandId("replay"),
+          },
+          protectedPaths: [],
+        },
+        [verifier],
+        { owner: "ubiquity-sentinel", name: "sentinel" },
+      ),
+      { kind: "owner", paths: [verifier] },
+    );
+  });
+
+  for (const binding of ["current", "moved", "former workflow"] as const) {
+    await t.step(
+      "drain without a current repair: " + binding,
+      () => drainStoredRows(binding),
+    );
+  }
+
+  for (const state of ["unsent", "one issued", "two issued"] as const) {
+    await t.step(
+      "native red settles an existing request with " + state,
+      () => nativeRedStored(modes.find((mode) => mode.state === state)!),
+    );
+  }
+  for (const mode of modes.slice(3)) {
+    await t.step(
+      "native red settles a current candidate with " + modeName(mode),
+      () => nativeRedStored(mode),
+    );
+  }
+  for (const binding of ["moved", "former workflow"] as const) {
+    await t.step(
+      "native red settles a " + binding +
+        " failed candidate without using its verdict",
+      () =>
+        nativeRedStored(
+          modes.find(({ phase }) => phase === "in_progress")!,
+          binding,
+        ),
+    );
+  }
+  for (
+    const mode of modes.filter(({ state, phase }) =>
+      state === "one issued" || phase === "success" || phase === "failure" ||
+      (phase === "cancelled" && state === "acknowledged")
+    )
+  ) {
+    await t.step(
+      "native red settles base attribution with " + modeName(mode),
+      () => nativeRedStored(mode, "current", "base"),
+    );
+  }
+
+  await t.step(
+    "open admission recovers exactly one unobserved send and then observes its queued run",
+    () =>
+      withLive("gate-open-queued", false, async ({ rig, subject }) => {
+        const gate = gateLivenessFixture(rig, { live: subject });
+        const { request } = await gate.seed(subject, "candidate", "one issued");
+        await gate.entry();
+        const row = (await gate.read(request)).value;
+        assert(row && row.sends[1]?.runId != null);
+        assert.deepEqual(gate.posts, [request.ref]);
+        assert.equal(row.receipt, null);
+        const owner = await gate.store.readCandidate(
+          TARGET.id,
+          subject.baseRef,
+        );
+        assert(owner.ok && owner.value.value?.request.key === request.key);
+        rig.clock.advance(REVIEW_BOUND_MS);
+        await gate.entry();
+        assert.deepEqual(gate.posts, [request.ref]);
+        assert(
+          gate.effects.some((effect) =>
+            effect.endsWith("/actions/runs/" + row.sends[1].runId)
+          ),
+        );
+      }),
+  );
+  for (const kind of ["candidate", "base"] as const) {
+    for (const mode of modes) {
+      if (kind === "candidate" && mode.state === "one issued") continue;
+      await t.step(
+        `open admission advances a ${kind} with ${modeName(mode)}`,
+        () => openStored(mode, kind),
+      );
+    }
+  }
+});
