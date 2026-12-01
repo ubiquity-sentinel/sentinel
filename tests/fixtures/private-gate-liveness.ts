@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { GitSha } from "../../src/contracts/brands.ts";
+import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
   type PrivateGateEnrollmentV1,
@@ -17,7 +17,18 @@ import type { FetchLikeV1 } from "../../src/github/http.ts";
 import { createPrivateGateRestV1 } from "../../src/github/private-gate-rest.ts";
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
 import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
-import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
+import {
+  candidateAddress,
+  candidateOwnsLane,
+  candidatePath,
+} from "../../src/state/private-gate-candidate-index.ts";
+import {
+  GitPrivateGateStore,
+  PRIVATE_GATE_STATE_REF,
+} from "../../src/state/private-gate-store.ts";
+import { DenoGitRunner } from "../../src/state/state-git.ts";
+import { parseStateTreeListing } from "../../src/state/state-repair-tier-layout.ts";
+import { fixtureGit } from "../host/backup-ci-test-repo.ts";
 import type { RigV1 } from "../repair/loop-rig.ts";
 import { REPO, T0 } from "../state/helpers.ts";
 
@@ -363,6 +374,70 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
     return result.value;
   };
 
+  const requestPath = (request: Request) => `v1/requests/${request.key}.json`;
+  const revision = async (request: Request) =>
+    asGitSha(
+      await fixtureGit(rig.ctx.bare, [
+        "rev-parse",
+        `${PRIVATE_GATE_STATE_REF}:${requestPath(request)}`,
+      ]),
+    );
+
+  // A cohort shares one exact Git readback. Check candidate aliases against
+  // their primary row's blob as the production reader does.
+  const snapshot = async () => {
+    const tip = await fixtureGit(rig.ctx.bare, [
+      "rev-parse",
+      PRIVATE_GATE_STATE_REF,
+    ]);
+    const listed = parseStateTreeListing(
+      await fixtureGit(rig.ctx.bare, [
+        "ls-tree",
+        "-r",
+        tip,
+        "--",
+        "v1/requests",
+        "v1/candidates",
+      ]),
+    );
+    assert(listed.ok);
+    const entries = new Map(listed.value.map(({ path, sha }) => [path, sha]));
+    const ids = [...new Set(entries.values())];
+    const batch = await new DenoGitRunner(rig.ctx.tmp).runGit(
+      ["cat-file", "--batch=%(objectname) %(objecttype)"],
+      {
+        cwd: rig.ctx.bare,
+        stdin: new TextEncoder().encode(ids.join("\n") + "\n"),
+      },
+    );
+    assert(batch.ok, batch.stderr);
+    const lines = batch.stdout.split("\n");
+    const rows = new Map(ids.map((id, index) => {
+      // Canonical JSON has one line and a trailing newline; Git adds an
+      // object header and one framing newline.
+      assert.equal(lines[index * 3], id + " blob");
+      return [id, JSON.parse(lines[index * 3 + 1]) as GateState];
+    }));
+    const read = (request: Request) => {
+      const revision = entries.get(requestPath(request));
+      const value = revision === undefined ? undefined : rows.get(revision);
+      assert(
+        revision && value && value.request.key === request.key,
+        request.ref,
+      );
+      return { revision, value };
+    };
+    const ownerKey = async (baseRef: string) => {
+      const alias = entries.get(await candidatePath(TARGET.id, baseRef));
+      if (alias === undefined) return null;
+      const value = rows.get(alias);
+      assert(value && candidateAddress(value, TARGET.id, baseRef));
+      assert.equal(alias, read(value.request).revision);
+      return candidateOwnsLane(value) ? value.request.key : null;
+    };
+    return { read, ownerKey };
+  };
+
   const seed = async (
     subject: PrivateGateSubjectV1,
     kind: RequestKind,
@@ -399,7 +474,7 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
         runId: state === "acknowledged" ? run!.id : null,
       }],
     };
-    await write(sent, (await read(request)).revision);
+    await write(sent, await revision(request));
     if (state === "two issued" || state === "earlier unproven") {
       const twice: GateState = {
         ...sent,
@@ -409,7 +484,7 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
           runId: null,
         }],
       };
-      await write(twice, (await read(request)).revision);
+      await write(twice, await revision(request));
       if (state === "earlier unproven") {
         await write({
           ...twice,
@@ -417,7 +492,7 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
             at: requestedAt + REVIEW_BOUND_MS * 2,
             reason: "dispatch_unobservable",
           },
-        }, (await read(request)).revision);
+        }, await revision(request));
         const later = await privateGateRequestForGeneration(request, 1);
         await write(initialize(later), null);
         return { request: later, run: undefined, earlier: request };
@@ -467,6 +542,7 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
     entry,
     seed,
     read,
+    snapshot,
     controller,
     prepare: (subject: PrivateGateSubjectV1, kind: RequestKind = "candidate") =>
       prepare(subject, kind, currentWorkflow),
