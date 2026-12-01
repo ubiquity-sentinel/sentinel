@@ -91,9 +91,14 @@ export function sameGateRepository(
 function requireAddress(repository: PrivateGateRepositoryV1): void {
   if (
     !gatePositiveId(repository.id) ||
-    !/^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(repository.fullName) ||
-    repository.fullName.endsWith("/.") || repository.fullName.endsWith("/..")
+    !gateRepositoryName(repository.fullName)
   ) gateFailure("repository_mismatch");
+}
+
+export function gateRepositoryName(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i.test(value) &&
+    !value.endsWith("/.") && !value.endsWith("/..");
 }
 
 function parseBody(response: HttpResponseV1): unknown {

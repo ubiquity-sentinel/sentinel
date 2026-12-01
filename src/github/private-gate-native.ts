@@ -13,6 +13,7 @@ import {
   gateObject,
   gatePath,
   gatePositiveId,
+  gateRepositoryName,
   type PrivateGateRepoRead,
   sameGateRepository,
 } from "./private-gate-read.ts";
@@ -216,28 +217,50 @@ export interface NativePrivateGateRun {
   commit: GitSha;
   status: unknown;
   conclusion: unknown;
+  bound: boolean;
 }
 
 export function parseNativeGateRun(
   input: unknown,
   request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
-  requireBoundHead = true,
+  source: "exact" | "listing" | "direct" = "exact",
 ): NativePrivateGateRun {
   const { binding } = request;
   const row = gateObject(input);
   const createdAt = gateInstant(row.created_at);
+  const headRepository = gateObject(row.head_repository);
+  const sameHead = sameGateRepository(headRepository, binding.gate);
+  const foreignHead = source === "direct" &&
+    gatePositiveId(headRepository.id) &&
+    headRepository.id !== binding.gate.id &&
+    gateRepositoryName(headRepository.full_name) &&
+    headRepository.full_name.toLowerCase() !==
+      binding.gate.fullName.toLowerCase() &&
+    typeof headRepository.private === "boolean" &&
+    (headRepository.visibility === undefined ||
+      (headRepository.private
+        ? headRepository.visibility === "private" ||
+          headRepository.visibility === "internal"
+        : headRepository.visibility === "public"));
   if (
     !gatePositiveId(row.id) || !gatePositiveId(row.run_number) ||
     !gatePositiveId(row.run_attempt) || createdAt === null ||
-    row.workflow_id !== binding.workflowId ||
-    row.path !== binding.workflowPath ||
-    row.event !== binding.event || row.head_branch !== request.ref ||
+    !gatePositiveId(row.workflow_id) ||
+    typeof row.path !== "string" || row.path.length === 0 ||
+    typeof row.event !== "string" || row.event.length === 0 ||
+    typeof row.head_branch !== "string" || row.head_branch.length === 0 ||
     !isGitSha(row.head_sha) ||
-    (requireBoundHead && row.head_sha !== request.commit) ||
     gateObject(row.head_commit).id !== row.head_sha ||
     !sameGateRepository(row.repository, binding.gate) ||
-    !sameGateRepository(row.head_repository, binding.gate)
+    (!sameHead && !foreignHead)
   ) gateFailure("run_mismatch");
+  const sameRef = row.workflow_id === binding.workflowId &&
+    row.path === binding.workflowPath && row.event === binding.event &&
+    row.head_branch === request.ref;
+  const bound = sameRef && sameHead && row.head_sha === request.commit;
+  if ((source === "exact" && !bound) || (source === "listing" && !sameRef)) {
+    gateFailure("run_mismatch");
+  }
   return {
     identity: {
       id: row.id,
@@ -248,6 +271,7 @@ export function parseNativeGateRun(
     commit: row.head_sha,
     status: row.status,
     conclusion: row.conclusion,
+    bound,
   };
 }
 

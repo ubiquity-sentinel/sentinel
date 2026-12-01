@@ -1,5 +1,5 @@
 import { isGitSha } from "../contracts/brands.ts";
-import { portOk, type PortResultV1 } from "../contracts/ports.ts";
+import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import type {
   PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
@@ -158,7 +158,7 @@ export function createPrivateGateRestV1(
           const workflowId = gateObject(row).workflow_id;
           if (!gatePositiveId(workflowId)) gateFailure("run_mismatch");
           if (workflowId === request.binding.workflowId) {
-            runs.push(parseNativeGateRun(row, request, false));
+            runs.push(parseNativeGateRun(row, request, "listing"));
           }
         }
         // run_number is GitHub's per-workflow creation sequence and does
@@ -200,12 +200,17 @@ export function createPrivateGateRestV1(
       try {
         if (!gatePositiveId(id)) gateFailure("run_mismatch");
         const gate = await openRunRepository(request);
-        const { identity } = parseNativeGateRun(
+        const { identity, bound } = parseNativeGateRun(
           await gate.json(`/actions/runs/${id}`),
           request,
+          "direct",
         );
         if (identity.id !== id) gateFailure("run_mismatch");
-        return portOk(identity);
+        // Only a successful read of this native ID can disprove its binding.
+        return bound ? portOk(identity) : portError(
+          "not_found",
+          "private gate run does not bind to the request",
+        );
       } catch (error) {
         return portFailure(error);
       }

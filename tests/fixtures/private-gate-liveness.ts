@@ -29,8 +29,8 @@ import {
 import { DenoGitRunner } from "../../src/state/state-git.ts";
 import { parseStateTreeListing } from "../../src/state/state-repair-tier-layout.ts";
 import { fixtureGit } from "../host/backup-ci-test-repo.ts";
-import type { RigV1 } from "../repair/loop-rig.ts";
-import { REPO, T0 } from "../state/helpers.ts";
+import { makeRig, type RigV1 } from "../repair/loop-rig.ts";
+import { REPO, SHA1, SHA3, T0 } from "../state/helpers.ts";
 
 const sha = (value: string) => value.repeat(40) as GitSha;
 export const TARGET = { fullName: REPO.owner + "/" + REPO.name, id: 71 };
@@ -71,6 +71,9 @@ interface ProviderRun extends PrivateGateRunV1 {
   request: Request;
   phase: RunPhase;
   hideFromListing?: true;
+  listedAttempt?: number;
+  unreadable?: "direct" | "attempt";
+  directHeadRepository?: typeof TARGET | null;
 }
 
 interface FixtureOptions {
@@ -258,7 +261,9 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
       );
       return response({
         total_count: listed.length,
-        workflow_runs: listed.map(runWire),
+        workflow_runs: listed.map((run) =>
+          runWire({ ...run, attempt: run.listedAttempt ?? run.attempt })
+        ),
       });
     }
     if (namespace.startsWith("actions/workflows/")) {
@@ -282,11 +287,21 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
     if (namespace.startsWith("actions/runs/")) {
       const run = runs.get(Number(parts[2]));
       if (run === undefined) return notFound();
+      const read = parts[3] === "attempts" ? "attempt" : "direct";
+      if (run.unreadable === read) return Response.json({}, { status: 503 });
       if (parts[3] === "attempts" && Number(parts[4]) !== run.attempt) {
         return notFound();
       }
       const { id, attempt, phase } = run;
       if (parts[5] !== "jobs") runObservations.push({ id, attempt, phase });
+      if (read === "direct" && run.directHeadRepository !== undefined) {
+        return response({
+          ...runWire(run),
+          head_repository: run.directHeadRepository === null
+            ? null
+            : repository(run.directHeadRepository, "development"),
+        });
+      }
       return response(parts[5] === "jobs" ? jobsWire(run) : runWire(run));
     }
     if (namespace.startsWith("actions/jobs/")) return notFound();
@@ -541,6 +556,7 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
   return {
     entry,
     seed,
+    addRun,
     read,
     snapshot,
     controller,
@@ -554,4 +570,110 @@ export function gateLivenessFixture(rig: RigV1, options: FixtureOptions = {}) {
       refuseDefaultTip = true;
     },
   };
+}
+
+type SettlementCase =
+  | "contradicted listing"
+  | "direct read unavailable"
+  | "malformed direct read"
+  | "exact attempt unavailable"
+  | "acknowledgement for another ref"
+  | "acknowledgement for a fork head";
+
+export async function checkHistoricalGateSettlement(scenario: SettlementCase) {
+  const rig = await makeRig("gate-run-settlement");
+  try {
+    const gate = gateLivenessFixture(rig, { admission: "drain" });
+    const subject: PrivateGateSubjectV1 = {
+      workId: "fixture-work",
+      issueNumber: 8,
+      pullNumber: 9,
+      base: SHA1,
+      baseRef: "development",
+      head: SHA3,
+      headRef: "fixture/repair",
+      taskDigest: "12".repeat(32),
+    };
+    const { request, run } = await gate.seed(
+      subject,
+      "candidate",
+      "acknowledged",
+    );
+    assert(run);
+    const settle = () =>
+      gate.controller().settleTarget({
+        deadline: rig.clock.now() + REVIEW_BOUND_MS,
+        recoverySubject: () => assert.fail("drain tried to recover a dispatch"),
+      });
+    const expected = { id: run.id, runNumber: run.runNumber, attempt: 1 };
+    const unrelatedAck = scenario === "acknowledgement for another ref" ||
+      scenario === "acknowledgement for a fork head";
+    let initial = null;
+    if (scenario === "contradicted listing") {
+      run.listedAttempt = 2;
+    } else if (scenario === "direct read unavailable") {
+      run.unreadable = "direct";
+    } else if (scenario === "malformed direct read") {
+      run.directHeadRepository = null;
+    } else if (scenario === "exact attempt unavailable") {
+      run.phase = "queued";
+      assert.deepEqual(await settle(), portOk([]));
+      initial = { ...expected };
+      run.phase = "success";
+      run.attempt = 2;
+      expected.attempt = run.attempt;
+      run.unreadable = "attempt";
+    } else {
+      if (scenario === "acknowledgement for another ref") {
+        run.request = { ...request, ref: "fixture/unrelated" };
+      } else {
+        run.directHeadRepository = TARGET;
+        run.hideFromListing = true;
+      }
+      const listed = gate.addRun(request, "success");
+      expected.id = listed.id;
+      expected.runNumber = listed.runNumber;
+    }
+
+    const first = await settle();
+    const afterFirst = (await gate.read(request)).value;
+    const firstPassEffects = gate.effects.length;
+    assert(afterFirst);
+    if (unrelatedAck) {
+      assert.deepEqual(first, portOk([]));
+    } else {
+      delete run.listedAttempt;
+      delete run.unreadable;
+      delete run.directHeadRepository;
+      rig.clock.advance(REVIEW_BOUND_MS);
+      assert.deepEqual(await settle(), portOk([]));
+      assert.deepEqual(first, portOk([request.key]));
+      assert.deepEqual(afterFirst.canonical, initial);
+      assert.equal(afterFirst.receipt, null);
+      const retriedPath = scenario === "exact attempt unavailable"
+        ? `/actions/runs/${run.id}/attempts/${run.attempt}`
+        : `/actions/runs/${run.id}`;
+      assert(
+        gate.effects.slice(firstPassEffects).some((effect) =>
+          effect.endsWith(retriedPath)
+        ),
+      );
+    }
+
+    const { value } = await gate.read(request);
+    assert(value);
+    assert.deepEqual(value.canonical, expected);
+    assert.deepEqual(value.receipt?.run, expected);
+    assert.equal(value.receipt?.outcome, "passed");
+    assert.deepEqual(value.sends, afterFirst.sends);
+    assert.equal(value.sends.length, 1);
+    assert.equal(value.sends[0].runId, run.id);
+    assert.deepEqual(gate.posts, []);
+    assert.deepEqual(
+      await gate.store.readCandidate(TARGET.id, subject.baseRef),
+      portOk({ value: null, revision: null }),
+    );
+  } finally {
+    await rig.ctx.cleanup();
+  }
 }

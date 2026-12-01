@@ -59,26 +59,45 @@ export async function readPrivateGateRuns(
     [...state.sends.map((send) => send.runId), state.canonical?.id]
       .filter(isGateNumber),
   );
-  const [listed, acknowledged] = await Promise.all([
+  const [listed, directReads] = await Promise.all([
     remote.listRuns(state.request),
-    Promise.all([...ids].map(async (id) => {
-      const run = await remote.readRun(state.request, id);
-      if (run.ok && run.value.id !== id) {
-        return portError(
-          "conflict",
-          "private gate acknowledgement identity mismatch",
-        );
-      }
-      return run;
-    })),
+    Promise.all([...ids].map(async (id) => ({
+      id,
+      run: await remote.readRun(state.request, id),
+    }))),
   ]);
   const known: PrivateGateRunV1[] = [];
-  for (const run of acknowledged) {
-    if (!run.ok) return run;
+  const unbound = new Set<number>();
+  for (const { id, run } of directReads) {
+    if (!run.ok) {
+      // An acknowledged ID can be excluded after its binding is disproved.
+      if (run.error.kind !== "not_found" || id === state.canonical?.id) {
+        return run;
+      }
+      unbound.add(id);
+      continue;
+    }
+    if (run.value.id !== id) {
+      return portError(
+        "conflict",
+        "private gate acknowledgement identity mismatch",
+      );
+    }
     known.push(run.value);
   }
   if (!listed.ok) return listed;
-  const ordered = orderRuns(listed.value, known, state.canonical);
+  const ordered = orderRuns(
+    listed.value,
+    known,
+    state.canonical,
+    unbound,
+  );
+  if (ordered !== null && ordered.canonical === null && unbound.size > 0) {
+    return portError(
+      "conflict",
+      "private gate acknowledgement does not bind to the request",
+    );
+  }
   return ordered === null
     ? portError(
       "conflict",
@@ -90,12 +109,13 @@ export async function readPrivateGateRuns(
 /** GitHub's workflow run number advances on creation and is stable on rerun. */
 function orderRuns(
   listed: readonly PrivateGateListedRunV1[],
-  acknowledged: readonly PrivateGateRunV1[],
+  direct: readonly PrivateGateRunV1[],
   prior: PrivateGateRunV1 | null,
+  unbound: ReadonlySet<number>,
 ): ObservedRuns | null {
   if (
     !Array.isArray(listed) || !listed.every(isGateRun) ||
-    !acknowledged.every(isGateRun)
+    !direct.every(isGateRun)
   ) {
     return null;
   }
@@ -103,17 +123,19 @@ function orderRuns(
     listed.map((run) => [run.id, run]),
   );
   if (known.size !== listed.length) return null;
-  for (const run of acknowledged) {
+  for (const id of unbound) {
+    if (!known.get(id)?.differentCommit) known.delete(id);
+  }
+  for (const run of direct) {
     const fromList = known.get(run.id);
     if (
       fromList?.differentCommit ||
-      (fromList && fromList.runNumber !== run.runNumber)
+      (fromList && (fromList.runNumber !== run.runNumber ||
+        fromList.attempt > run.attempt))
     ) {
       return null;
     }
-    if (fromList === undefined || fromList.attempt < run.attempt) {
-      known.set(run.id, run);
-    }
+    known.set(run.id, run);
   }
   if (
     new Set([...known.values()].map((run) => run.runNumber)).size !== known.size

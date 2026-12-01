@@ -10,6 +10,7 @@ import {
 } from "../../src/contracts/private-gate.ts";
 import type { FetchLikeV1 } from "../../src/github/http.ts";
 import { createPrivateGateRestV1 } from "../../src/github/private-gate-rest.ts";
+import { checkHistoricalGateSettlement } from "../fixtures/private-gate-liveness.ts";
 
 const sha = (digit: string) => digit.repeat(40) as GitSha;
 const base = sha("1");
@@ -42,6 +43,21 @@ const scenarios = [
   { kind: "candidate", registration: "inactive", outcome: "passed" },
   { kind: "base", registration: "missing", outcome: "failed" },
 ] as const;
+
+Deno.test("private gate drains using only authenticated run identities", async (t) => {
+  for (
+    const scenario of [
+      "contradicted listing",
+      "direct read unavailable",
+      "malformed direct read",
+      "exact attempt unavailable",
+      "acknowledgement for another ref",
+      "acknowledgement for a fork head",
+    ] as const
+  ) {
+    await t.step(scenario, () => checkHistoricalGateSettlement(scenario));
+  }
+});
 
 Deno.test("private gate settles stored attempts after their workflow registration is inactive or missing", async (t) => {
   for (const scenario of scenarios) {

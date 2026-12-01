@@ -3,6 +3,7 @@ import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
   PRIVATE_GATE_CANDIDATE_ABSENT,
+  PRIVATE_GATE_RUN_PENDING,
   type PrivateGateEnrollmentV1,
   type PrivateGateExecutionBindingV1,
   type PrivateGateGitV1,
@@ -638,6 +639,8 @@ Deno.test("private gate adopts one fully proved orphan run and holds orphan stag
 Deno.test("private gate reads its saved canonical run directly when a complete listing omits it", async () => {
   const rig = new Fixture();
   rig.dispatchInterrupted = true;
+  rig.remote.verify = () =>
+    Promise.resolve({ kind: "waiting", reason: PRIVATE_GATE_RUN_PENDING });
   await rig.pass("sent").evaluate(SUBJECT, "advance");
   await rig.pass("observe").evaluate(SUBJECT, "advance");
   const ref = rig.request().ref;
@@ -646,7 +649,7 @@ Deno.test("private gate reads its saved canonical run directly when a complete l
     rig.runs.set(ref, listed);
     assert.deepEqual(await rig.pass("missing").evaluate(SUBJECT, "advance"), {
       kind: "waiting",
-      reason: "fixture run is pending",
+      reason: PRIVATE_GATE_RUN_PENDING,
     });
   }
   assert.deepEqual(rig.sends, [ref]);

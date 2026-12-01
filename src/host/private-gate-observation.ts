@@ -1,11 +1,12 @@
 import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
-import type {
-  PrivateGateExecutionBindingV1,
-  PrivateGateReceiptV1,
-  PrivateGateRequestV1,
-  PrivateGateRunV1,
-  PrivateGateStateV1,
-  PrivateGateVerificationV1,
+import {
+  PRIVATE_GATE_RUN_PENDING,
+  type PrivateGateExecutionBindingV1,
+  type PrivateGateReceiptV1,
+  type PrivateGateRequestV1,
+  type PrivateGateRunV1,
+  type PrivateGateStateV1,
+  type PrivateGateVerificationV1,
 } from "../contracts/private-gate.ts";
 import {
   isGateReceipt,
@@ -53,6 +54,9 @@ export function observedPrivateGateRow(
   receipt: GateReceipt | null,
   now: () => number,
 ): PortResultV1<GateState> {
+  if (result.kind === "waiting" && result.reason !== PRIVATE_GATE_RUN_PENDING) {
+    return portOk(value);
+  }
   const unproven = result.kind === "unproven"
     ? { at: now(), reason: result.reason }
     : undefined;
