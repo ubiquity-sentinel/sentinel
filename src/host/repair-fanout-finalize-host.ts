@@ -20,6 +20,7 @@ import { REMOTE_URL } from "./actions-supervisor-bootstrap.ts";
 import { ensurePrivateDir, githubGitAuthEnv, joinPath } from "./local.ts";
 import { createActionsMatrixArtifactHttpTransport } from "./matrix-artifacts.ts";
 import { runRepairFanoutFinalize } from "./repair-fanout-finalize.ts";
+import type { RepairDeltaStateErrorV1 } from "../repair/repair-delta-apply.ts";
 import type { RepairFanoutCountsV1 } from "./throughput-metrics-finalize.ts";
 
 /** The closed apply status and the fan-out's record counts (advisory). */
@@ -31,6 +32,29 @@ export interface RepairFanoutFinalizeOutcomeV1 {
 /** The finalize step's environment key for the native plan digest. */
 export const REPAIR_PLAN_DIGEST_ENV = "SENTINEL_REPAIR_PLAN_DIGEST";
 export const REPAIR_FANOUT_FINALIZE_KIND = "sentinel_repair_fanout_finalize";
+
+/**
+ * The one closed finalize line. The first four keys keep their historical
+ * bytes for every non-`state_error` outcome; `reason` is appended only for a
+ * `state_error` that carries a closed cause, so existing parsers of the
+ * earlier line keep working.
+ */
+export function repairFanoutFinalizeLine(input: {
+  runId: number;
+  attempt: number;
+  status: string;
+  reason?: RepairDeltaStateErrorV1 | null;
+}): string {
+  return JSON.stringify({
+    kind: REPAIR_FANOUT_FINALIZE_KIND,
+    runId: input.runId,
+    attempt: input.attempt,
+    status: input.status,
+    ...(input.status === "state_error" && input.reason != null
+      ? { reason: input.reason }
+      : {}),
+  });
+}
 
 /** The digest to apply, or null when the run planned no repository cell. */
 export function repairPlanDigestOf(value: string | undefined): string | null {
@@ -51,6 +75,7 @@ export async function finalizeRepairFanout(input: {
 }): Promise<RepairFanoutFinalizeOutcomeV1> {
   const log = input.log ?? ((line: string) => console.log(line));
   let status = "unavailable";
+  let reason: RepairDeltaStateErrorV1 | null = null;
   let counts: RepairFanoutCountsV1 | null = null;
   try {
     const release = await input.release.readRelease();
@@ -80,6 +105,7 @@ export async function finalizeRepairFanout(input: {
       });
       if (result !== null) {
         status = result.status;
+        reason = result.stateError;
         counts = {
           delegated: result.recordsDelegated,
           serialOwned: result.recordsSerialOwned,
@@ -91,11 +117,11 @@ export async function finalizeRepairFanout(input: {
     counts = null;
   }
   try {
-    log(JSON.stringify({
-      kind: REPAIR_FANOUT_FINALIZE_KIND,
+    log(repairFanoutFinalizeLine({
       runId: input.run.runId,
       attempt: input.run.runAttempt,
       status,
+      reason,
     }));
   } catch { /* advisory */ }
   return { status, counts };

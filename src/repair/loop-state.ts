@@ -364,6 +364,12 @@ async function persistTransitionOnce(
   ) {
     return { kind: "lost_cas" };
   }
+  // A deterministic refusal (the store's fixed transition or contract
+  // message) is not an ambiguous compare-and-swap; keep its fixed reason so
+  // the caller can report a closed code instead of a generic CAS fault.
+  if (!written.ok && written.error.kind === "invalid") {
+    return { kind: "state_error", detail: written.error.detail };
+  }
   // Ambiguous or rejected without a proven movement: the mutation was
   // computed against a possibly stale base, so it is never blindly replayed
   // over newer authoritative state (that could overwrite a newer conflicting
