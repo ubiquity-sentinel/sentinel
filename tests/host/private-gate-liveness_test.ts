@@ -627,7 +627,7 @@ Deno.test("private gate passes release or visibly observe every saved request", 
   );
 
   await t.step("a change to the train verifier requires owner landing", () => {
-    const verifier = "ops/hosted-autonomy-train-landing.ts";
+    const verifier = "ops/hosted-autonomy-private-gate-train.ts";
     assert.deepEqual(
       ownerLandingTouch(
         {

@@ -7,7 +7,7 @@ import {
 } from "../../src/repair/owner-landing.ts";
 
 const protectedPaths = [
-  "ops/hosted-autonomy-train-landing.ts",
+  "ops/hosted-autonomy-private-gate-train.ts",
   "src/host/private-gate-observation.ts",
   "src/host/private-gate-settlement.ts",
 ];

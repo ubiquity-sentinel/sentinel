@@ -1,7 +1,7 @@
 /** Exact self-only authority paths excluded from the ordinary target template. */
 export const PRIVATE_GATE_AUTHORITY_PATHS: readonly string[] = [
+  "ops/hosted-autonomy-private-gate-train.ts",
   "ops/hosted-autonomy-private-gate.ts",
-  "ops/hosted-autonomy-train-landing.ts",
   "ops/private-gate-minutes-finalize-host.ts",
   "ops/private-gate-minutes-finalize.ts",
   "ops/private-gate-minutes-main.ts",

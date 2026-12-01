@@ -316,13 +316,15 @@ export async function resolveHostedDelivery(
   // A delivery-train member (sentinel #330) lands on the tip the previous
   // member left; its ledger landing, re-checked live, is its evidence.
   const legacy = verifiedMergedDelivery(record, pull, scope.baseBranch) ??
-    await verifiedTrainDelivery(
-      context.deps,
-      record,
-      pull,
-      scope.surface,
-      scope.baseBranch,
-    );
+    (privateGateLanding === undefined
+      ? await verifiedTrainDelivery({
+        deps: context.deps,
+        record,
+        pull,
+        surface: scope.surface,
+        baseBranch: scope.baseBranch,
+      })
+      : null);
   const receipt = authorizingReceipt(context.snapshot, record, task);
   return legacy === null || receipt === null
     ? null
