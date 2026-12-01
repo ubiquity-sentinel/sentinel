@@ -97,7 +97,9 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     }
     return await this.withOpDir(async (op) => {
       const head = await this.open(op);
-      return head.ok ? this.load(op, head.value, address) : head;
+      // Observations follow the fetched tip; only appends require the lookup
+      // head to stay fixed while fetching the shared multi-target journal.
+      return head.ok ? this.load(op, head.value, address, true) : head;
     });
   }
 
@@ -224,6 +226,7 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     op: OpContext,
     head: GitSha | null,
     address: IssueCandidateJournalAddress,
+    allowRefAdvance = false,
   ): Promise<PortResultV1<IssueCandidateJournal>> {
     if (head === null) return portOk(emptyIssueCandidateJournal());
     const fetched = await this.git(op, [
@@ -240,12 +243,22 @@ export class GitIssueCandidateReviewStore extends StateGitTransport
     }
     const actual = await this.git(op, ["rev-parse", "FETCH_HEAD"]);
     if (!actual.ok) return this.gitFailure("unavailable", "rev-parse", actual);
-    if (actual.stdout.trim() !== head) {
+    const fetchedHead = actual.stdout.trim();
+    if (!isGitSha(fetchedHead)) {
+      return portError("invalid", "review journal fetched head is malformed");
+    }
+    if (!allowRefAdvance && fetchedHead !== head) {
       return portError("conflict", "review journal ref moved during fetch");
     }
-    const journal = await this.loadAt(op, head, address);
+    // Read and validate every phase and predecessor from one immutable tree,
+    // even if another target appended between ls-remote and fetch.
+    const journal = await this.loadAt(op, fetchedHead, address);
     if (!journal.ok) return journal;
-    const predecessor = await this.verifyPredecessor(op, head, journal.value);
+    const predecessor = await this.verifyPredecessor(
+      op,
+      fetchedHead,
+      journal.value,
+    );
     return predecessor.ok ? journal : predecessor;
   }
 

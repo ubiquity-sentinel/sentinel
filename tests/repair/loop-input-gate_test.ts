@@ -44,7 +44,15 @@ import {
   FakeReplay,
   MemoryState,
 } from "./helpers.ts";
-import { reservation, SHA1, SHA2, T0, workRecord } from "../state/helpers.ts";
+import {
+  releaseRequest,
+  reservation,
+  reviewReceipt,
+  SHA1,
+  SHA2,
+  T0,
+  workRecord,
+} from "../state/helpers.ts";
 
 const MINUTE = 60_000;
 const REPOS = ["alpha", "beta", "gamma"].map((name) => ({
@@ -324,6 +332,105 @@ Deno.test("input gate: durable row ordering does not wake 60 unchanged records",
   assert.deepEqual(rig.github.calls, [], "no per-record fallback or effects");
   assert.deepEqual(rig.state.repair!.reservations, [], "no model charge");
 });
+
+for (const collection of ["reviews", "releaseRequests"] as const) {
+  Deno.test(`input gate: ${collection} reload order does not wake 60 unchanged records`, async () => {
+    const rig = makeRig(
+      Array.from(
+        { length: 60 },
+        (_, index) =>
+          pendingArtifact(REPOS[0], index, {
+            target: {
+              base: SHA1,
+              branch: `sentinel/repair/issue-alpha-${index}`,
+              checkpoint: null,
+              head: SHA1,
+              pr: 100 + index,
+            },
+          }),
+      ),
+    );
+    const rows = rig.state.repair!;
+    for (const record of rows.work) {
+      for (const suffix of ["z", "a"]) {
+        const id = `${record.id}-${suffix}`;
+        const source = { number: record.target.pr!, head: SHA1, base: SHA1 };
+        if (collection === "reviews") {
+          rows.reviews.push(reviewReceipt(id, {
+            repository: record.repository,
+            pullRequest: source,
+          }));
+        } else {
+          rows.releaseRequests.push(releaseRequest(id, {
+            target: {
+              repository: record.repository,
+              environment: "production",
+            },
+            source: {
+              pullRequest: source.number,
+              reviewRequestId: `req-${id}`,
+              reviewReceiptId: null,
+              head: source.head,
+              base: source.base,
+            },
+          }));
+        }
+      }
+    }
+    const first = await pass(rig);
+    assert.equal(first.summary.recordsStepped, 60);
+    assert.equal(stamped(rig), 60);
+    const head = rig.state.repairHead;
+    const writes = rig.state.repairWrites;
+    // The Git reader orders both collections by ID, not insertion order.
+    if (collection === "reviews") {
+      rig.state.repair!.reviews = orderRecords(
+        rig.state.repair!.reviews.map((value) => ({ id: value.id, value })),
+      );
+    } else {
+      rig.state.repair!.releaseRequests = orderRecords(
+        rig.state.repair!.releaseRequests.map((value) => ({
+          id: value.id,
+          value,
+        })),
+      );
+    }
+    rig.clock.advance(5 * MINUTE);
+    const reloaded = await pass(rig);
+    assert.equal(
+      reloaded.summary.recordsStepped,
+      0,
+      "row order is not an input",
+    );
+    assert.equal(reloaded.summary.recordsRead, 60);
+    assert.equal(reloaded.summary.recordsSkipped, 60);
+    assert.deepEqual(reloaded.summary.skipReasons, {
+      unchanged_inputs: 60,
+      waiting: 0,
+    });
+    assert.deepEqual(reloaded.stepped, []);
+    assert.equal(
+      rig.state.repairHead,
+      head,
+      "a reordered reload costs no write",
+    );
+    assert.equal(rig.state.repairWrites, writes);
+
+    // Canonicalizing order must not hide a real change to either ledger.
+    if (collection === "reviews") {
+      rig.state.repair!.reviews[0].observedAt++;
+    } else {
+      rig.state.repair!.releaseRequests[0].revision = SHA2;
+    }
+    rig.clock.advance(5 * MINUTE);
+    const changed = await pass(rig);
+    assert.equal(changed.summary.recordsStepped, 1);
+    assert.equal(changed.summary.recordsSkipped, 59);
+    assert.equal(rig.github.batchesOf(REPOS[0].name), 3, "one batch per pass");
+    assert.deepEqual(rig.github.calls, [], "no per-record reads or effects");
+    assert.deepEqual(rig.state.repair!.reservations, [], "no model charge");
+  });
+}
 
 Deno.test("input gate: reservation reload order does not wake 60 unchanged records", async () => {
   const rig = makeRig(

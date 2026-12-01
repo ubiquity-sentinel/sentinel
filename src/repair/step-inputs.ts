@@ -88,12 +88,14 @@ export function stepFingerprint(
     version: STEP_INPUTS_VERSION,
     record: stepContent(record),
     inputs,
+    // Trusted writes append ledger rows; Git reloads each collection by ID.
+    // Reordering the same rows must not wake an otherwise unchanged record.
     reviews: pr === null
       ? []
       : snapshot.reviews.filter((review) =>
         review.pullRequest.number === pr &&
         sameRepositoryIdentity(review.repository, record.repository)
-      ),
+      ).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     // Admission appends reservations; Git reloads them in ID order. Only
     // their content, not that storage ordering, is an input to the step.
     reservations: snapshot.reservations.filter((row) =>
@@ -101,7 +103,7 @@ export function stepFingerprint(
     ).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     releaseRequests: snapshot.releaseRequests.filter((request) =>
       releaseRequestMatchesDelivery(request, record)
-    ),
+    ).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     dependencies: record.dependencies.map((id) => [
       id,
       snapshot.work.find((row) => row.id === id)?.nextStep ?? null,

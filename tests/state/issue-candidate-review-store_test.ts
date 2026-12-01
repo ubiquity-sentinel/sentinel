@@ -316,6 +316,85 @@ Deno.test("issue review journal refuses missing or conflicting lineage and unver
   });
 });
 
+Deno.test("issue review observations use the fetched snapshot when another target advances the journal", async (t) => {
+  await withFixture(
+    async ({ candidate, makeStore, runner, readSidecarHead }) => {
+      const { key, intent, running, ready, bound } = await reviewRows();
+      for (const row of [intent, running, ready, bound]) {
+        assert.deepEqual(await candidate.append(row), {
+          ok: true,
+          value: "applied",
+        });
+      }
+      for (const phase of ["ready", "bindings"] as const) {
+        await t.step(phase, async () => {
+          const other = await reviewRows({ ...REPO, name: `other-${phase}` });
+          let advanced = false;
+          let advancedHead = "";
+          const observer = makeStore({
+            async runGit(args, opts) {
+              assert.notEqual(args[0], "push", "observations never write");
+              if (args[0] === "fetch" && !advanced) {
+                advanced = true;
+                // The observer already looked up the old head. A sibling's
+                // native completion now advances the shared ref before fetch.
+                assert.deepEqual(await candidate.append(other.intent), {
+                  ok: true,
+                  value: "applied",
+                });
+                advancedHead = await readSidecarHead();
+              }
+              return runner.runGit(args, opts);
+            },
+          });
+          assert.deepEqual(
+            phase === "ready"
+              ? await observer.read(REPO, key, "ready")
+              : await observer.readBindings(REPO, key),
+            { ok: true, value: phase === "ready" ? ready : [bound] },
+          );
+          assert.ok(advanced, "the lookup/fetch race was exercised");
+          assert.equal(await readSidecarHead(), advancedHead);
+        });
+      }
+    },
+  );
+});
+
+Deno.test("issue review appends retain exact-head CAS when the journal advances during fetch", async () => {
+  await withFixture(async ({ candidate, makeStore, runner }) => {
+    const { key, intent, running } = await reviewRows();
+    const other = await reviewRows({ ...REPO, name: "other-writer" });
+    assert.deepEqual(await candidate.append(intent), {
+      ok: true,
+      value: "applied",
+    });
+    let advanced = false;
+    const writer = makeStore({
+      async runGit(args, opts) {
+        assert.notEqual(args[0], "push", "a stale append must not publish");
+        if (args[0] === "fetch" && !advanced) {
+          advanced = true;
+          assert.deepEqual(await candidate.append(other.intent), {
+            ok: true,
+            value: "applied",
+          });
+        }
+        return runner.runGit(args, opts);
+      },
+    });
+    assert.deepEqual(await writer.append(running), {
+      ok: true,
+      value: "conflict",
+    });
+    assert.ok(advanced);
+    assert.deepEqual(await candidate.read(REPO, key, "running"), {
+      ok: true,
+      value: null,
+    });
+  });
+});
+
 Deno.test("issue review running has one CAS winner and reconciles a lost push response", async () => {
   await withFixture(async ({ candidate, makeStore, runner }) => {
     const { key, intent, running, ready } = await reviewRows();
