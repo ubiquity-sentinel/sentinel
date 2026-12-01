@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { withHostedGateTransportFixture } from "../fixtures/private-gate-liveness-transport.ts";
+import {
+  assertGateDispatchCleanup,
+  withHostedGateTransportFixture,
+} from "../fixtures/private-gate-liveness-transport.ts";
 
 const SCENARIOS = [
   { fault: "staged-ref", reason: "ref_mismatch", issued: 0 },
@@ -28,6 +31,17 @@ const SCENARIOS = [
   { fault: "lost-reply", reason: "github_unavailable", issued: 1 },
   { fault: "cooldown-write-error", reason: "github_unavailable", issued: 1 },
 ] as const;
+
+Deno.test("host private gate clears unissued send intents in the active pass", async (t) => {
+  await withHostedGateTransportFixture(async (run) => {
+    for (const fault of ["ambiguous-intent", "recovery-deadline"] as const) {
+      await t.step(
+        fault,
+        async () => assertGateDispatchCleanup(await run(fault), fault),
+      );
+    }
+  });
+});
 
 Deno.test("host private gate records local dispatch refusals without spending a send", async (t) => {
   await withHostedGateTransportFixture(async (run) => {

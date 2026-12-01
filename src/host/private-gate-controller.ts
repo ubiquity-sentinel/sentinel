@@ -601,7 +601,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     plan: PrivateGatePlanV1,
     closed: readonly SavedRequest[],
   ): Promise<GateDecision> {
-    const { enrollment, git, remote, pass, clock, validate } = this.deps;
+    const { enrollment, git, remote, store, pass, clock, validate } = this.deps;
     const { value, revision } = saved;
     const last = value.sends.at(-1);
     if (privateGateDispatchSettling(value, pass)) {
@@ -629,11 +629,34 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       return refused("private gate clock precedes this request");
     }
     const intent = { passId: pass.id, at, runId: null };
-    const admitted = await this.save(revision, {
+    const withIntent = {
       ...value,
       sends: [...value.sends, intent],
-    });
-    if (!admitted.ok) return refused(admitted.error.detail);
+    };
+    const admitted = await this.save(revision, withIntent);
+    if (!admitted.ok) {
+      // Read back the exact unsent tail before changing the journal.
+      const current = await store.read(value.request.key);
+      if (
+        current.ok && isGitSha(current.value.revision) &&
+        current.value.value !== null &&
+        sameGateValue(current.value.value.request, value.request) &&
+        current.value.value.sends.length === withIntent.sends.length &&
+        withoutUnsentPrivateGateSend(current.value.value, intent) !== null
+      ) {
+        const reverted = await this.discardUnsent({
+          revision: current.value.revision,
+          value: current.value.value,
+        });
+        if (!reverted.ok) return waiting(reverted.error.detail);
+        const prior = reverted.value.value;
+        return last !== undefined && prior.canonical === null &&
+            !privateGateDispatchSettling(prior, pass)
+          ? await this.closeUnobservable(reverted.value, closed.length + 1)
+          : waiting(admitted.error.detail);
+      }
+      return refused(admitted.error.detail);
+    }
     const discovered: { runs?: ObservedRuns; unreadable?: true } = {};
     const ownsIntent = async () => {
       const current = await this.deps.store.read(value.request.key);

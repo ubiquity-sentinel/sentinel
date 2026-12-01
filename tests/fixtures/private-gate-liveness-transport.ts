@@ -1,23 +1,37 @@
 import assert from "node:assert/strict";
 import { asGitSha } from "../../src/contracts/brands.ts";
 import { HOSTED_CONTROLLER_PROFILES } from "../../src/contracts/hosted-controller-deployment.ts";
-import { portError, portOk } from "../../src/contracts/ports.ts";
+import {
+  portError,
+  portOk,
+  type PortResultV1,
+} from "../../src/contracts/ports.ts";
 import { readPrivateGateEnrollmentV1 } from "../../src/contracts/private-gate-enrollment.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateEnrollmentV1,
   PrivateGateExecutionBindingV1,
+  PrivateGateSendV1,
   PrivateGateStateV1,
   PrivateGateSubjectV1,
 } from "../../src/contracts/private-gate.ts";
 import { reviewTaskStatementDigest } from "../../src/contracts/review-task-acceptance.ts";
-import { fetchHttpTransport } from "../../src/github/http.ts";
+import {
+  fetchHttpTransport,
+  type HttpTransportV1,
+} from "../../src/github/http.ts";
 import { SENTINEL_APP_SLUG } from "../../src/host/hosted-app-grant.ts";
 import { createPrivateGateHostV1 } from "../../src/host/private-gate-host.ts";
 import { ADMITTED_ISSUE_OWNER } from "../../src/repair/issue-admission.ts";
-import { OPERATION_MARGIN_MS } from "../../src/repair/loop-bounds.ts";
-import { GitPrivateGateStore } from "../../src/state/private-gate-store.ts";
-import { DenoGitRunner } from "../../src/state/state-git.ts";
+import {
+  OPERATION_MARGIN_MS,
+  REVIEW_BOUND_MS,
+} from "../../src/repair/loop-bounds.ts";
+import {
+  GitPrivateGateStore,
+  PRIVATE_GATE_STATE_REF,
+} from "../../src/state/private-gate-store.ts";
+import { DenoGitRunner, type GitRunnerV1 } from "../../src/state/state-git.ts";
 import {
   fixtureGit,
   targetRepo,
@@ -39,6 +53,7 @@ const BASE_REF = "main";
 const HEAD_REF = "candidate";
 const GATE_DEFAULT = "bootstrap";
 const NOW = Date.parse("2026-01-01T00:00:00Z");
+const RECOVERY_WRITE_WINDOW_MS = 10_000;
 const ISSUE_BODY = "Repair fixture example";
 const ISSUE_TITLE = "Fixture issue";
 const WORKFLOW = "on:\n" +
@@ -101,10 +116,12 @@ export type HostedGateTransportFault =
   | "cooldown-read-error"
   | "deadline"
   | "lost-reply"
-  | "cooldown-write-error";
+  | "cooldown-write-error"
+  | "ambiguous-intent"
+  | "recovery-deadline";
 
 interface HostedGateTransportObservation {
-  decision: PrivateGateDecisionV1;
+  decision: PrivateGateDecisionV1 | null;
   state: PrivateGateStateV1<PrivateGateExecutionBindingV1>;
   ownerKey: string | null;
   postRefs: string[];
@@ -112,6 +129,11 @@ interface HostedGateTransportObservation {
   passId: string;
   finalGuard: boolean;
   recordedLimit: boolean;
+  dispatchPreflight: boolean;
+  lostIntentReadback: boolean;
+  originalSend?: PrivateGateSendV1;
+  settlement?: PortResultV1<readonly string[]>;
+  finalReadTimeout?: number;
 }
 
 /** Exercise the real hosted controller with local Git and a scripted fetch. */
@@ -261,21 +283,64 @@ export async function withHostedGateTransportFixture<T>(
         GIT_CONFIG_KEY_2: "protocol.file.allow",
         GIT_CONFIG_VALUE_2: "always",
       });
-      let now = NOW;
-      const deadline = NOW + OPERATION_MARGIN_MS + 60_000;
+      const recoveryFault = fault === "recovery-deadline";
+      const sweepDeadline = NOW + OPERATION_MARGIN_MS +
+        RECOVERY_WRITE_WINDOW_MS;
+      const deadline = recoveryFault
+        ? sweepDeadline + OPERATION_MARGIN_MS
+        : NOW + OPERATION_MARGIN_MS + 60_000;
+      let now = recoveryFault ? NOW - REVIEW_BOUND_MS : NOW;
+      let recovering = false;
       let stagedRef: string | undefined;
       let nativePullRead = false;
       let finalDefaultRead = false;
       let finalGuard = false;
       let recordedLimit = false;
+      let finalReadTimeout: number | undefined;
+      let loseReadback = false;
+      let lostIntentReadback = false;
+      let pushes = 0;
       const posts: string[] = [];
+      const store = new GitPrivateGateStore({
+        remoteUrl: "file://" + journal,
+        scratchDir: scratch + "/readback",
+        runner: new DenoGitRunner(scratch),
+      });
+      const stateRunner: GitRunnerV1 = {
+        async runGit(args, options) {
+          if (loseReadback && args[0] === "ls-remote") {
+            loseReadback = false;
+            lostIntentReadback = true;
+            return { ok: false, code: 1, stdout: "", stderr: "" };
+          }
+          const result = await stateGit.runGit(args, options);
+          if (
+            fault === "ambiguous-intent" && args[0] === "push" && ++pushes === 2
+          ) {
+            assert(
+              result.ok,
+              "the intent push must apply before readback fails",
+            );
+            loseReadback = true;
+          }
+          return result;
+        },
+      };
+      const trackFinalRead =
+        (transport: HttpTransportV1): HttpTransportV1 => (request) => {
+          if (
+            recovering && request.url.endsWith("/git/ref/heads/" + GATE_DEFAULT)
+          ) {
+            finalReadTimeout = request.deadlineMs;
+          }
+          return transport(request);
+        };
 
-      const host = createPrivateGateHostV1({
+      const hostOptions = {
         profile: PROFILE,
         registry,
         mode: "advance",
         gateToken: () => "fixture-gate-token",
-        pass: { id: "fixture:" + index, startedAt: NOW },
         clock: { now: () => now },
         deadline,
         cooldownGate: {
@@ -306,7 +371,7 @@ export async function withHostedGateTransportFixture<T>(
               : Promise.resolve(portOk(undefined));
           },
         },
-        http: fetchHttpTransport(async (address, init) => {
+        http: trackFinalRead(fetchHttpTransport(async (address, init) => {
           const url = new URL(address);
           assert.equal(url.origin, "https://api.github.com");
           const [, , owner, name, ...parts] = url.pathname.split("/");
@@ -365,6 +430,11 @@ export async function withHostedGateTransportFixture<T>(
           }
           if (resource === "git/ref/heads/" + GATE_DEFAULT && !isTarget) {
             finalDefaultRead = true;
+            if (recovering) {
+              const pending = await store.read(stagedRef!.split("/").at(-1)!);
+              assert(pending.ok && pending.value.value?.sends.length === 2);
+              now = sweepDeadline - OPERATION_MARGIN_MS;
+            }
             return Response.json(refWire(
               GATE_DEFAULT,
               fault === "default-tip" ? head : gateDefault,
@@ -425,26 +495,61 @@ export async function withHostedGateTransportFixture<T>(
             return Response.json({ total_count: 0, workflow_runs: [] });
           }
           assert.fail("Unexpected provider fixture path " + url.pathname);
-        }),
+        })),
         trustedPath,
         scratch,
-        stateRunner: stateGit,
-      });
-      const delivery = host.forTarget(
-        TARGET_REPOSITORY,
-        "fixture-target-token",
-      )?.delivery;
+        stateRunner,
+      } satisfies Omit<Parameters<typeof createPrivateGateHostV1>[0], "pass">;
+      const deliveryFor = (id: string) => {
+        const host = createPrivateGateHostV1({
+          ...hostOptions,
+          pass: { id, startedAt: now },
+        });
+        return host.forTarget(
+          TARGET_REPOSITORY,
+          "fixture-target-token",
+        )?.delivery;
+      };
+      const passId = "fixture:" + index;
+      const delivery = deliveryFor(passId);
       assert(delivery);
-      const decision = await delivery.evaluate(subject, "advance");
-      assert(stagedRef, JSON.stringify(decision));
-      // Read an independently composed journal on the same real Git ref. The
-      // production host above bounded its own journal writes with the hard deadline.
-      const store = new GitPrivateGateStore({
-        remoteUrl: "file://" + journal,
-        scratchDir: scratch + "/readback",
-        runner: new DenoGitRunner(scratch),
-      });
-      const recorded = await store.read(stagedRef.split("/").at(-1)!);
+      let decision: PrivateGateDecisionV1 | null = await delivery.evaluate(
+        subject,
+        "advance",
+      );
+      let originalSend: PrivateGateSendV1 | undefined;
+      let settlement: PortResultV1<readonly string[]> | undefined;
+      if (recoveryFault) {
+        assert(stagedRef);
+        const initial = await store.read(stagedRef.split("/").at(-1)!);
+        assert(initial.ok && initial.value.value?.sends.length === 1);
+        originalSend = initial.value.value.sends[0];
+        assert.equal(originalSend.runId, null);
+        assert.deepEqual(posts.splice(0), [stagedRef]);
+        now = NOW;
+        recovering = true;
+        finalDefaultRead = finalGuard = false;
+        const next = deliveryFor(passId + ":recovery");
+        assert(next?.settleTarget);
+        settlement = await next.settleTarget({
+          deadline: sweepDeadline,
+          recoverySubject: () => Promise.resolve(subject),
+        });
+        decision = null;
+      }
+      let key = stagedRef?.split("/").at(-1);
+      if (fault === "ambiguous-intent") {
+        const row = await fixtureGit(journal, [
+          "ls-tree",
+          "-r",
+          "--name-only",
+          PRIVATE_GATE_STATE_REF,
+          "v1/requests",
+        ]);
+        key = /^v1\/requests\/([a-f0-9]{64})\.json$/.exec(row)?.[1];
+      }
+      assert(key, JSON.stringify(decision));
+      const recorded = await store.read(key);
       assert(recorded.ok && recorded.value.value, JSON.stringify(recorded));
       const owner = await store.readCandidate(TARGET.id, BASE_REF);
       assert(owner.ok, JSON.stringify(owner));
@@ -453,13 +558,39 @@ export async function withHostedGateTransportFixture<T>(
         state: recorded.value.value,
         ownerKey: owner.value.value?.request.key ?? null,
         postRefs: posts,
-        stagedRef,
-        passId: "fixture:" + index,
+        stagedRef: recorded.value.value.request.ref,
+        passId,
         finalGuard,
         recordedLimit,
+        dispatchPreflight: nativePullRead,
+        lostIntentReadback,
+        originalSend,
+        settlement,
+        finalReadTimeout,
       };
     });
   } finally {
     await Promise.all([target.close(), gate.close()]);
+  }
+}
+
+export function assertGateDispatchCleanup(
+  result: HostedGateTransportObservation,
+  fault: "ambiguous-intent" | "recovery-deadline",
+) {
+  assert.deepEqual(result.postRefs, []);
+  assert.equal(result.ownerKey, null);
+  if (fault === "ambiguous-intent") {
+    assert(result.lostIntentReadback);
+    assert.equal(result.dispatchPreflight, false);
+    assert.deepEqual(result.state.sends, []);
+    assert.deepEqual(result.state.abandoned, { passId: result.passId });
+  } else {
+    assert(result.finalGuard);
+    assert.equal(result.finalReadTimeout, RECOVERY_WRITE_WINDOW_MS);
+    assert.deepEqual(result.settlement, portOk([]));
+    assert(result.originalSend);
+    assert.deepEqual(result.state.sends, [result.originalSend]);
+    assert.equal(result.state.unproven?.reason, "dispatch_unobservable");
   }
 }

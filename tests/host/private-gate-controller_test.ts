@@ -21,6 +21,7 @@ import {
 import { createPrivateGateController } from "../../src/host/private-gate-controller.ts";
 import { REPEAT_FAILURE_PARK_THRESHOLD } from "../../src/repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../../src/repair/loop-bounds.ts";
+import { allowsPrivateGateStateTransition } from "../../src/state/private-gate-send-transition.ts";
 
 const BASE = asGitSha("a".repeat(40));
 const HEAD = asGitSha("b".repeat(40));
@@ -680,6 +681,60 @@ Deno.test("private gate takes no paid action if the admission CAS is lost or amb
       assert.deepEqual(rig.sends, []);
     });
   }
+});
+
+Deno.test("private gate preserves a peer's send when intent confirmation fails", async (t) => {
+  for (const status of ["conflict", "ambiguous"] as const) {
+    await t.step(status, async () => {
+      const rig = new Fixture();
+      const write = rig.store.write;
+      const peer = { passId: "peer", at: rig.now, runId: null };
+      rig.store.write = async (revision, next) => {
+        if (next.sends[0]?.passId !== "local") return write(revision, next);
+        assert.deepEqual(
+          await write(revision, { ...next, sends: [peer] }),
+          portOk("applied"),
+        );
+        return portOk(status);
+      };
+      const decision = await rig.pass("local").evaluate(SUBJECT, "advance");
+      assert.equal(decision.kind, "waiting");
+      assert.deepEqual(rig.state().sends, [peer]);
+      assert.equal(rig.state().abandoned, undefined);
+      assert.deepEqual(rig.sends, []);
+    });
+  }
+  await t.step("earlier acknowledgement during recovery", async () => {
+    const rig = new Fixture();
+    rig.nextRun = null;
+    await rig.pass("first").evaluate(SUBJECT, "advance");
+    const { request, sends } = rig.state();
+    const acknowledged = { ...sends[0], runId: RUN_1.id };
+    const write = rig.store.write;
+    rig.store.write = async (revision, next) => {
+      if (next.sends.length !== 2) return write(revision, next);
+      assert.deepEqual(await write(revision, next), portOk("applied"));
+      const current = await rig.store.read(request.key);
+      assert(current.ok && current.value.value);
+      const withAck = { ...next, sends: [acknowledged, next.sends[1]] };
+      assert(allowsPrivateGateStateTransition(next, withAck));
+      assert.deepEqual(
+        await write(current.value.revision, withAck),
+        portOk("applied"),
+      );
+      return portOk("ambiguous");
+    };
+    rig.now += REVIEW_BOUND_MS;
+    assert.equal(
+      (await rig.pass("recovery").evaluate(SUBJECT, "advance")).kind,
+      "waiting",
+    );
+    const recorded = rig.state();
+    assert.deepEqual(recorded.sends, [acknowledged]);
+    assert.equal(recorded.unproven, undefined);
+    assert.equal(recorded.lastUnsent?.passId, "recovery");
+    assert.deepEqual(rig.sends, [request.ref]);
+  });
 });
 
 Deno.test("private gate refuses to send after another pass records a run", async () => {

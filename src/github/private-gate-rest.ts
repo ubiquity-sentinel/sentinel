@@ -9,6 +9,7 @@ import {
   type PrivateGateCommentAuthor,
   publishPrivateGateComment,
 } from "./private-gate-comment.ts";
+import type { HttpTransportV1 } from "./http.ts";
 import {
   gateWorkflowPath,
   parseNativeGateRun,
@@ -33,6 +34,7 @@ import { verifyGateAttempt } from "./private-gate-verification.ts";
 
 export interface PrivateGateRestOptionsV1 extends PrivateGateReadOptions {
   appAuthor: PrivateGateCommentAuthor;
+  dispatchHttp?: HttpTransportV1;
 }
 
 function safeReason(error: unknown): string {
@@ -63,16 +65,20 @@ export function createPrivateGateRestV1(
   options: PrivateGateRestOptionsV1,
 ): PrivateGateRemoteV1 {
   const { open, http } = privateGateRead(options);
+  const openDispatch = options.dispatchHttp === undefined
+    ? open
+    : privateGateRead({ ...options, http: options.dispatchHttp }).open;
 
   async function openRequest(
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
     requireActiveWorkflow: boolean,
+    openRepository = open,
   ) {
     await requirePrivateGateRequest(request);
     const { binding } = request;
     const [target, gate] = await Promise.all([
-      open(binding.target),
-      open(binding.gate),
+      openRepository(binding.target),
+      openRepository(binding.gate),
     ]);
     if (requireActiveWorkflow) {
       await readGateWorkflow(gate, binding.workflowPath, binding.workflowId);
@@ -114,7 +120,7 @@ export function createPrivateGateRestV1(
     async dispatch(request, beforeWrite, defaultTip) {
       let attempted = false;
       try {
-        const { target, gate } = await openRequest(request, true);
+        const { target, gate } = await openRequest(request, true, openDispatch);
         await requireGateGitBinding(target, gate, request);
         await requireGateStagedRef(gate, request);
         if (request.binding.kind !== "base") {

@@ -152,9 +152,7 @@ export function createPrivateGateHostV1(
       Math.min(input.deadline, sweepDeadline) - input.clock.now();
     // Reserve time to record the result of a staged or attempted write within
     // the same absolute run and credential deadline.
-    const writeRemainingMs = () =>
-      Math.min(sweepDeadline, input.deadline - OPERATION_MARGIN_MS) -
-      input.clock.now();
+    const writeRemainingMs = () => remainingMs() - OPERATION_MARGIN_MS;
     const journal = input.store ?? new GitPrivateGateStore({
       scratchDir: `${input.scratch}/private-gate`,
       remoteUrl: `https://github.com/${input.profile.repository}.git`,
@@ -163,17 +161,21 @@ export function createPrivateGateHostV1(
     });
     const targetScope = input.targetInstallationId ?? repository.installationId;
 
-    const boundedHttp: HttpTransportV1 = (request) => {
-      const remaining = remainingMs();
+    const boundedHttp = (request: HttpRequestV1, dispatch = false) => {
+      const remaining = dispatch ? writeRemainingMs() : remainingMs();
       if (remaining <= 0) {
-        throw new PrivateGateHttpNotSent("private gate deadline elapsed");
+        throw new PrivateGateHttpNotSent(
+          dispatch
+            ? "private gate write deadline elapsed"
+            : "private gate deadline elapsed",
+        );
       }
       return input.http({
         ...request,
         deadlineMs: Math.min(request.deadlineMs ?? remaining, remaining),
       });
     };
-    const scopedHttp: HttpTransportV1 = async (request: HttpRequestV1) => {
+    const scopedHttp = async (request: HttpRequestV1, dispatch = false) => {
       const authorization = request.headers.get("authorization");
       const scope = authorization === `Bearer ${targetToken}`
         ? targetScope
@@ -190,13 +192,7 @@ export function createPrivateGateHostV1(
           );
         }
       }
-      if (
-        request.method === "POST" && request.url.endsWith("/dispatches") &&
-        writeRemainingMs() <= 0
-      ) {
-        throw new PrivateGateHttpNotSent("private gate write deadline elapsed");
-      }
-      const result = await boundedHttp(request);
+      const result = await boundedHttp(request, dispatch);
       if (scope !== null) {
         const limit = await classifyGitHubRateLimit(result, input.clock.now());
         if (limit !== null) {
@@ -205,13 +201,13 @@ export function createPrivateGateHostV1(
       }
       return result;
     };
-    const privateHttp: HttpTransportV1 = (request) => {
+    const privateHttp = (request: HttpRequestV1, dispatch = false) => {
       if (input.mode !== "advance" && request.method !== "GET") {
         throw new PrivateGateHttpNotSent(
           "private gate verify transport is read-only",
         );
       }
-      return scopedHttp(request);
+      return scopedHttp(request, dispatch);
     };
     const tokenFor = (repo: PrivateGateRepositoryV1): string => {
       if (sameRepository(repo, enrollment.target)) return targetToken;
@@ -283,6 +279,7 @@ export function createPrivateGateHostV1(
     const remote = createPrivateGateRestV1({
       tokenFor,
       http: privateHttp,
+      dispatchHttp: (request) => privateHttp(request, true),
       appAuthor,
     });
     const publish = createPrivateGateCommentPublisher(
