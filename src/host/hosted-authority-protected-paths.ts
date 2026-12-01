@@ -1,6 +1,7 @@
 /** Private gate authority paths that only Sentinel's own owner may land. */
 const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
   "ops/hosted-autonomy-private-gate.ts",
+  "ops/hosted-autonomy-train-landing.ts",
   "ops/private-gate-minutes-finalize-host.ts",
   "ops/private-gate-minutes-finalize.ts",
   "ops/private-gate-minutes-main.ts",
@@ -22,6 +23,8 @@ const PRIVATE_GATE_OWNER_LANDING_PATHS: readonly string[] = Object.freeze([
   "src/host/private-gate-git-workflows.ts",
   "src/host/private-gate-git.ts",
   "src/host/private-gate-host.ts",
+  "src/host/private-gate-observation.ts",
+  "src/host/private-gate-settlement.ts",
   "src/host/private-gate-token.ts",
   "src/repair/private-gate-delivery-queue.ts",
   "src/repair/private-gate-delivery.ts",

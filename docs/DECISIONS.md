@@ -36,6 +36,8 @@ A local cooldown, deadline or preflight refusal is recorded as definitely unsent
 
 Every authority-bearing gate path requires owner landing for Sentinel self-repairs from the revision that adds it, including when enrollment is off. The owner-landing policy covers `ops/private-gate-minutes.ts` because its total feeds paid-work admission. `ops/hosted-autonomy-main.ts` attaches the maintenance port and `src/host/hosted-runtime-child.ts` forwards enrollment to repair. Those wiring files rely on the protected executors to make the CI decision. If the port is omitted, the ordinary lane applies its native CI requirements. A caller-supplied receipt reference cannot relax that policy.
 
+The owner-landing set includes the train landing verifier. Its answer can select the train proof path for an enrolled landing, so changing that answer requires the same authority as changing gate landing verification.
+
 Protected merge code verifies the enrolled receipt against the reviewed task, base, head, exact tree and saved request key, run ID and attempt. Only then can an enrolled expected job satisfy its configured context in place of absent or verified never-started native CI. Uncovered configured contexts keep their ordinary requirements. A failed Actions job that ran remains blocking until a later attempt of the same workflow run has exactly one job with that name in each attempt and that later job ran and succeeded. Skipped and cancelled siblings count toward uniqueness. Advisory pending statuses keep their existing grace per producer. The native executor rechecks the live pull request, issue and base tip before the expected-head merge.
 
 ### Rollback floor for private gate enrollment
