@@ -15,6 +15,7 @@ export interface PrivateGateEnrollmentV1 {
   workflowBlob: GitSha;
   event: "workflow_dispatch";
   dispatchCoversPullRequest: boolean;
+  admission?: "open" | "drain";
   expectedJobs?: readonly string[];
   /** Additional target-owned CI control files/directories that must match the base. */
   ciPaths: readonly string[];
@@ -214,6 +215,10 @@ export interface PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ): Promise<PrivateGateDecisionV1>;
+  /** Observes and settles an existing candidate without opening or sending a request. */
+  settleCandidate?(
+    subject: PrivateGateSubjectV1,
+  ): Promise<PrivateGateDecisionV1>;
   /** Attributes a candidate failure against the independently tested base tree. */
   evaluateBase?(
     subject: PrivateGateSubjectV1,
@@ -241,6 +246,8 @@ export interface PrivateGateStateV1<
   request: PrivateGateRequestV1<Binding>;
   requestedAt: number;
   sends: readonly PrivateGateSendV1[];
+  /** Last intent the transport confirmed never reached the dispatch POST. */
+  lastUnsent?: Pick<PrivateGateSendV1, "passId" | "at">;
   canonical: PrivateGateRunV1 | null;
   duplicates: readonly number[];
   receipt: PrivateGateReceiptV1<Binding> | null;
@@ -266,6 +273,8 @@ export interface PrivateGateCommentStateV1 {
   commentId: number | null;
   /** The exact comment body is bound before publication. */
   outcome?: PrivateGateReceiptV1["outcome"];
+  /** Exact bodies a superseded claim may already have published. */
+  previousBodies?: readonly string[];
   /** Known comment confirmed deleted before reserving a replacement. */
   replaces?: number;
   settled: boolean;
@@ -353,6 +362,10 @@ export interface PrivateGateGitV1 {
 
 export type PrivateGateWriteGuardV1 = () => Promise<PortResultV1<void>>;
 
+export type PrivateGateDispatchResultV1 =
+  | { ok: true; value: number }
+  | { ok: false; error: PortErrorV1; notSent?: true };
+
 export interface PrivateGateRemoteV1 {
   checkEnrollment(
     enrollment: PrivateGateEnrollmentV1,
@@ -361,7 +374,7 @@ export interface PrivateGateRemoteV1 {
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
     beforeWrite: PrivateGateWriteGuardV1,
     defaultTip: PrivateGateDefaultTipV1,
-  ): Promise<PortResultV1<number>>;
+  ): Promise<PrivateGateDispatchResultV1>;
   listRuns(
     request: PrivateGateRequestV1<PrivateGateExecutionBindingV1>,
   ): Promise<PortResultV1<readonly PrivateGateListedRunV1[]>>;
@@ -383,6 +396,7 @@ export interface PrivateGateRemoteV1 {
   recoverComment(
     request: PrivateGateRequestV1,
     claim: PrivateGateCommentStateV1,
+    beforeCleanup: PrivateGateWriteGuardV1,
   ): Promise<PortResultV1<number | null>>;
   publishComment(
     request: PrivateGateRequestV1,
@@ -390,5 +404,7 @@ export interface PrivateGateRemoteV1 {
     knownId: number | null,
     beforeWrite: PrivateGateWriteGuardV1,
     replaces?: number,
+    beforeCleanup?: PrivateGateWriteGuardV1,
+    previousBodies?: readonly string[],
   ): Promise<PortResultV1<number>>;
 }

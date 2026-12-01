@@ -383,13 +383,20 @@ Deno.test("the private cycle reports accepted enrollment without exposing target
       dispatchCoversPullRequest: true,
       ciPaths: [],
     };
+    const draining = {
+      ...target,
+      target: { fullName: "example-org/another-product", id: 23 },
+      gate: { fullName: `${profile.selfTokenOwner}/another-gate`, id: 29 },
+      admission: "drain",
+    };
     for (
-      const raw of [
-        undefined,
-        "",
-        JSON.stringify({ version: 1, targets: [] }),
-        JSON.stringify({ version: 1, targets: [target] }),
-      ]
+      const [raw, count, drainCount] of [
+        [undefined, 0, 0],
+        ["", 0, 0],
+        [JSON.stringify({ version: 1, targets: [] }), 0, 0],
+        [JSON.stringify({ version: 1, targets: [target] }), 1, 0],
+        [JSON.stringify({ version: 1, targets: [target, draining] }), 2, 1],
+      ] as const
     ) {
       await Deno.writeTextFile(path, "");
       messages.length = 0;
@@ -407,16 +414,18 @@ Deno.test("the private cycle reports accepted enrollment without exposing target
       });
       const summary = await Deno.readTextFile(path);
       if (raw) {
-        const count = JSON.parse(raw).targets.length;
         const accepted =
-          `Private gate enrollment document accepted (targets=${count}).`;
+          `Private gate enrollment document accepted (targets=${count}, draining=${drainCount}).`;
         assert(summary.split("\n").includes(accepted), summary);
         assert.deepEqual(messages, [accepted]);
       } else {
         assert.equal(summary, "");
         assert.deepEqual(messages, []);
       }
-      assert.doesNotMatch(summary, /example-product|example-gate/);
+      assert.doesNotMatch(
+        summary,
+        /example-product|example-gate|another-product|another-gate/,
+      );
     }
   } finally {
     console.log = originalLog;

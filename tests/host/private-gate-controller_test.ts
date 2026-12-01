@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
+  PRIVATE_GATE_CANDIDATE_ABSENT,
   type PrivateGateCommentStateV1,
   type PrivateGateEnrollmentV1,
   type PrivateGateExecutionBindingV1,
@@ -265,7 +266,7 @@ class Fixture {
     dispatch: async (request, beforeWrite) => {
       this.beforeDispatchWrite?.();
       const ready = await beforeWrite();
-      if (!ready.ok) return ready;
+      if (!ready.ok) return { ...ready, notSent: true };
       assert(this.staged.has(request.ref));
       assert.equal(this.state(request.key).sends.at(-1)?.at, this.now);
       this.sends.push(request.ref);
@@ -523,6 +524,7 @@ Deno.test("private gate adopts an unacknowledged run that becomes visible at the
   assert.equal(observed.kind, "passed");
   assert.deepEqual(rig.state().canonical, RUN_1);
   assert.deepEqual(rig.sends, [ref]);
+  assert.equal(rig.state().sends.length, 1);
 });
 
 Deno.test("private gate refuses a retry when an earlier acknowledgement is saved during the final listing", async () => {
@@ -556,6 +558,7 @@ Deno.test("private gate refuses a retry when an earlier acknowledgement is saved
   });
   assert.deepEqual(rig.sends, [request.ref]);
   assert.equal(rig.state().sends[0].runId, RUN_1.id);
+  assert.equal(rig.state().sends.length, 1);
 });
 
 Deno.test("private gate closes terminal unproven generations and parks at the existing repeat failure bound", async () => {
@@ -740,10 +743,15 @@ Deno.test("private gate revalidates a closed pull, moved head/base and edited ta
   ) {
     await t.step(reason, async () => {
       const rig = new Fixture();
-      rig.driftOnValidation = { at: 3, reason };
+      rig.driftOnValidation = { at: 4, reason };
       const result = await rig.pass("drift").evaluate(SUBJECT, "advance");
       assert.deepEqual(result, { kind: "waiting", reason });
-      assert.equal(rig.state().sends.length, 1);
+      assert.deepEqual(rig.state().sends, []);
+      const samePass = await rig.pass("drift").evaluate(SUBJECT, "advance");
+      assert.deepEqual(samePass, {
+        kind: "waiting",
+        reason: "private gate dispatch is settling",
+      });
       assert.deepEqual(rig.sends, []);
       if (reason === "moved base") {
         const prior = rig.request().ref;
@@ -1031,6 +1039,107 @@ Deno.test("private gate reconciles a late earlier base run before using a saved 
   }
 });
 
+Deno.test("private gate drain blocks new candidates, base requests and recovery sends", async () => {
+  const rig = new Fixture();
+  const enrollment = { ...ENROLLMENT, admission: "drain" as const };
+  const drain = (id: string) => rig.pass(id, rig.now, enrollment);
+  const waiting = { kind: "waiting", reason: "private gate is draining" };
+  assert.deepEqual(await drain("absent").evaluate(SUBJECT, "advance"), waiting);
+  assert.deepEqual(
+    await drain("read-only").evaluate(SUBJECT, "verify"),
+    waiting,
+  );
+  assert.deepEqual(
+    await drain("base-absent").evaluateBase(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.equal(rig.writes, 0);
+  assert.equal(rig.stageCalls, 0);
+  assert.deepEqual(rig.sends, []);
+
+  rig.nextRun = null;
+  await rig.pass("open").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(
+    await drain("single-send").evaluate(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.deepEqual(rig.sends, [request.ref]);
+  assert.equal(rig.stageCalls, 1);
+  assert.equal(rig.state().unproven, undefined);
+
+  await rig.pass("open-recovery").evaluate(SUBJECT, "advance");
+  rig.now += REVIEW_BOUND_MS;
+  await drain("settle-exhausted").evaluate(SUBJECT, "advance");
+  assert.equal(rig.state().unproven?.reason, "dispatch_unobservable");
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(
+    await drain("no-successor").evaluate(SUBJECT, "advance"),
+    waiting,
+  );
+  assert.equal(rig.evidence.size, 1);
+  assert.equal(rig.stageCalls, 2);
+  assert.deepEqual(rig.sends, [request.ref, request.ref]);
+
+  const base = new Fixture();
+  await base.pass("open-base").evaluateBase(SUBJECT, "advance");
+  assert.equal(base.request().binding.kind, "base");
+  base.verdicts.set(RUN_1.id, "passed");
+  assert.deepEqual(
+    await base.pass("drain-base", base.now, enrollment).evaluateBase(
+      SUBJECT,
+      "advance",
+    ),
+    { kind: "passed" },
+  );
+  assert.equal(base.state().receipt?.outcome, "passed");
+  assert.equal(base.stageCalls, 1);
+  assert.equal(base.sends.length, 1);
+  assert.equal(base.commentCreates, 0);
+});
+
+Deno.test("private gate settlement observes only a saved candidate and never opens a successor", async () => {
+  const rig = new Fixture();
+  const settle = (passId: string) => rig.pass(passId).settleCandidate(SUBJECT);
+  assert.deepEqual(await settle("absent"), {
+    kind: "waiting",
+    reason: PRIVATE_GATE_CANDIDATE_ABSENT,
+  });
+  assert.equal(rig.writes, 0);
+  assert.equal(rig.stageCalls, 0);
+  assert.deepEqual(rig.sends, []);
+
+  rig.stageInterrupted = true;
+  await rig.pass("create").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  const prepared = rig.state();
+  rig.stageInterrupted = false;
+  assert.deepEqual(await settle("pending"), {
+    kind: "waiting",
+    reason: "private gate exact run is absent",
+  });
+  assert.deepEqual(rig.state(), prepared);
+  assert.equal(rig.stageCalls, 1);
+  assert.deepEqual(rig.sends, []);
+
+  await rig.pass("dispatch").evaluate(SUBJECT, "advance");
+  rig.unproven.set(RUN_1.id, "run_cancelled");
+  assert.equal((await settle("closed")).kind, "waiting");
+  assert.equal(rig.state().unproven?.reason, "run_cancelled");
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(await settle("no-successor"), {
+    kind: "waiting",
+    reason: "private gate earlier generation finished without a verdict",
+  });
+  assert.deepEqual(await rig.pass("verify-next").evaluate(SUBJECT, "verify"), {
+    kind: "waiting",
+    reason: PRIVATE_GATE_CANDIDATE_ABSENT,
+  });
+  assert.equal(rig.evidence.size, 1);
+  assert.deepEqual(rig.sends, [request.ref]);
+});
+
 Deno.test("private gate closes an unobservable generation after exactly one recovery POST", async () => {
   const rig = new Fixture();
   rig.nextRun = null;
@@ -1056,6 +1165,13 @@ Deno.test("private gate closes an unobservable generation after exactly one reco
       1,
     );
     rig.now++;
+    assert.equal(
+      (await rig.pass(`settle-first-${generation}`).settleCandidate(SUBJECT))
+        .kind,
+      "waiting",
+    );
+    assert.equal(rig.state(stalled.request.key).sends.length, 1);
+    assert.equal(rig.state(stalled.request.key).unproven, undefined);
     await rig.pass(`recover-${generation}`).evaluate(SUBJECT, "advance");
     assert.equal(
       rig.sends.filter((ref) => ref === stalled.request.ref).length,
@@ -1063,17 +1179,16 @@ Deno.test("private gate closes an unobservable generation after exactly one reco
     );
     rig.now += REVIEW_BOUND_MS;
     rig.incompleteList = true;
-    const unknown = await rig.pass(`unknown-${generation}`).evaluate(
+    const unknown = await rig.pass(`unknown-${generation}`).settleCandidate(
       SUBJECT,
-      "advance",
     );
     assert.equal(unknown.kind, "waiting");
     assert.equal(rig.state(stalled.request.key).unproven, undefined);
     rig.incompleteList = false;
-    const closed = await rig.pass(`close-${generation}`).evaluate(
-      SUBJECT,
-      "advance",
-    );
+    const pass = rig.pass(`close-${generation}`);
+    const closed = generation === 0
+      ? await pass.settleCandidate(SUBJECT)
+      : await pass.evaluate(SUBJECT, "advance");
     assert.equal(
       rig.sends.filter((ref) => ref === stalled.request.ref).length,
       2,

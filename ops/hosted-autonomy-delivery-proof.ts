@@ -40,8 +40,9 @@ import { queueDeliveryProvenanceRef } from "../src/github/queue-delivery-provena
 import { isVerifiedDeliveryProof } from "./hosted-autonomy-queue-proof.ts";
 import { verifiedTrainDelivery } from "./hosted-autonomy-train-landing.ts";
 import {
-  observesHostedPrivateGate,
-  settleHostedPrivateGateLanding,
+  type HostedPrivateGateLandingProof,
+  hostedPrivateGateLandingProofMatches,
+  proveHostedPrivateGateLanding,
 } from "./hosted-autonomy-private-gate.ts";
 
 export interface HostedDeliveryProof extends QueueBinding {
@@ -50,6 +51,7 @@ export interface HostedDeliveryProof extends QueueBinding {
   readonly recordId: string;
   readonly receipt: ReviewReceiptV1;
   readonly evidenceRef: EvidenceRefV1 | null;
+  readonly privateGateLanding?: HostedPrivateGateLandingProof;
 }
 type ProofContext =
   & Pick<
@@ -112,7 +114,8 @@ function mint(
   record: WorkRecordV1,
   receipt: ReviewReceiptV1,
   task: Task,
-  evidenceRef: EvidenceRefV1 | null = null,
+  evidenceRef: EvidenceRefV1 | null,
+  privateGateLanding: HostedPrivateGateLandingProof | undefined,
 ): HostedDeliveryProof {
   const proof = Object.freeze({
     kind,
@@ -129,6 +132,7 @@ function mint(
     evidenceRef: evidenceRef === null
       ? null
       : Object.freeze({ ...evidenceRef }),
+    ...(privateGateLanding === undefined ? {} : { privateGateLanding }),
   });
   minted.set(proof, {
     record: recordIdentity(record),
@@ -206,33 +210,35 @@ export async function resolveHostedDelivery(
     (expectedRevision !== null && pull.mergeCommitSha !== expectedRevision)
   ) return null;
   const task = await readTrustedTask(scope.surface, record);
-  if (observesHostedPrivateGate(scope)) {
-    const receipt = authorizingReceipt(context.snapshot, record, task);
-    if (receipt === null) return null;
-    // An ordinary train has its own immutable base and tested tree.
-    const priorTrain = record.intent === null && record.blocker === null &&
-      await verifiedTrainDelivery(
-          context.deps,
-          record,
-          pull,
-          scope.surface,
-          scope.baseBranch,
-        ) !== null;
-    const landing = priorTrain
-      ? "without_receipt"
-      : await settleHostedPrivateGateLanding(scope, record, pull);
-    if (landing !== "gated") {
-      const detail = landing === "without_receipt"
-        ? "landed_without_gate_receipt"
-        : `private_gate_landing_${landing}`;
-      const action = `delivery:${record.id}:${detail}`;
-      if (!context.actions?.includes(action)) context.actions?.push(action);
-    }
-    if (landing === "off_tip" || landing === "unavailable") return null;
-    if (priorTrain) {
-      return mint("legacy", pull.mergeCommitSha, record, receipt, task);
-    }
-  }
+  const privateGateLanding = await proveHostedPrivateGateLanding(
+    context,
+    record,
+    scope,
+    pull,
+    task,
+  );
+  if (privateGateLanding === null) return null;
+  const issue = (
+    kind: HostedDeliveryProof["kind"],
+    revision: GitSha,
+    receipt: ReviewReceiptV1,
+    evidenceRef: EvidenceRefV1 | null = null,
+  ): HostedDeliveryProof | null => {
+    const proof = mint(
+      kind,
+      revision,
+      record,
+      receipt,
+      task,
+      evidenceRef,
+      privateGateLanding,
+    );
+    return hostedPrivateGateLandingProofMatches(scope, record, proof)
+      ? proof
+      : null;
+  };
+  const trainReceipt = privateGateLanding?.trainReceipt;
+  if (trainReceipt) return issue("legacy", pull.mergeCommitSha, trainReceipt);
   if (isGatewayVpsRepository(record.repository)) {
     if (pull.number !== record.target.pr) return null;
     const custody = context.deps.queueCustody;
@@ -289,7 +295,7 @@ export async function resolveHostedDelivery(
           )
             ?.revision !== revision
       ) return null;
-      return mint("legacy", revision, record, receipt, task);
+      return issue("legacy", revision, receipt);
     }
     if (
       resolution.delivery.kind === "direct" &&
@@ -305,14 +311,7 @@ export async function resolveHostedDelivery(
     if (resolution.delivery.kind === "queue" && evidenceRef === null) {
       return null;
     }
-    return mint(
-      resolution.delivery.kind,
-      revision,
-      record,
-      receipt,
-      task,
-      evidenceRef,
-    );
+    return issue(resolution.delivery.kind, revision, receipt, evidenceRef);
   }
   // A delivery-train member (sentinel #330) lands on the tip the previous
   // member left; its ledger landing, re-checked live, is its evidence.
@@ -327,5 +326,5 @@ export async function resolveHostedDelivery(
   const receipt = authorizingReceipt(context.snapshot, record, task);
   return legacy === null || receipt === null
     ? null
-    : mint("legacy", pull.mergeCommitSha, record, receipt, task);
+    : issue("legacy", pull.mergeCommitSha, receipt);
 }

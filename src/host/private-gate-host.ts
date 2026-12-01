@@ -263,6 +263,12 @@ export function createPrivateGateHostV1(
             subject,
             input.mode === "verify" ? "verify" : mode,
           ),
+        ...(input.mode === "advance"
+          ? {
+            settleCandidate: (subject: PrivateGateSubjectV1) =>
+              coordinator.settleCandidate(subject),
+          }
+          : {}),
         evaluateBase: (subject, mode) =>
           coordinator.evaluateBase(
             subject,

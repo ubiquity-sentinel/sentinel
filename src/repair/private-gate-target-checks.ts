@@ -1,6 +1,7 @@
 /** Checks and gate receipt binding shared by repair and merge executors. */
 import { isGitSha } from "../contracts/brands.ts";
 import type { GitHubCheckV1 } from "../contracts/ports.ts";
+import { PRIVATE_GATE_CANDIDATE_ABSENT } from "../contracts/private-gate.ts";
 import type {
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
@@ -134,15 +135,27 @@ export function privateGateRequiredChecksState(
   return requiredChecksState(required, checks);
 }
 
+/** Native attribution can proceed after an existing gate passes or is absent. */
+export function privateGateAllowsNativeAttribution(
+  decision: PrivateGateDecisionV1,
+): boolean {
+  return decision.kind === "passed" ||
+    (decision.kind === "waiting" &&
+      decision.reason === PRIVATE_GATE_CANDIDATE_ABSENT);
+}
+
 /** The trusted journal must return evidence for precisely the subject supplied. */
 export async function evaluatePrivateGate(
   gate: PrivateGateDeliveryPortV1,
   subject: PrivateGateSubjectV1,
-  mode: "advance" | "verify",
+  mode: "advance" | "verify" | "settle",
   target: Pick<RepositoryIdentityV1, "owner" | "name">,
 ): Promise<PrivateGateDecisionV1> {
   try {
-    const decision = await gate.evaluate(subject, mode);
+    const decision = mode === "settle"
+      ? await (gate.settleCandidate?.(subject) ??
+        gate.evaluate(subject, "verify"))
+      : await gate.evaluate(subject, mode);
     if (decision.kind === "changed_ci") {
       return decision.paths.length > 0
         ? decision

@@ -49,8 +49,10 @@ export async function emitHostedPrivateGateMinutes(input: {
     );
     return;
   }
+  const draining =
+    enrollments.filter(({ admission }) => admission === "drain").length;
   const accepted =
-    `Private gate enrollment document accepted (targets=${enrollments.length}).`;
+    `Private gate enrollment document accepted (targets=${enrollments.length}, draining=${draining}).`;
   await Deno.writeTextFile(input.stepSummaryPath, `\n${accepted}\n`, {
     append: true,
   });

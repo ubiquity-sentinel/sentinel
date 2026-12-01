@@ -7,7 +7,6 @@ import {
 } from "../contracts/ports.ts";
 import type {
   PrivateGateBaseDecisionV1,
-  PrivateGateCommentStateV1,
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
@@ -31,6 +30,7 @@ import {
 } from "../contracts/private-gate.ts";
 import { REPEAT_FAILURE_PARK_THRESHOLD } from "../repair/attempt-policy.ts";
 import { REVIEW_BOUND_MS } from "../repair/loop-bounds.ts";
+import { withoutUnsentPrivateGateSend } from "../state/private-gate-send-transition.ts";
 import {
   isGateNumber,
   isGateReceipt,
@@ -46,8 +46,15 @@ import {
 } from "./private-gate-generations.ts";
 
 import { createPrivateGateCandidateLane } from "./private-gate-candidate-lane.ts";
+import {
+  commentPending,
+  matchesComment,
+  settlePrivateGateComment,
+} from "./private-gate-controller-comment.ts";
 
-type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1];
+const PRIVATE_GATE_DRAINING = "private gate is draining";
+
+type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1] | "settle";
 type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
 type GateDecision = PrivateGateDecisionV1<PrivateGateExecutionBindingV1>;
 type GateRequest = PrivateGateRequestV1<PrivateGateExecutionBindingV1>;
@@ -77,7 +84,7 @@ export function createPrivateGateController(
   & Required<
     Pick<
       PrivateGateDeliveryPortV1,
-      "evaluateBase" | "candidateOwner" | "retireCandidate"
+      "evaluateBase" | "candidateOwner" | "retireCandidate" | "settleCandidate"
     >
   > {
   return new PrivateGateController(deps);
@@ -109,6 +116,12 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       result.receipt.request.binding.kind === "base"
     ) return waiting("private gate result does not bind the candidate");
     return result as PrivateGateDecisionV1;
+  }
+
+  settleCandidate(
+    subject: PrivateGateSubjectV1,
+  ): Promise<PrivateGateDecisionV1> {
+    return this.evaluate(subject, "settle");
   }
 
   async evaluateBase(
@@ -304,7 +317,9 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     mode: Mode,
     firstPlan: PrivateGatePlanV1,
   ): Promise<GateDecision> {
-    const { store, pass } = this.deps;
+    const { store, pass, enrollment, validate } = this.deps;
+    const draining = enrollment.admission === "drain";
+    const maySend = mode === "advance" && !draining;
     const closed: SavedRequest[] = [];
     for (
       let generation = 0;
@@ -324,9 +339,25 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           return waiting("private gate request state is malformed");
         }
         const mayReuse = generation === 0 && request.binding.kind === "base";
-        return mode === "advance" || mayReuse
-          ? await this.openRequest(subject, plan, mode, mayReuse, closed)
-          : waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
+        if (maySend || (mayReuse && (mode === "verify" || draining))) {
+          return await this.openRequest(
+            subject,
+            plan,
+            maySend ? "advance" : "verify",
+            mayReuse,
+            closed,
+          );
+        }
+        if (draining) return waiting(PRIVATE_GATE_DRAINING);
+        if (mode === "verify" && request.binding.kind !== "base") {
+          const live = await validate(subject);
+          if (!live.ok) return waiting(live.error.detail);
+        }
+        return waiting(
+          mode === "settle" && closed.length > 0
+            ? "private gate earlier generation finished without a verdict"
+            : PRIVATE_GATE_CANDIDATE_ABSENT,
+        );
       }
       if (!isGitSha(revision) || !sameGateValue(value.request, request)) {
         return waiting("private gate request does not match saved state");
@@ -351,9 +382,17 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       if (!runs.ok) return waiting(runs.error.detail);
       const { canonical, duplicates } = runs.value;
       if (canonical === null) {
-        return mode === "advance" && duplicates.length === 0
-          ? await this.send(subject, saved, plan, closed)
-          : waiting("private gate exact run is absent");
+        if (mode !== "verify" && duplicates.length === 0) {
+          if (value.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION) {
+            return await this.closeUnobservable(saved);
+          }
+          if (maySend) {
+            return await this.send(subject, saved, plan, closed);
+          }
+        }
+        return waiting(
+          draining ? PRIVATE_GATE_DRAINING : "private gate exact run is absent",
+        );
       }
       if (value.sends.length === 0 && value.adopted !== true) {
         return waiting("private gate run has no dispatch intent");
@@ -422,7 +461,13 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           return previous.value;
         }
       }
-      if (mode === "verify") return waiting(PRIVATE_GATE_CANDIDATE_ABSENT);
+      if (mode === "verify") {
+        return waiting(
+          this.deps.enrollment.admission === "drain"
+            ? PRIVATE_GATE_DRAINING
+            : PRIVATE_GATE_CANDIDATE_ABSENT,
+        );
+      }
       const reconciled = await this.recheckClosed(subject, mode, closed);
       if (reconciled !== undefined) return reconciled;
       const started = await this.save(null, initial, true);
@@ -479,6 +524,25 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       : await this.comment(subject, adopted.value, result);
   }
 
+  private async closeUnobservable(saved: SavedRequest): Promise<GateDecision> {
+    const { pass, clock } = this.deps;
+    if (dispatchSettling(saved.value, pass)) {
+      return waiting("private gate dispatch is settling");
+    }
+    const at = clock.now();
+    if (!isGateTime(at) || at < pass.startedAt) {
+      return waiting("private gate clock precedes this pass");
+    }
+    const reason = "dispatch_unobservable";
+    const settled = await this.save(saved.revision, {
+      ...saved.value,
+      unproven: { at, reason },
+    });
+    return settled.ok
+      ? unprovenDecision(settled.value.value, reason)
+      : waiting(settled.error.detail);
+  }
+
   private async send(
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
@@ -488,41 +552,43 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     const { enrollment, git, remote, pass, clock, validate } = this.deps;
     const { value, revision } = saved;
     const last = value.sends.at(-1);
-    if (
-      value.sends.some((send) =>
-        send.passId === pass.id || send.runId !== null
-      ) ||
-      (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS)
-    ) return waiting("private gate dispatch is settling");
-    if (value.sends.length >= PRIVATE_GATE_SENDS_PER_GENERATION) {
-      const at = clock.now();
-      if (!isGateTime(at) || at < pass.startedAt) {
-        return waiting("private gate clock precedes this pass");
-      }
-      const reason = "dispatch_unobservable";
-      const settled = await this.save(revision, {
-        ...value,
-        unproven: { at, reason },
-      });
-      return settled.ok
-        ? unprovenDecision(settled.value.value, reason)
-        : waiting(settled.error.detail);
+    if (dispatchSettling(value, pass)) {
+      return waiting("private gate dispatch is settling");
     }
 
-    const current = await validate(subject);
-    if (!current.ok) return waiting(current.error.detail);
+    const refusal: { reason?: string } = {};
+    const checkAdmission = async () => {
+      const result = await validate(subject);
+      if (!result.ok) refusal.reason = result.error.detail;
+      return result;
+    };
+    const releaseRejected = async (reason: string) => {
+      if (value.request.binding.kind === "base") return waiting(reason);
+      const released = await this.candidates.retire(subject, value.request.key);
+      return waiting(released.ok ? reason : released.error.detail);
+    };
+    const current = await checkAdmission();
+    if (!current.ok) return await releaseRejected(current.error.detail);
     const ownership = await this.candidates.beforeStage(value.request);
     if (!ownership.ok) return waiting(ownership.error.detail);
     const staged = await git.stage(
       enrollment,
       plan,
-      () => validate(subject),
+      checkAdmission,
     );
-    if (!staged.ok) return waiting(staged.error.detail);
+    if (!staged.ok) {
+      return refusal.reason === undefined
+        ? waiting(staged.error.detail)
+        : await releaseRejected(refusal.reason);
+    }
 
     const at = clock.now();
     if (!isGateTime(at) || at < pass.startedAt || at < value.requestedAt) {
       return waiting("private gate clock precedes this request");
+    }
+    if (value.candidateRetired) {
+      const current = await checkAdmission();
+      if (!current.ok) return waiting(current.error.detail);
     }
     const intent = { passId: pass.id, at, runId: null };
     const { candidateRetired: _retired, ...active } = value;
@@ -566,18 +632,27 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
           );
         }
       }
-      const fresh = await validate(subject);
+      const fresh = await checkAdmission();
       if (!fresh.ok) return fresh;
       return clock.now() < at + REVIEW_BOUND_MS
         ? fresh
         : portError("unavailable", "private gate dispatch intent expired");
     }, plan.defaultTip);
+    let observed = admitted.value;
+    if (!dispatched.ok && dispatched.notSent === true) {
+      const reverted = await this.discardUnsent(admitted.value);
+      if (!reverted.ok) return waiting(reverted.error.detail);
+      if (refusal.reason !== undefined) {
+        return await releaseRejected(refusal.reason);
+      }
+      observed = reverted.value;
+    }
     if (discovered.runs?.canonical != null) {
       const { canonical, duplicates } = discovered.runs;
       return this.observe(
         subject,
         "advance",
-        admitted.value,
+        observed,
         canonical,
         duplicates,
         closed,
@@ -595,6 +670,30 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     return recorded.ok
       ? waiting("private gate run is pending")
       : waiting(recorded.error.detail);
+  }
+
+  private async discardUnsent(
+    admitted: SavedRequest,
+  ): Promise<PortResultV1<SavedRequest>> {
+    const intent = admitted.value.sends.at(-1)!;
+    const discard = (saved: SavedRequest) => {
+      const next = withoutUnsentPrivateGateSend(saved.value, intent);
+      return next === null
+        ? Promise.resolve(
+          portError("conflict", "private gate dispatch intent changed"),
+        )
+        : this.save(saved.revision, next);
+    };
+    const written = await discard(admitted);
+    if (written.ok) return written;
+    const current = await this.deps.store.read(admitted.value.request.key);
+    if (!current.ok) return current;
+    const { value, revision } = current.value;
+    if (value === null || !isGitSha(revision)) return written;
+    const refused = value.lastUnsent;
+    return refused?.passId === intent.passId && refused.at === intent.at
+      ? portOk({ value, revision })
+      : await discard({ value, revision });
   }
 
   private async acknowledge(
@@ -650,7 +749,7 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     canonical: PrivateGateRunV1,
     duplicates: readonly number[],
     closed: readonly SavedRequest[],
-    proved?: GateResult,
+    proved?: PrivateGateVerificationV1<PrivateGateExecutionBindingV1>,
   ): Promise<GateDecision> {
     const { validate, remote, store, clock } = this.deps;
     const { value } = saved;
@@ -729,134 +828,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       : await this.comment(subject, observed.value, result);
   }
 
-  private async comment(
+  private comment(
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     result: GateResult,
   ): Promise<GateDecision> {
-    const { store, remote, pass, clock, validate } = this.deps;
-    const { request: planned, receipt, commentId } = saved.value;
-    if (
-      receipt === null || planned.binding.kind === "base" ||
-      receipt.request.binding.kind === "base"
-    ) return commentPending();
-    const request = planned as PrivateGateRequestV1;
-    const { binding } = request;
-    const read = await store.readComment(binding);
-    if (!read.ok) return waiting(read.error.detail);
-    let { revision, value: claim } = read.value;
-    if (
-      claim !== null && !claim.settled && claim.commentId === null &&
-      !matchesComment(claim, request, receipt.run)
-    ) {
-      const earlier = await store.read(claim.key);
-      if (!earlier.ok) return commentPending();
-      const prior = earlier.value.value?.request;
-      if (
-        prior === undefined || prior.binding.kind === "base" ||
-        !sameGateValue(prior.binding.target, binding.target) ||
-        prior.binding.pullNumber !== binding.pullNumber ||
-        prior.binding.head !== binding.head
-      ) return commentPending();
-      const recovered = await remote.recoverComment(
-        prior as PrivateGateRequestV1,
-        claim,
-      );
-      if (!recovered.ok) return commentPending();
-      if (recovered.value !== null) {
-        claim = { ...claim, settled: true, commentId: recovered.value };
-        const settled = await store.writeComment(binding, revision, claim);
-        if (!settled.ok || settled.value !== "applied") return commentPending();
-        const readback = await store.readComment(binding);
-        if (
-          !readback.ok || !isGitSha(readback.value.revision) ||
-          !sameGateValue(readback.value.value, claim)
-        ) return commentPending();
-        revision = readback.value.revision;
-      }
-    }
-    const knownId = claim?.commentId ?? null;
-    let replaces = claim?.replaces;
-    if (knownId !== null) {
-      const deleted = await remote.commentDeleted(request, knownId);
-      if (!deleted.ok) return commentPending();
-      if (deleted.value) replaces = knownId;
-    }
-    const replacing = knownId !== null && replaces === knownId;
-    const matches = claim !== null &&
-      matchesComment(claim, request, receipt.run);
-    let acquired = false;
-    if (replacing || !matches || !claim?.settled) {
-      if (
-        claim === null || claim.settled ||
-        (claim.passId !== pass.id &&
-          pass.startedAt >= claim.at + REVIEW_BOUND_MS)
-      ) {
-        const at = clock.now();
-        if (!isGateTime(at) || at < pass.startedAt) return commentPending();
-        claim = {
-          version: 1,
-          key: request.key,
-          run: receipt.run,
-          outcome: receipt.outcome,
-          passId: pass.id,
-          at,
-          commentId: replacing ? null : knownId,
-          ...(replaces === undefined ? {} : { replaces }),
-          settled: false,
-        };
-        const admitted = await store.writeComment(binding, revision, claim);
-        if (!admitted.ok || admitted.value !== "applied") {
-          return commentPending();
-        }
-        const readback = await store.readComment(binding);
-        if (
-          !readback.ok || !isGitSha(readback.value.revision) ||
-          !sameGateValue(readback.value.value, claim)
-        ) return commentPending();
-        revision = readback.value.revision;
-        acquired = true;
-      } else if (!matches) return commentPending();
-      // A recovering process may adopt the exact visible comment at any time.
-      // Only the CAS winner can create or edit it.
-      const active = claim;
-      const published = await remote.publishComment(
-        request,
-        receipt as PrivateGateReceiptV1,
-        active.commentId,
-        async () => {
-          const current = acquired ? await store.readComment(binding) : null;
-          if (
-            !current?.ok || current.value.revision !== revision ||
-            !sameGateValue(current.value.value, active)
-          ) {
-            return portError("conflict", "private gate comment owner changed");
-          }
-          const fresh = await validate(subject);
-          if (!fresh.ok) return fresh;
-          return clock.now() < active.at + REVIEW_BOUND_MS
-            ? fresh
-            : portError("unavailable", "private gate comment intent expired");
-        },
-        active.commentId === null ? active.replaces : undefined,
-      );
-      if (!published.ok || !isGateNumber(published.value)) {
-        return commentPending();
-      }
-      claim = { ...active, settled: true, commentId: published.value };
-      const settled = await store.writeComment(binding, revision, claim);
-      if (!settled.ok || settled.value !== "applied") return commentPending();
-    }
-    if (claim?.commentId == null) return commentPending();
-    if (commentId !== claim.commentId) {
-      const recorded = await this.save(saved.revision, {
-        ...saved.value,
-        commentId: claim.commentId,
-      });
-      if (!recorded.ok) return commentPending();
-    }
-    const fresh = await validate(subject);
-    return fresh.ok ? result : waiting(fresh.error.detail);
+    return settlePrivateGateComment(
+      this.deps,
+      subject,
+      saved.value,
+      result,
+      (commentId) => this.save(saved.revision, { ...saved.value, commentId }),
+    );
   }
 
   private async save(
@@ -865,6 +848,17 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
     claimCandidate = false,
   ): Promise<PortResultV1<SavedRequest>> {
     const { store } = this.deps;
+    if (claimCandidate && expectedRevision === null) {
+      const prior = await this.candidates.retireSuperseded(
+        value.request,
+        this.observe.bind(this),
+      );
+      if (!prior.ok) return prior;
+      if (value.request.binding.kind !== "base") {
+        const live = await this.deps.validate(value.request.binding);
+        if (!live.ok) return live;
+      }
+    }
     const written = await store.write(expectedRevision, value, claimCandidate);
     if (!written.ok) return written;
     if (written.value !== "applied") {
@@ -970,6 +964,18 @@ function terminalReceipt(
   };
 }
 
+function dispatchSettling(
+  value: GateState,
+  pass: PrivateGateControllerDeps["pass"],
+): boolean {
+  const last = value.sends.at(-1);
+  return value.lastUnsent?.passId === pass.id ||
+    value.sends.some((send) =>
+      send.passId === pass.id || send.runId !== null
+    ) ||
+    (last !== undefined && pass.startedAt < last.at + REVIEW_BOUND_MS);
+}
+
 function unprovenDecision(
   value: GateState,
   reason: string,
@@ -984,16 +990,4 @@ function unprovenDecision(
 
 function waiting(reason: string): Extract<GateDecision, { kind: "waiting" }> {
   return { kind: "waiting", reason };
-}
-
-function matchesComment(
-  comment: PrivateGateCommentStateV1,
-  request: GateRequest,
-  run: PrivateGateRunV1,
-): boolean {
-  return comment.key === request.key && sameGateValue(comment.run, run);
-}
-
-function commentPending(): Extract<GateDecision, { kind: "waiting" }> {
-  return waiting("private gate result comment is unconfirmed");
 }

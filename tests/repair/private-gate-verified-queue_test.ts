@@ -24,7 +24,12 @@ import {
   reviewOperationKey,
   reviewReceiptId,
 } from "../../src/repair/keys.ts";
-import { runRepairCycle } from "../../src/repair/loop.ts";
+import {
+  createRunBounds,
+  loadRepairContext,
+  runRepairCycle,
+} from "../../src/repair/loop.ts";
+import { requestReviewFor } from "../../src/repair/loop-review-request.ts";
 import { scopeLocalRepairIssues } from "../../src/host/local-github.ts";
 import { SHA1, SHA2, SHA3, T0 } from "../state/helpers.ts";
 import { check } from "./ci-first-rig.ts";
@@ -127,6 +132,7 @@ async function fixture(options: {
   unapproved?: number;
   intents?: Record<number, number>;
   highBase?: GitSha;
+  highNeedsReview?: boolean;
   count?: number;
   candidateLane?: (clock: Clock) => PrivateGateDeliveryPortV1;
   gateOutcome?: (issue: number, mode: "advance" | "verify") => GateOutcome;
@@ -136,7 +142,9 @@ async function fixture(options: {
     repository: REPOSITORY,
     reviewer: APP,
     reviews: [
-      await reviewed(HIGH, options.highBase),
+      ...(options.highNeedsReview
+        ? []
+        : [await reviewed(HIGH, options.highBase)]),
       ...await Promise.all(
         Array.from({ length: count - 2 }, (_, index) => reviewed(index + 3)),
       ),
@@ -147,7 +155,9 @@ async function fixture(options: {
     shape: (records) =>
       records.toReversed().map((row): WorkRecordV1 => ({
         ...row,
-        nextStep: "delivery",
+        nextStep: row.related.issueNumber === HIGH && options.highNeedsReview
+          ? "review"
+          : "delivery",
         target: {
           ...row.target,
           base: row.related.issueNumber === LOW
@@ -156,7 +166,11 @@ async function fixture(options: {
         },
         createdAt: row.related.issueNumber === HIGH ? T0 - 4_000 : T0 - 2_000,
         updatedAt: row.related.issueNumber === HIGH ? T0 - 1_000 : T0,
-        counters: { ...row.counters, reviewRounds: 1 },
+        counters: {
+          ...row.counters,
+          reviewRounds:
+            row.related.issueNumber === HIGH && options.highNeedsReview ? 0 : 1,
+        },
         intent: options.intents?.[row.related.issueNumber!] === undefined
           ? null
           : {
@@ -481,6 +495,59 @@ Deno.test("an on-tip intent without approval does not hold the enrolled refresh 
   assert.ok(
     high?.intent?.kind === "base_refresh" || high?.target.base === SHA1,
   );
+});
+
+Deno.test("pre-review refresh only yields to an enrolled peer with live merge authority", async (t) => {
+  for (
+    const [label, enroll, lowGate, refresh] of [
+      ["unenrolled", false, "unavailable", false],
+      ["enrolled with an unreadable peer", true, "unavailable", true],
+      ["enrolled with a verified peer", true, "passed", false],
+    ] as const
+  ) {
+    await t.step(label, async () => {
+      const rig = await fixture({
+        enroll,
+        lowGate,
+        highBase: SHA2,
+        highNeedsReview: true,
+      });
+      const context = await loadRepairContext(
+        rig.deps,
+        createRunBounds(rig.deps, { deadline: rig.clock.now() + 60 * MINUTE }),
+      );
+      assert.ok(context);
+      const record = context.snapshot.work.find((work) =>
+        work.related.issueNumber === HIGH
+      );
+      assert.ok(record);
+      const reservations = context.snapshot.reservations;
+      const result = await requestReviewFor(
+        rig.deps,
+        context,
+        record,
+        pullNumber(HIGH),
+      );
+      const after = await rig.snapshot();
+      const current = after.work.find((work) => work.id === record.id);
+      assert.ok(current);
+      if (refresh) {
+        assert.equal(result.kind, "progress", JSON.stringify(result));
+        assert.equal(current.intent?.kind, "base_refresh");
+        assert.equal(current.intent.observedBase, SHA1);
+      } else {
+        assert.equal(result.kind, "deferred");
+        assert.match(result.detail, /issue-1 goes first$/);
+        assert.equal(current.intent, null);
+      }
+      assert.deepEqual(
+        rig.calls,
+        enroll ? [{ issue: LOW, mode: "verify" }] : [],
+      );
+      assert.deepEqual(rig.github.reviewed, []);
+      assert.deepEqual(after.reservations, reservations);
+    });
+  }
 });
 
 function observedCandidateLane() {
