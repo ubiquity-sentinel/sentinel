@@ -37,6 +37,7 @@ import type {
   LoopContextV1,
   RepairCycleDepsV1,
   RunBoundsV1,
+  StepResultV1,
 } from "./loop-types.ts";
 import { repairTransitionRefusalV1 } from "./repair-delta-rules.ts";
 import { logFanoutSummary } from "./fanout-summary-line.ts";
@@ -53,6 +54,16 @@ import {
 } from "./repair-fanout-plan.ts";
 
 export type { RepairDeltaUnauthenticatedV1 };
+
+/** The closed reason one application ended in `state_error`. */
+export type RepairDeltaStateErrorV1 =
+  | "state_unreadable"
+  | "state_unavailable"
+  | "state_conflict"
+  | "invalid_transition"
+  | "done_record_immutable"
+  | "write_refused"
+  | "cas_ambiguity";
 
 export type RepairDeltaRejectionV1 =
   | "missing"
@@ -87,6 +98,8 @@ export interface RepairDeltaApplyInputV1 {
 
 export interface RepairDeltaApplyResultV1 {
   status: "applied" | "none" | "state_error";
+  /** The closed cause of a `state_error`; null on every other status. */
+  stateError: RepairDeltaStateErrorV1 | null;
   /** The authoritative head after the write (or as read when none). */
   head: GitSha | null;
   applied: { repository: RepositoryIdentityV1; transitions: number }[];
@@ -206,6 +219,25 @@ async function validate(
   return null;
 }
 
+/** The closed reason of one failed trusted write. */
+function stateErrorReason(written: StepResultV1): RepairDeltaStateErrorV1 {
+  if (written.kind !== "state_error") return "cas_ambiguity";
+  switch (written.detail) {
+    case "repair state unavailable":
+      return "state_unavailable";
+    case "repair state moved with conflicting contents":
+      return "state_conflict";
+    case "invalid persisted transition":
+      return "invalid_transition";
+    case "a done work record cannot restart or mutate":
+      return "done_record_immutable";
+    case "checkpoint CAS conflict or ambiguity":
+      return "cas_ambiguity";
+    default:
+      return "write_refused";
+  }
+}
+
 /** Apply every valid delta in one trusted write; reject the rest whole. */
 export async function applyRepairDeltas(
   deps: Deps,
@@ -263,9 +295,11 @@ export async function applyRepairDeltas(
     applied: RepairDeltaV1[],
     late: RepairDeltaApplyResultV1["rejected"],
     handedBack = 0,
+    stateError: RepairDeltaStateErrorV1 | null = null,
   ): RepairDeltaApplyResultV1 =>
     logged({
       status,
+      stateError,
       head,
       applied: applied.map((delta) => ({
         repository: delta.repository,
@@ -284,7 +318,7 @@ export async function applyRepairDeltas(
   for (let attempt = 1; attempt <= APPLY_CAS_ATTEMPTS; attempt++) {
     const read = await deps.state.readRepair();
     if (!read.ok || read.value.status !== "found") {
-      return finish("state_error", null, [], []);
+      return finish("state_error", null, [], [], 0, "state_unreadable");
     }
     const { snapshot, head } = read.value;
     recordsSerialOwned ??= snapshot.work.filter((row) =>
@@ -327,7 +361,12 @@ export async function applyRepairDeltas(
       })
       .flatMap((id) => {
         const row = snapshot.work.find((record) => record.id === id);
-        if (row?.stepInputs === undefined) return [];
+        // A done row is immutable in the state store and is never delegated
+        // again, so its advisory stamp needs no removal (and dropping it
+        // would refuse the whole write).
+        if (row?.stepInputs === undefined || row.nextStep === "done") {
+          return [];
+        }
         const { stepInputs: _stamp, ...unstamped } = row;
         return [unstamped as typeof row];
       });
@@ -367,7 +406,14 @@ export async function applyRepairDeltas(
       return finish("applied", context.head, accepted, stale, handback.length);
     }
     if (written.kind !== "deferred") {
-      return finish("state_error", head, [], []);
+      return finish(
+        "state_error",
+        head,
+        [],
+        [],
+        0,
+        stateErrorReason(written),
+      );
     }
   }
   return finish(

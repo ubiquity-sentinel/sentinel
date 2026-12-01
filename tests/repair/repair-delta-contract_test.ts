@@ -117,6 +117,7 @@ Deno.test("repair delta: the projection ignores other repositories and bookkeepi
 Deno.test("fan-out summary line: strict, bounded and count-only", () => {
   const line = fanoutSummaryLine({
     status: "applied",
+    stateError: null,
     head: SHA1,
     applied: [{ repository: ALPHA, transitions: 3 }],
     rejected: [
