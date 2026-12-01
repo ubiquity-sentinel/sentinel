@@ -266,6 +266,8 @@ export interface PrivateGateCommentStateV1 {
   commentId: number | null;
   /** The exact comment body is bound before publication. */
   outcome?: PrivateGateReceiptV1["outcome"];
+  /** Exact bodies a superseded claim may already have published. */
+  previousBodies?: readonly string[];
   /** Known comment confirmed deleted before reserving a replacement. */
   replaces?: number;
   settled: boolean;
@@ -383,6 +385,7 @@ export interface PrivateGateRemoteV1 {
   recoverComment(
     request: PrivateGateRequestV1,
     claim: PrivateGateCommentStateV1,
+    beforeCleanup: PrivateGateWriteGuardV1,
   ): Promise<PortResultV1<number | null>>;
   publishComment(
     request: PrivateGateRequestV1,
@@ -390,5 +393,7 @@ export interface PrivateGateRemoteV1 {
     knownId: number | null,
     beforeWrite: PrivateGateWriteGuardV1,
     replaces?: number,
+    beforeCleanup?: PrivateGateWriteGuardV1,
+    previousBodies?: readonly string[],
   ): Promise<PortResultV1<number>>;
 }

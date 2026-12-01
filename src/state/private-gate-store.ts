@@ -683,6 +683,9 @@ function isCommentState(value: unknown): value is PrivateGateCommentStateV1 {
     typeof row.settled === "boolean" &&
     (row.outcome === undefined || row.outcome === "passed" ||
       row.outcome === "failed") &&
+    (row.previousBodies === undefined ||
+      (Array.isArray(row.previousBodies) &&
+        row.previousBodies.every(isSha256Hex))) &&
     (isGateNumber(row.commentId) || (row.commentId === null && !row.settled)) &&
     (row.replaces === undefined ||
       (isGateNumber(row.replaces) && row.replaces !== row.commentId));
@@ -697,10 +700,11 @@ function allowsCommentTransition(
       after.replaces === undefined;
   }
   if (after.settled) {
-    return !before.settled &&
-      (before.commentId === null || after.commentId === before.commentId) &&
+    return after.commentId !== null &&
+      (before.commentId === null || after.commentId <= before.commentId) &&
+      (!before.settled || after.commentId !== before.commentId) &&
       sameGateValue(
-        { ...after, settled: false, commentId: before.commentId },
+        { ...after, settled: before.settled, commentId: before.commentId },
         before,
       );
   }

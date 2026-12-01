@@ -4,6 +4,7 @@ import type {
   PrivateGateExecutionBindingV1,
   PrivateGateRemoteV1,
   PrivateGateRequestV1,
+  PrivateGateWriteGuardV1,
 } from "../contracts/private-gate.ts";
 import {
   type PrivateGateCommentAuthor,
@@ -205,7 +206,7 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async recoverComment(request, claim) {
+    async recoverComment(request, claim, beforeCleanup) {
       try {
         await requirePrivateGateRequest(request);
         const target = await open(request.binding.target);
@@ -215,6 +216,7 @@ export function createPrivateGateRestV1(
             request,
             claim,
             options.appAuthor,
+            commentGuard(beforeCleanup),
           ),
         );
       } catch (error) {
@@ -222,7 +224,15 @@ export function createPrivateGateRestV1(
       }
     },
 
-    async publishComment(request, receipt, knownId, beforeWrite, replaces) {
+    async publishComment(
+      request,
+      receipt,
+      knownId,
+      beforeWrite,
+      replaces,
+      beforeCleanup,
+      previousBodies,
+    ) {
       try {
         const { target, gate } = await openRequest(request);
         const id = await publishPrivateGateComment(
@@ -232,16 +242,21 @@ export function createPrivateGateRestV1(
           receipt,
           knownId,
           options.appAuthor,
-          async () => {
-            const ready = await beforeWrite();
-            if (!ready.ok) gateFailure("pull_changed");
-          },
+          commentGuard(beforeWrite),
           replaces,
+          commentGuard(beforeCleanup ?? beforeWrite),
+          previousBodies,
         );
         return portOk(id);
       } catch (error) {
         return portFailure(error);
       }
     },
+  };
+}
+
+function commentGuard(validate: PrivateGateWriteGuardV1) {
+  return async () => {
+    if (!(await validate()).ok) gateFailure("pull_changed");
   };
 }

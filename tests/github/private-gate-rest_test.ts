@@ -839,15 +839,22 @@ function commentWire(body: string, id = COMMENT_ID) {
   };
 }
 
-Deno.test("private gate uses exact REST proof across a Git journal restart and replaces a deleted comment", async (t) => {
+async function commentRestart(
+  t: Deno.TestContext,
+  scenario: "ordinary" | "duplicate" | "stale replacement" | "never applied",
+) {
   const exact = await request();
   let dispatches = 0;
   let staged = false;
   let nextCommentId = COMMENT_ID;
-  const replacementId = COMMENT_ID + 1;
+  const replacementId = COMMENT_ID + (scenario === "duplicate" ? 2 : 1);
   let attempt = RUN.attempt;
   let now = 100;
-  let comment: ReturnType<typeof commentWire> | null = null;
+  const comments = new Map<number, ReturnType<typeof commentWire>>();
+  let staleList = false;
+  let omitAfterRecovery = false;
+  let loseBeforeApply = false;
+  let losePatch = false;
   const { remote, calls } = fixture(exact, ({ url, method, body }) => {
     if (
       url.pathname === `${GATE_SCOPE}/git/ref/heads/${exact.ref}` && !staged
@@ -868,7 +875,10 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
       return json({ total_count: 0, workflow_runs: [] });
     }
     if (url.pathname === COMMENT_LIST && method === "GET") {
-      return json(comment ? [comment] : []);
+      const listed = staleList ? [] : [...comments.values()].reverse();
+      staleList = omitAfterRecovery;
+      omitAfterRecovery = false;
+      return json(listed);
     }
     const runPath = `${GATE_SCOPE}/actions/runs/${RUN.id}`;
     const attemptPath = `${runPath}/attempts/${attempt}`;
@@ -890,17 +900,32 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
     }
     if (url.pathname.startsWith(TARGET_SCOPE + "/issues/comments/")) {
       const id = Number(url.pathname.split("/").at(-1));
-      if (!comment || comment.id !== id) return json({}, 404);
+      let comment = comments.get(id);
+      if (!comment) return json({}, 404);
       if (method === "PATCH") {
         comment = commentWire(JSON.parse(body ?? "{}").body, id);
+        comments.set(id, comment);
+        if (losePatch) {
+          losePatch = false;
+          throw new Error("fixture loses the applied comment PATCH response");
+        }
+      }
+      if (method === "DELETE") {
+        comments.delete(id);
+        return new Response(null, { status: 204 });
       }
       return json(comment);
     }
     if (url.pathname === COMMENT_LIST && method === "POST") {
-      comment = commentWire(
+      if (loseBeforeApply) {
+        loseBeforeApply = false;
+        throw new Error("fixture drops the comment POST before applying it");
+      }
+      const comment = commentWire(
         JSON.parse(body ?? "{}").body,
         nextCommentId++,
       );
+      comments.set(comment.id, comment);
       throw new Error("fixture loses the comment POST response");
     }
   });
@@ -956,6 +981,27 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
       (await worker("read-only").evaluate(subject, "verify")).kind,
       "waiting",
     );
+    if (scenario === "duplicate") {
+      now += REVIEW_BOUND_MS;
+      staleList = true;
+      assert.equal(
+        (await worker("second-lost-comment").evaluate(subject, "advance")).kind,
+        "waiting",
+      );
+      assert.deepEqual([...comments.keys()], [COMMENT_ID, COMMENT_ID + 1]);
+
+      const wrongId = COMMENT_ID + 10;
+      comments.set(wrongId, commentWire(MARKER + "\nwrong body", wrongId));
+      const offset = calls.length;
+      assert.equal(
+        (await worker("conflicting-comment").evaluate(subject, "advance")).kind,
+        "waiting",
+      );
+      assert(calls.slice(offset).every(({ method }) => method === "GET"));
+      assert.equal(comments.size, 3);
+      comments.delete(wrongId);
+      now += REVIEW_BOUND_MS;
+    }
     const accepted = await worker("recover-comment").evaluate(
       subject,
       "advance",
@@ -972,17 +1018,19 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
     const journal = await makeStore().read(exact.key);
     assert(journal.ok && journal.value.value);
     assert.equal(journal.value.value.commentId, COMMENT_ID);
+    assert.deepEqual([...comments.keys()], [COMMENT_ID]);
     assert.equal(dispatches, 1);
     assert.equal(
       calls.filter(({ url, method }) =>
         url.pathname === COMMENT_LIST && method === "POST"
       ).length,
-      1,
+      scenario === "duplicate" ? 2 : 1,
     );
+    if (scenario === "duplicate") return;
     await t.step(
       "confirms a deleted comment and recovers exactly one replacement after a lost POST reply",
       async () => {
-        comment = null;
+        comments.clear();
         const offset = calls.length;
         assert.equal(
           (await worker("replace-comment").evaluate(subject, "advance")).kind,
@@ -1011,8 +1059,9 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
     await t.step(
       "a lost replacement is recovered before rebinding to a newer attempt",
       async () => {
-        comment = null;
+        comments.clear();
         const strandedId = nextCommentId;
+        loseBeforeApply = scenario === "never applied";
         assert.equal(
           (await worker("lost-replacement").evaluate(subject, "advance")).kind,
           "waiting",
@@ -1026,14 +1075,34 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
         attempt++;
         now += REVIEW_BOUND_MS;
         const offset = calls.length;
-        const recovered = await worker("rerun").evaluate(subject, "advance");
+        const earlierBody = comments.get(strandedId)?.body;
+        if (scenario === "stale replacement") {
+          staleList = true;
+          losePatch = true;
+        }
+        if (scenario === "ordinary") omitAfterRecovery = true;
+        let recovered = await worker("rerun").evaluate(subject, "advance");
+        if (
+          scenario === "ordinary" || scenario === "stale replacement" ||
+          scenario === "never applied"
+        ) {
+          assert.equal(recovered.kind, "waiting");
+          const pending = await makeStore().readComment(BINDING);
+          assert(
+            pending.ok && pending.value.value?.previousBodies?.length === 1,
+          );
+          if (scenario === "ordinary") {
+            assert.equal(pending.value.value.commentId, strandedId);
+          }
+          recovered = await worker("retry-rerun").evaluate(subject, "advance");
+        }
         assert.equal(recovered.kind, "passed");
         assert.equal(recovered.receipt.run.attempt, attempt);
         const latest = calls.slice(offset);
         const path = `${TARGET_SCOPE}/issues/comments/${strandedId}`;
         assert.equal(
           latest.filter(({ method }) => method === "POST").length,
-          0,
+          scenario === "never applied" ? 1 : 0,
         );
         const readAt = latest.findIndex(({ url, method }) =>
           url.pathname === path && method === "GET"
@@ -1041,7 +1110,11 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
         const patchAt = latest.findIndex(({ url, method }) =>
           url.pathname === path && method === "PATCH"
         );
-        assert(readAt >= 0 && patchAt > readAt);
+        if (scenario === "never applied") {
+          assert.equal(patchAt, -1);
+        } else {
+          assert(readAt >= 0 && patchAt > readAt);
+        }
         const row = await makeStore().readComment(BINDING);
         assert(row.ok && row.value.value);
         assert.equal(row.value.value.commentId, strandedId);
@@ -1051,12 +1124,39 @@ Deno.test("private gate uses exact REST proof across a Git journal restart and r
           await worker("verify-new").evaluate(subject, "verify"),
           recovered,
         );
+        if (scenario === "stale replacement") {
+          assert(earlierBody);
+          const olderId = COMMENT_ID - 1;
+          comments.set(olderId, commentWire(earlierBody, olderId));
+          assert.deepEqual(
+            await worker("late-copy").evaluate(subject, "advance"),
+            recovered,
+          );
+          assert.deepEqual([...comments.keys()], [olderId]);
+          assert(comments.get(olderId)?.body.includes(recovered.receipt.url));
+          const journal = await makeStore().read(exact.key);
+          assert(journal.ok && journal.value.value?.commentId === olderId);
+          assert.deepEqual(
+            await worker("verify-late-copy").evaluate(subject, "verify"),
+            recovered,
+          );
+        }
       },
     );
   } finally {
     await Deno.remove(root, { recursive: true });
   }
-});
+}
+
+Deno.test("private gate uses exact REST proof across a Git journal restart and replaces a deleted comment", (t) =>
+  commentRestart(t, "ordinary"));
+Deno.test("private gate reconciles duplicate App comments after two lost creates and a stale listing", (t) =>
+  commentRestart(t, "duplicate"));
+Deno.test("private gate keeps the earlier claim while a lost replacement is missing from the listing", (t) =>
+  commentRestart(t, "stale replacement"));
+
+Deno.test("private gate replaces an earlier claim whose create never applied", (t) =>
+  commentRestart(t, "never applied"));
 
 Deno.test("private gate refuses dispatch from a plan with a moved default branch tip", async () => {
   const exact = await request();
@@ -1092,7 +1192,7 @@ Deno.test("private gate refuses an edited task after native dispatch preflight",
   assert(!calls.some(({ method }) => method === "POST"));
 });
 
-Deno.test("private gate recovers a lost comment create and patch using the App's exact marker", async () => {
+Deno.test("private gate recovers a lost comment create and refuses an invalid body on a bound ID", async () => {
   const exact = await request();
   const forged = {
     ...commentWire(MARKER, 999),
@@ -1149,14 +1249,10 @@ Deno.test("private gate recovers a lost comment create and patch using the App's
       .ok,
     false,
   );
-  assert.deepEqual(
-    await remote.publishComment(exact, passed.receipt, COMMENT_ID, allowWrite),
-    { ok: true, value: COMMENT_ID },
-  );
-  assert.equal(writes, 2);
+  assert.equal(writes, 1);
   assert.deepEqual(
     calls.filter(({ method }) => method !== "GET").map(({ method }) => method),
-    ["POST", "PATCH"],
+    ["POST"],
   );
 });
 

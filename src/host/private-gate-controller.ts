@@ -7,7 +7,6 @@ import {
 } from "../contracts/ports.ts";
 import type {
   PrivateGateBaseDecisionV1,
-  PrivateGateCommentStateV1,
   PrivateGateDecisionV1,
   PrivateGateDeliveryPortV1,
   PrivateGateEnrollmentV1,
@@ -46,6 +45,11 @@ import {
 } from "./private-gate-generations.ts";
 
 import { createPrivateGateCandidateLane } from "./private-gate-candidate-lane.ts";
+import {
+  commentPending,
+  matchesComment,
+  settlePrivateGateComment,
+} from "./private-gate-controller-comment.ts";
 
 type Mode = Parameters<PrivateGateDeliveryPortV1["evaluate"]>[1];
 type GateState = PrivateGateStateV1<PrivateGateExecutionBindingV1>;
@@ -729,134 +733,18 @@ class PrivateGateController implements PrivateGateDeliveryPortV1 {
       : await this.comment(subject, observed.value, result);
   }
 
-  private async comment(
+  private comment(
     subject: PrivateGateSubjectV1,
     saved: SavedRequest,
     result: GateResult,
   ): Promise<GateDecision> {
-    const { store, remote, pass, clock, validate } = this.deps;
-    const { request: planned, receipt, commentId } = saved.value;
-    if (
-      receipt === null || planned.binding.kind === "base" ||
-      receipt.request.binding.kind === "base"
-    ) return commentPending();
-    const request = planned as PrivateGateRequestV1;
-    const { binding } = request;
-    const read = await store.readComment(binding);
-    if (!read.ok) return waiting(read.error.detail);
-    let { revision, value: claim } = read.value;
-    if (
-      claim !== null && !claim.settled && claim.commentId === null &&
-      !matchesComment(claim, request, receipt.run)
-    ) {
-      const earlier = await store.read(claim.key);
-      if (!earlier.ok) return commentPending();
-      const prior = earlier.value.value?.request;
-      if (
-        prior === undefined || prior.binding.kind === "base" ||
-        !sameGateValue(prior.binding.target, binding.target) ||
-        prior.binding.pullNumber !== binding.pullNumber ||
-        prior.binding.head !== binding.head
-      ) return commentPending();
-      const recovered = await remote.recoverComment(
-        prior as PrivateGateRequestV1,
-        claim,
-      );
-      if (!recovered.ok) return commentPending();
-      if (recovered.value !== null) {
-        claim = { ...claim, settled: true, commentId: recovered.value };
-        const settled = await store.writeComment(binding, revision, claim);
-        if (!settled.ok || settled.value !== "applied") return commentPending();
-        const readback = await store.readComment(binding);
-        if (
-          !readback.ok || !isGitSha(readback.value.revision) ||
-          !sameGateValue(readback.value.value, claim)
-        ) return commentPending();
-        revision = readback.value.revision;
-      }
-    }
-    const knownId = claim?.commentId ?? null;
-    let replaces = claim?.replaces;
-    if (knownId !== null) {
-      const deleted = await remote.commentDeleted(request, knownId);
-      if (!deleted.ok) return commentPending();
-      if (deleted.value) replaces = knownId;
-    }
-    const replacing = knownId !== null && replaces === knownId;
-    const matches = claim !== null &&
-      matchesComment(claim, request, receipt.run);
-    let acquired = false;
-    if (replacing || !matches || !claim?.settled) {
-      if (
-        claim === null || claim.settled ||
-        (claim.passId !== pass.id &&
-          pass.startedAt >= claim.at + REVIEW_BOUND_MS)
-      ) {
-        const at = clock.now();
-        if (!isGateTime(at) || at < pass.startedAt) return commentPending();
-        claim = {
-          version: 1,
-          key: request.key,
-          run: receipt.run,
-          outcome: receipt.outcome,
-          passId: pass.id,
-          at,
-          commentId: replacing ? null : knownId,
-          ...(replaces === undefined ? {} : { replaces }),
-          settled: false,
-        };
-        const admitted = await store.writeComment(binding, revision, claim);
-        if (!admitted.ok || admitted.value !== "applied") {
-          return commentPending();
-        }
-        const readback = await store.readComment(binding);
-        if (
-          !readback.ok || !isGitSha(readback.value.revision) ||
-          !sameGateValue(readback.value.value, claim)
-        ) return commentPending();
-        revision = readback.value.revision;
-        acquired = true;
-      } else if (!matches) return commentPending();
-      // A recovering process may adopt the exact visible comment at any time.
-      // Only the CAS winner can create or edit it.
-      const active = claim;
-      const published = await remote.publishComment(
-        request,
-        receipt as PrivateGateReceiptV1,
-        active.commentId,
-        async () => {
-          const current = acquired ? await store.readComment(binding) : null;
-          if (
-            !current?.ok || current.value.revision !== revision ||
-            !sameGateValue(current.value.value, active)
-          ) {
-            return portError("conflict", "private gate comment owner changed");
-          }
-          const fresh = await validate(subject);
-          if (!fresh.ok) return fresh;
-          return clock.now() < active.at + REVIEW_BOUND_MS
-            ? fresh
-            : portError("unavailable", "private gate comment intent expired");
-        },
-        active.commentId === null ? active.replaces : undefined,
-      );
-      if (!published.ok || !isGateNumber(published.value)) {
-        return commentPending();
-      }
-      claim = { ...active, settled: true, commentId: published.value };
-      const settled = await store.writeComment(binding, revision, claim);
-      if (!settled.ok || settled.value !== "applied") return commentPending();
-    }
-    if (claim?.commentId == null) return commentPending();
-    if (commentId !== claim.commentId) {
-      const recorded = await this.save(saved.revision, {
-        ...saved.value,
-        commentId: claim.commentId,
-      });
-      if (!recorded.ok) return commentPending();
-    }
-    const fresh = await validate(subject);
-    return fresh.ok ? result : waiting(fresh.error.detail);
+    return settlePrivateGateComment(
+      this.deps,
+      subject,
+      saved.value,
+      result,
+      (commentId) => this.save(saved.revision, { ...saved.value, commentId }),
+    );
   }
 
   private async save(
@@ -984,16 +872,4 @@ function unprovenDecision(
 
 function waiting(reason: string): Extract<GateDecision, { kind: "waiting" }> {
   return { kind: "waiting", reason };
-}
-
-function matchesComment(
-  comment: PrivateGateCommentStateV1,
-  request: GateRequest,
-  run: PrivateGateRunV1,
-): boolean {
-  return comment.key === request.key && sameGateValue(comment.run, run);
-}
-
-function commentPending(): Extract<GateDecision, { kind: "waiting" }> {
-  return waiting("private gate result comment is unconfirmed");
 }
