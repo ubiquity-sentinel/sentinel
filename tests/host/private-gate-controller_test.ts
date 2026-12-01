@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { asGitSha, type GitSha } from "../../src/contracts/brands.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
 import {
+  PRIVATE_GATE_CANDIDATE_ABSENT,
   type PrivateGateCommentStateV1,
   type PrivateGateEnrollmentV1,
   type PrivateGateExecutionBindingV1,
@@ -1038,6 +1039,47 @@ Deno.test("private gate reconciles a late earlier base run before using a saved 
   }
 });
 
+Deno.test("private gate settlement observes only a saved candidate and never opens a successor", async () => {
+  const rig = new Fixture();
+  const settle = (passId: string) => rig.pass(passId).settleCandidate(SUBJECT);
+  assert.deepEqual(await settle("absent"), {
+    kind: "waiting",
+    reason: PRIVATE_GATE_CANDIDATE_ABSENT,
+  });
+  assert.equal(rig.writes, 0);
+  assert.equal(rig.stageCalls, 0);
+  assert.deepEqual(rig.sends, []);
+
+  rig.stageInterrupted = true;
+  await rig.pass("create").evaluate(SUBJECT, "advance");
+  const request = rig.request();
+  const prepared = rig.state();
+  rig.stageInterrupted = false;
+  assert.deepEqual(await settle("pending"), {
+    kind: "waiting",
+    reason: "private gate exact run is absent",
+  });
+  assert.deepEqual(rig.state(), prepared);
+  assert.equal(rig.stageCalls, 1);
+  assert.deepEqual(rig.sends, []);
+
+  await rig.pass("dispatch").evaluate(SUBJECT, "advance");
+  rig.unproven.set(RUN_1.id, "run_cancelled");
+  assert.equal((await settle("closed")).kind, "waiting");
+  assert.equal(rig.state().unproven?.reason, "run_cancelled");
+  rig.now += REVIEW_BOUND_MS;
+  assert.deepEqual(await settle("no-successor"), {
+    kind: "waiting",
+    reason: "private gate earlier generation finished without a verdict",
+  });
+  assert.deepEqual(await rig.pass("verify-next").evaluate(SUBJECT, "verify"), {
+    kind: "waiting",
+    reason: PRIVATE_GATE_CANDIDATE_ABSENT,
+  });
+  assert.equal(rig.evidence.size, 1);
+  assert.deepEqual(rig.sends, [request.ref]);
+});
+
 Deno.test("private gate closes an unobservable generation after exactly one recovery POST", async () => {
   const rig = new Fixture();
   rig.nextRun = null;
@@ -1063,6 +1105,13 @@ Deno.test("private gate closes an unobservable generation after exactly one reco
       1,
     );
     rig.now++;
+    assert.equal(
+      (await rig.pass(`settle-first-${generation}`).settleCandidate(SUBJECT))
+        .kind,
+      "waiting",
+    );
+    assert.equal(rig.state(stalled.request.key).sends.length, 1);
+    assert.equal(rig.state(stalled.request.key).unproven, undefined);
     await rig.pass(`recover-${generation}`).evaluate(SUBJECT, "advance");
     assert.equal(
       rig.sends.filter((ref) => ref === stalled.request.ref).length,
@@ -1070,17 +1119,16 @@ Deno.test("private gate closes an unobservable generation after exactly one reco
     );
     rig.now += REVIEW_BOUND_MS;
     rig.incompleteList = true;
-    const unknown = await rig.pass(`unknown-${generation}`).evaluate(
+    const unknown = await rig.pass(`unknown-${generation}`).settleCandidate(
       SUBJECT,
-      "advance",
     );
     assert.equal(unknown.kind, "waiting");
     assert.equal(rig.state(stalled.request.key).unproven, undefined);
     rig.incompleteList = false;
-    const closed = await rig.pass(`close-${generation}`).evaluate(
-      SUBJECT,
-      "advance",
-    );
+    const pass = rig.pass(`close-${generation}`);
+    const closed = generation === 0
+      ? await pass.settleCandidate(SUBJECT)
+      : await pass.evaluate(SUBJECT, "advance");
     assert.equal(
       rig.sends.filter((ref) => ref === stalled.request.ref).length,
       2,

@@ -214,6 +214,10 @@ export interface PrivateGateDeliveryPortV1 {
     subject: PrivateGateSubjectV1,
     mode: "advance" | "verify",
   ): Promise<PrivateGateDecisionV1>;
+  /** Observes and settles an existing candidate without opening or sending a request. */
+  settleCandidate?(
+    subject: PrivateGateSubjectV1,
+  ): Promise<PrivateGateDecisionV1>;
   /** Attributes a candidate failure against the independently tested base tree. */
   evaluateBase?(
     subject: PrivateGateSubjectV1,
