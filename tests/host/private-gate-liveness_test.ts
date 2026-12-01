@@ -236,6 +236,111 @@ const storedSubject: PrivateGateSubjectV1 = {
   headRef: "candidate",
 };
 
+async function assertCursorWriteExpiry() {
+  await withLive(
+    "gate-next-settlement-key",
+    false,
+    async ({ rig, subject }) => {
+      const gate = gateLivenessFixture(rig, {
+        admission: "drain",
+        live: subject,
+      });
+      const candidate = await gate.seed(subject, "candidate", "acknowledged");
+      const base = await gate.seed(subject, "base", "acknowledged");
+      const keys = [candidate.request.key, base.request.key].sort();
+      const [first] = keys;
+      const read = gate.store.read.bind(gate.store);
+      const mark = gate.store.markSettlementVisit.bind(gate.store);
+      const reads: string[] = [];
+      let expire = true;
+      gate.store.read = (key) => {
+        reads.push(key);
+        return read(key);
+      };
+      gate.store.markSettlementVisit = async (target, key) => {
+        const result = await mark(target, key);
+        if (expire) {
+          assert.deepEqual(result, portOk("applied"));
+          expire = false;
+          rig.clock.advance(REVIEW_BOUND_MS);
+        }
+        return result;
+      };
+      const settle = () =>
+        gate.controller().settleTarget({
+          deadline: rig.clock.now() + REVIEW_BOUND_MS,
+          recoverySubject: () => assert.fail("drain must not recover"),
+        });
+      assert.deepEqual(await settle(), portOk(keys));
+      assert.deepEqual(reads, []);
+      const pending = await gate.store.listPending(TARGET.id);
+      assert(pending.ok);
+      assert.equal(pending.value.cursor, first);
+      assert.deepEqual(pending.value.keys.toSorted(), keys);
+
+      assert.deepEqual(await settle(), portOk([]));
+      assert.deepEqual(reads, keys, "restart first visits the interrupted key");
+      assert.deepEqual(await pendingKeys(gate), []);
+      await assertFreeLane(gate, subject.baseRef);
+      assert.deepEqual(gate.posts, []);
+    },
+  );
+}
+
+async function assertRecoveryBesideUnreadablePeer(peerFirst: boolean) {
+  await withLive(
+    "gate-settle-through-recovery",
+    false,
+    async ({ rig, subject }) => {
+      const gate = gateLivenessFixture(rig, { live: subject });
+      const recovery = await gate.seed(subject, "candidate", "one issued");
+      const peer = await gate.seed(storedSubject, "base", "acknowledged");
+      assert(peer.run);
+      peer.run.unreadable = "direct";
+      const first = peerFirst ? peer.request.key : recovery.request.key;
+      assert.deepEqual(
+        await gate.store.markSettlementVisit(TARGET.id, first),
+        portOk("applied"),
+      );
+      const result = await gate.controller().settleTarget({
+        deadline: rig.clock.now() + REVIEW_BOUND_MS,
+        recoverySubject: (row) =>
+          Promise.resolve(
+            row.request.key === recovery.request.key ? subject : null,
+          ),
+      });
+
+      assert.deepEqual(gate.posts, [recovery.request.ref]);
+      assert.deepEqual(result, portOk([peer.request.key]));
+      const post = gate.effects.findIndex((event) => event.startsWith("POST "));
+      const peerRead = gate.effects.findIndex((event) =>
+        event.endsWith("/actions/runs/" + peer.run!.id)
+      );
+      assert(post >= 0 && peerRead >= 0);
+      assert.equal(peerRead < post, peerFirst, gate.effects.join("\n"));
+      const { value } = await gate.read(recovery.request);
+      assert(value);
+      assert.equal(value.sends.length, 2);
+      assert(value.sends[1].runId);
+    },
+  );
+}
+
+Deno.test("private gate sweep resumes an unread cursor and completes recovery before the next peer", async (t) => {
+  await t.step(
+    "cursor write expiry resumes its unread key first",
+    assertCursorWriteExpiry,
+  );
+  await t.step(
+    "eligible recovery precedes a later unreadable peer",
+    () => assertRecoveryBesideUnreadablePeer(false),
+  );
+  await t.step(
+    "an earlier unreadable peer does not prevent eligible recovery",
+    () => assertRecoveryBesideUnreadablePeer(true),
+  );
+});
+
 async function seedCohort(
   gate: Gate,
   subjectFor: (

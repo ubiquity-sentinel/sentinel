@@ -222,18 +222,30 @@ export async function settlePrivateGateTarget(
   }
   const pending = await store.listPending(target.id);
   if (!pending.ok) return pending;
-  const keys = orderedKeys(pending.value.keys, pending.value.cursor);
+  let cursor = pending.value.cursor;
+  const keys = orderedKeys(pending.value.keys, cursor);
+  // Resume at the named key while it is pending, otherwise at its successor.
+  if (cursor !== null && keys.at(-1) === cursor) {
+    keys.pop();
+    keys.unshift(cursor);
+  }
   const outstanding: string[] = [];
-  const recoveries: SavedRequest[] = [];
   const deadlineReached = () => clock.now() >= input.deadline;
+  const checkpoint = async (key: string): Promise<boolean> => {
+    if (cursor === key) return true;
+    const marked = await store.markSettlementVisit!(target.id, key);
+    if (!marked.ok || marked.value !== "applied") return false;
+    cursor = key;
+    return !deadlineReached();
+  };
+
   for (const [index, key] of keys.entries()) {
     if (deadlineReached()) {
       outstanding.push(...keys.slice(index));
       break;
     }
     try {
-      const marked = await store.markSettlementVisit(target.id, key);
-      if (!marked.ok || marked.value !== "applied" || deadlineReached()) {
+      if (!await checkpoint(key)) {
         outstanding.push(...keys.slice(index));
         break;
       }
@@ -242,28 +254,26 @@ export async function settlePrivateGateTarget(
       if (
         !read.ok || value === null || !isGitSha(read.value.revision) ||
         value.request.binding.target.id !== target.id || deadlineReached()
-      ) outstanding.push(key);
-      else if (
-        privateGateRequestPending(value) && !await settleOne(
-          deps,
-          { value, revision: read.value.revision },
-          deadlineReached,
-          recoveries,
-        )
+      ) {
+        outstanding.push(key);
+        continue;
+      }
+      // The read succeeded. Preserve the next unread key across settlement.
+      const next = keys[index + 1] ?? keys[0];
+      if (!await checkpoint(next)) {
+        outstanding.push(...keys.slice(index));
+        break;
+      }
+      if (!privateGateRequestPending(value)) continue;
+      const saved = { value, revision: read.value.revision };
+      const recoveries: SavedRequest[] = [];
+      if (
+        !await settleOne(deps, saved, deadlineReached, recoveries) ||
+        (recoveries.length > 0 &&
+          (deadlineReached() || !await recoverOne(deps, input, saved, recover)))
       ) outstanding.push(key);
     } catch {
       outstanding.push(key);
-    }
-  }
-
-  // Do not take a paid decision while an earlier observation is unavailable.
-  for (const saved of recoveries) {
-    if (outstanding.length > 0 || deadlineReached()) {
-      outstanding.push(saved.value.request.key);
-      continue;
-    }
-    if (!await recoverOne(deps, input, saved, recover).catch(() => false)) {
-      outstanding.push(saved.value.request.key);
     }
   }
   return portOk(outstanding);
