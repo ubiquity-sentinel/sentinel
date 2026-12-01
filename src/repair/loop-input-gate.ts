@@ -11,6 +11,7 @@
  * wrote. Every skip is counted by reason for the pass summary.
  */
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
+import { isIssueCandidateMode } from "./issue-candidate-markers.ts";
 import { PassLiveInputs } from "./loop-live-inputs.ts";
 import { persistTransition } from "./loop-state.ts";
 import type {
@@ -47,10 +48,14 @@ export class StepInputGate {
     this.live = new PassLiveInputs(deps, bounds);
   }
 
-  /** One batched read per repository holding any of these records. */
+  /** One batched read per repository holding records that use this gate. */
   async prime(records: readonly WorkRecordV1[]): Promise<void> {
     if (this.deps.clock.now() >= this.bounds.runDeadline) return;
-    await this.live.prime(records);
+    // Review-first candidates always bypass skipping in the step loop. Their
+    // lifecycle reads remain authoritative; advisory reads cannot skip a step.
+    await this.live.prime(
+      records.filter((record) => !isIssueCandidateMode(record)),
+    );
   }
 
   /** Records the ranking skipped because their explicit wait is running. */
@@ -115,7 +120,8 @@ export class StepInputGate {
           (before !== undefined && record !== undefined &&
             rearmedObservation(before, record, this.deps.clock.now()))));
     if (
-      !settled || record === undefined || record.nextStep === "done" ||
+      !settled || record === undefined || isIssueCandidateMode(record) ||
+      record.nextStep === "done" ||
       record.nextStep === "blocked"
     ) {
       this.pending.delete(id);
