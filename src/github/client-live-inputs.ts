@@ -13,6 +13,7 @@
  * error detail.
  */
 import type { GitSha } from "../contracts/brands.ts";
+import { portError, portOk, type PortResultV1 } from "../contracts/ports.ts";
 import {
   type LiveCheckRollupV1,
   type LiveInputsRequestV1,
@@ -33,6 +34,8 @@ import {
 
 /** Items (issues + pulls + branches) one GraphQL request carries at most. */
 export const LIVE_INPUTS_CHUNK = 100;
+/** Independent read-only chunks in flight for one repository. */
+const LIVE_INPUTS_READ_CONCURRENCY = 4;
 
 const BRANCH = /^[A-Za-z0-9._/-]{1,255}$/;
 const MAX_ISSUE_NUMBER = 2 ** 31 - 1;
@@ -304,4 +307,49 @@ export function mergeLiveInputs(parts: readonly LiveInputsV1[]): LiveInputsV1 {
     pulls: parts.flatMap((part) => part.pulls),
     branches: parts.flatMap((part) => part.branches),
   };
+}
+
+/**
+ * Overlap PR-bearing batches without exposing partial success. Cheap issue-only
+ * batches keep their serial fail-fast path. Stop admitting
+ * chunks on failure and drain in-flight reads before the caller can fall back
+ * to REST. Each read retains its own auth, cooldown, deadline and retry gate.
+ */
+export async function readLiveInputsChunks(
+  chunks: readonly LiveInputsChunkV1[],
+  read: (chunk: LiveInputsChunkV1) => Promise<PortResultV1<LiveInputsV1>>,
+): Promise<PortResultV1<LiveInputsV1>> {
+  const concurrency =
+    chunks.some((chunk) => chunk.items.some((item) => item.kind === "pull"))
+      ? LIVE_INPUTS_READ_CONCURRENCY
+      : 1;
+  const results: PortResultV1<LiveInputsV1>[] = [];
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (next < chunks.length && !failed) {
+      const index = next++;
+      let result: PortResultV1<LiveInputsV1>;
+      try {
+        result = await read(chunks[index]);
+      } catch {
+        result = portError("unavailable", "live inputs chunk read failed");
+      }
+      results[index] = result;
+      if (!result.ok) failed = true;
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(concurrency, chunks.length) },
+      worker,
+    ),
+  );
+  const parts: LiveInputsV1[] = [];
+  // Preserve request ordering even when the responses settle out of order.
+  for (const result of results) {
+    if (!result.ok) return result;
+    parts.push(result.value);
+  }
+  return portOk(mergeLiveInputs(parts));
 }

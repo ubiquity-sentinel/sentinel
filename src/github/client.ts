@@ -30,15 +30,15 @@ import type {
 import {
   buildLiveInputsChunks,
   type LiveInputsChunkV1,
-  mergeLiveInputs,
   parseLiveInputsChunk,
+  readLiveInputsChunks,
 } from "./client-live-inputs.ts";
 import { createDeadline } from "./http.ts";
 
 export class GitHubApiClient extends GitHubClientCiEvidence {
   /**
    * Batched live inputs of this repository's live work records (issue #326):
-   * one read-only GraphQL request per bounded chunk, through the same
+   * bounded concurrent read-only GraphQL chunks, through the same
    * authenticated gate, deadline, cooldown and typed error mapping as every
    * other GraphQL read. Exhaustive: one failed chunk fails the whole read
    * (never a partial or empty success). A transient gateway response gets
@@ -59,8 +59,7 @@ export class GitHubApiClient extends GitHubClientCiEvidence {
     if (chunks === null) {
       return portError("invalid", "live inputs request is invalid");
     }
-    const parts: LiveInputsV1[] = [];
-    for (const chunk of chunks) {
+    return await readLiveInputsChunks(chunks, async (chunk) => {
       const raw = await this.readLiveInputsChunk(chunk);
       if (raw.status === "error") {
         return portError(raw.error.kind, raw.error.detail, raw.error.rateLimit);
@@ -71,14 +70,11 @@ export class GitHubApiClient extends GitHubClientCiEvidence {
       if (raw.response.status !== 200) {
         return portError(...this.mapError(raw.response));
       }
-      const parsed = parseWire(
+      return parseWire(
         raw.response,
         (value) => parseLiveInputsChunk(value, chunk),
       );
-      if (!parsed.ok) return parsed;
-      parts.push(parsed.value);
-    }
-    return portOk(mergeLiveInputs(parts));
+    });
   }
 
   private async readLiveInputsChunk(
