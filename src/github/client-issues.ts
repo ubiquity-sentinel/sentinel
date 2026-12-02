@@ -2,6 +2,7 @@
 
 import type {
   GitHubIssueListOptionsV1,
+  GitHubIssueReadOptionsV1,
   GitHubIssueRelationsV1,
   GitHubIssueV1,
   PortResultV1,
@@ -111,6 +112,7 @@ export abstract class GitHubClientIssues extends GitHubClientHttp {
 
   async readIssue(
     issueNumber: number,
+    options?: GitHubIssueReadOptionsV1,
   ): Promise<PortResultV1<GitHubIssueV1 | null>> {
     const path = `/repos/${repoPath(this.repository)}/issues/${issueNumber}`;
     const response = await this.request(
@@ -137,7 +139,11 @@ export abstract class GitHubClientIssues extends GitHubClientHttp {
       // one. Distinct from a transport failure, never a fabricated issue.
       return portOk(null);
     }
-    if (!this.includeIssueRelations) return portOk(parsed.value.issue);
+    // Advisory fallback needs the same state-only input as the batch. A
+    // GraphQL outage must not poison an otherwise valid REST observation.
+    if (!this.includeIssueRelations || options?.liveInputsOnly === true) {
+      return portOk(parsed.value.issue);
+    }
     const relations = await this.readIssueRelations(parsed.value.issue.number);
     if (!relations.ok) return relations;
     return portOk({ ...parsed.value.issue, relations: relations.value });

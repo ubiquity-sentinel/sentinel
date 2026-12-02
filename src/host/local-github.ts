@@ -781,8 +781,8 @@ export function scopeLocalRepairIssues(port: GitHubPort): GitHubPort {
       ? { ...listed, value: listed.value.filter(isLocalRepairIssue) }
       : listed;
   };
-  port.readIssue = async (issueNumber) => {
-    const read = await readIssue(issueNumber);
+  port.readIssue = async (issueNumber, options) => {
+    const read = await readIssue(issueNumber, options);
     if (!read.ok || read.value === null || isLocalRepairIssue(read.value)) {
       return read;
     }

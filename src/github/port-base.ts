@@ -25,6 +25,7 @@ import type {
   GitHubChecksV1,
   GitHubCooldownGateV1,
   GitHubIssueListOptionsV1,
+  GitHubIssueReadOptionsV1,
   GitHubRefV1,
   IssueCloseOutcomeV1,
   MergedPullHeadsV1,
@@ -173,8 +174,9 @@ export abstract class GitHubPortBase {
 
   readIssue(
     issueNumber: number,
+    options?: GitHubIssueReadOptionsV1,
   ): Promise<PortResultV1<GitHubIssueV1 | null>> {
-    return this.client.readIssue(issueNumber);
+    return this.client.readIssue(issueNumber, options);
   }
 
   listOpenIssues(

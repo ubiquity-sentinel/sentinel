@@ -202,6 +202,7 @@ export type {
   GitHubChecksReadOptionsV1,
   GitHubCooldownGateV1,
   GitHubIssueListOptionsV1,
+  GitHubIssueReadOptionsV1,
   GitHubPort,
 } from "./ports-github.ts";
 
