@@ -4,12 +4,14 @@ import {
   PUBLIC_CONTROLLER_PROFILE,
 } from "../src/contracts/hosted-controller-deployment.ts";
 import {
+  availabilityDetails,
   DAILY_GATEWAY_DISPOSITIONS,
   DAILY_GATEWAY_KINDS,
   DAILY_GATEWAY_ROUTES,
+  type DailyGatewayObservation,
   type DailyGatewayScanReport,
   needsIncidentIssue,
-  parseDailyGatewayScanReport,
+  parseDailyGatewayObservation,
 } from "./daily-gateway-report.ts";
 import {
   createHostedFollowUpIssues,
@@ -235,29 +237,41 @@ function issueFor(
   };
 }
 
-function operationalIssue(report: DailyGatewayScanReport, run: string) {
-  if (!needsIncidentIssue(report)) return;
-  const marker = MARKER_PREFIX + "operational=incidents -->";
+function operationalIssue(report: DailyGatewayObservation, run: string) {
+  let kind, title, details;
+  if ("availability" in report) {
+    kind = report.availability;
+    title = {
+      admin_auth: "Gateway monitor credentials need attention",
+      origin_availability: "Gateway availability degraded",
+      monitor_read: "Gateway monitor could not complete its scan",
+    }[report.availability];
+    details = availabilityDetails(report);
+  } else {
+    if (!needsIncidentIssue(report)) return;
+    kind = "incidents";
+    title = "Gateway incidents observed without a reproducible repair case";
+    details = [
+      `Window: ${new Date(report.window.start_ms).toISOString()} to ${
+        new Date(report.window.end_ms).toISOString()
+      }`,
+      ...DAILY_GATEWAY_DISPOSITIONS.map((key) =>
+        `${key}: ${report.dispositions[key]}`
+      ),
+      `Active incident groups: ${report.counts.active_incident_groups}`,
+      `Gateway release: ${report.release_sha}`,
+      `Coverage: ${report.coverage}`,
+    ];
+  }
+  const marker = MARKER_PREFIX + "operational=" + kind + " -->";
   const body = [
     SENTINEL_SKIP_MARKER,
     marker,
     "",
-    `Window: ${new Date(report.window.start_ms).toISOString()} to ${
-      new Date(report.window.end_ms).toISOString()
-    }`,
-    ...DAILY_GATEWAY_DISPOSITIONS.map((key) =>
-      `${key}: ${report.dispositions[key]}`
-    ),
-    `Active incident groups: ${report.counts.active_incident_groups}`,
-    `Gateway release: ${report.release_sha}`,
-    `Coverage: ${report.coverage}`,
+    ...details,
     "https://github.com/" + CONTROLLER + "/actions/runs/" + run,
   ].join("\n");
-  return {
-    marker,
-    body,
-    title: "Gateway incidents observed without a reproducible repair case",
-  };
+  return { marker, body, title };
 }
 
 function hasSkipLabel(labels: unknown) {
@@ -312,7 +326,7 @@ export async function publishDailyGatewayIssues(
   actions: { repository: string | undefined; runId: string | undefined },
   request: IssueRequest,
 ) {
-  const report = parseDailyGatewayScanReport(input);
+  const report = parseDailyGatewayObservation(input);
   const run = actions.runId;
   require(
     deploymentRunsServiceV1(actions.repository, "gatewayMonitor") &&
@@ -321,21 +335,27 @@ export async function publishDailyGatewayIssues(
   );
 
   const operational = operationalIssue(report, run);
-  if (!operational && report.findings.length === 0) {
+  const findings = "findings" in report
+    ? report.findings.map((finding) => ({
+      ...finding,
+      issue: issueFor(finding, report, run),
+    }))
+    : [];
+  if (!operational && findings.length === 0) {
     return { status: "no_findings", created: [], existing: 0, deferred: 0 };
   }
 
   await verifyTokenScope(request);
   const operation = operational &&
     await reconcileOperationalIssue(request, operational);
-  const markers = report.findings.length ? await readExisting(request) : [];
-  const pending = report.findings.filter((finding) =>
+  const markers = findings.length ? await readExisting(request) : [];
+  const pending = findings.filter((finding) =>
     !markers.some((marker) =>
       marker.kind === finding.kind && marker.route === finding.route &&
       (marker.state === "open" || marker.release === finding.release_sha)
     )
   );
-  const existing = report.findings.length - pending.length;
+  const existing = findings.length - pending.length;
   if (!operation && pending.length === 0) {
     return { status: "unchanged", created: [], existing, deferred: 0 };
   }
@@ -349,7 +369,7 @@ export async function publishDailyGatewayIssues(
   const issuer = createHostedFollowUpIssues(request, REPOSITORY);
   const created: number[] = operation?.created ? [operation.created] : [];
   for (const finding of pending) {
-    const number = await issuer.create(issueFor(finding, report, run));
+    const number = await issuer.create(finding.issue);
     require(
       number !== null,
       "issue create not verified; reconcile the marker before retrying",

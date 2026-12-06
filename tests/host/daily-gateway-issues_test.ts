@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { isLocalRepairIssue } from "../../src/repair/issue-admission.ts";
 import { publishDailyGatewayIssues } from "../../ops/daily-gateway-issues.ts";
-import { DAILY_GATEWAY_COUNT_KEYS } from "../../ops/daily-gateway-scan.ts";
+import {
+  collectDailyGatewayHandoff,
+  DAILY_GATEWAY_COUNT_KEYS,
+} from "../../ops/daily-gateway-scan.ts";
 
 const REPOSITORY = "https://api.github.com/repos/ubiquity/ai.ubq.fi";
 const APP = "ubiquity-sentinel[bot]";
@@ -396,4 +399,140 @@ Deno.test("an unconfirmed gateway fault is operational even alongside an unrelat
     ).length,
     1,
   );
+});
+
+Deno.test("failed gateway reads cross the workflow handoff and reconcile the matching operational issue", async () => {
+  const gh = fake();
+  const privateText = "NEVER-PUBLISH-GATEWAY-DATA";
+  const now = START + WINDOW_MS;
+  const cases = [
+    ["health", "timeout", "origin_availability", "deadline", "none"],
+    ["health", 502, "origin_availability", "http_status", "5xx"],
+    ["health", 522, "origin_availability", "http_status", "5xx"],
+    [
+      "errors",
+      "offline",
+      "origin_availability",
+      "transport_unavailable",
+      "none",
+    ],
+    ["errors", 401, "admin_auth", "auth_failed", "4xx"],
+    ["incidents", 403, "admin_auth", "auth_failed", "4xx"],
+    ["auth", "invalid", "admin_auth", "auth_failed", "none"],
+    ["health", 403, "monitor_read", "auth_failed", "4xx"],
+    ["errors", 429, "monitor_read", "rate_limited", "4xx"],
+    ["incidents", 200, "monitor_read", "invalid_data", "2xx"],
+  ] as const;
+  const titles = {
+    origin_availability: "Gateway availability degraded",
+    admin_auth: "Gateway monitor credentials need attention",
+    monitor_read: "Gateway monitor could not complete its scan",
+  };
+  for (const [stage, fault, kind, reason, statusClass] of cases) {
+    const handoff = await collectDailyGatewayHandoff(
+      stage === "auth"
+        ? ""
+        : JSON.stringify({ authorization: "Bearer " + privateText }),
+      {
+        now,
+        requestTimeoutMs: 30,
+        transport(input) {
+          const path =
+            new URL(input instanceof Request ? input.url : input).pathname;
+          if (path.endsWith("/" + stage)) {
+            if (fault === "timeout") return new Promise<Response>(() => {});
+            if (fault === "offline") {
+              return Promise.reject(new Error(privateText));
+            }
+            assert.equal(typeof fault, "number");
+            return Promise.resolve(Response.json({ message: privateText }, {
+              status: Number(fault),
+              headers: { "x-error": privateText },
+            }));
+          }
+          if (path === "/health") {
+            return Promise.resolve(Response.json({
+              status: "available",
+              release: { git_sha: RELEASE, deployment_id: "vps-" + RELEASE },
+            }, {
+              headers: {
+                "x-uos-git-sha": RELEASE,
+                "x-uos-deployment-id": "vps-" + RELEASE,
+              },
+            }));
+          }
+          assert.equal(path, "/admin/errors");
+          return Promise.resolve(Response.json({ object: "list", data: [] }));
+        },
+      },
+    );
+    const [json, gate, end] = handoff.output.split("\n");
+    assert.equal(gate, "qualifies=true");
+    assert.equal(end, "");
+    assert(json.startsWith("findings_json="));
+    const observation = JSON.parse(json.slice("findings_json=".length));
+    assert.deepEqual(observation, {
+      version: 1,
+      stage,
+      reason,
+      availability: kind,
+      status_class: statusClass,
+      observed_at_ms: now,
+    });
+    assert(handoff.summary.includes("Observation: " + kind));
+    const prior = gh.calls.length;
+    const result = await publishDailyGatewayIssues(
+      observation,
+      ACTIONS,
+      gh.request,
+    );
+    const writes = gh.calls.slice(prior).filter((call) =>
+      call.method !== "GET"
+    );
+    assert.deepEqual(writes.map((write) => write.body?.title), [titles[kind]]);
+    const issue = gh.opened.find((item) => item.title === titles[kind]);
+    assert(issue);
+    assert.deepEqual(issue.labels.map((label) => label.name), [
+      "sentinel:skip",
+    ]);
+    assert.deepEqual(issue.body.split("\n"), [
+      "<!-- sentinel:skip -->",
+      `<!-- sentinel:daily-gateway-failure:v1 operational=${kind} -->`,
+      "",
+      "Stage: " + stage,
+      "Reason: " + reason,
+      "HTTP status class: " + statusClass,
+      "UTC time: " + new Date(now).toISOString(),
+      "https://github.com/ubiquity-sentinel/sentinel/actions/runs/1234",
+    ]);
+    assert(!JSON.stringify([handoff, issue, result]).includes(privateText));
+  }
+  assert.equal(gh.opened.length, 3);
+});
+
+Deno.test("publisher rejects untrusted availability fields and contradictory outage claims before GitHub", async () => {
+  const gh = fake();
+  const failure = {
+    version: 1,
+    observed_at_ms: START,
+    stage: "errors",
+    reason: "auth_failed",
+    status_class: "4xx",
+    availability: "admin_auth",
+  };
+  for (
+    const change of [
+      { stage: "private-stage" },
+      { reason: "private-reason" },
+      { status_class: "private-status" },
+      { availability: "origin_availability" },
+      { details: "private-text" },
+      { observed_at_ms: Number.MAX_SAFE_INTEGER },
+    ]
+  ) {
+    await assert.rejects(() =>
+      publishDailyGatewayIssues({ ...failure, ...change }, ACTIONS, gh.request)
+    );
+  }
+  assert.equal(gh.calls.length, 0);
 });

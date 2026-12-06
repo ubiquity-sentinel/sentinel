@@ -77,8 +77,10 @@ export interface DailyGatewayScanReport {
   findings: Finding[];
 }
 
+export class InvalidGatewayData extends Error {}
+
 export function insist(condition: unknown): asserts condition {
-  if (!condition) throw new Error(UNAVAILABLE);
+  if (!condition) throw new InvalidGatewayData(UNAVAILABLE);
 }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -130,7 +132,7 @@ export function parseDailyGatewayScanReport(
   const window = record(report.window);
   closed(window, ["start_ms", "end_ms"]);
   insist(
-    integer(window.end_ms, WINDOW_MS) - integer(window.start_ms, 0) ===
+    integer(window.end_ms, WINDOW_MS, 8.64e15) - integer(window.start_ms, 0) ===
       WINDOW_MS,
   );
   const counts = record(report.counts);
@@ -246,10 +248,129 @@ export function needsIncidentIssue(report: DailyGatewayScanReport): boolean {
     report.dispositions.gateway_fault_unconfirmed > 0;
 }
 
-export function dailyGatewayHandoff(report: DailyGatewayScanReport) {
-  const qualifies = needsIncidentIssue(report) || report.findings.length > 0;
+const STAGES = ["health", "errors", "incidents", "auth"] as const;
+const SCAN_REASONS = [
+  "auth_failed",
+  "invalid_data",
+  "http_status",
+  "rate_limited",
+  "deadline",
+  "transport_unavailable",
+  "pagination_incomplete",
+  "pagination_bound",
+] as const;
+const STATUS_CLASSES = ["none", "1xx", "2xx", "3xx", "4xx", "5xx"] as const;
+export type ScanStage = typeof STAGES[number];
+export type ScanReason = typeof SCAN_REASONS[number];
+type StatusClass = typeof STATUS_CLASSES[number];
+
+function availabilityKind(
+  stage: ScanStage,
+  reason: ScanReason,
+  statusClass: StatusClass,
+) {
+  if (stage !== "health" && reason === "auth_failed") return "admin_auth";
+  if (
+    statusClass === "5xx" || reason === "deadline" ||
+    reason === "transport_unavailable"
+  ) {
+    return "origin_availability";
+  }
+  return "monitor_read";
+}
+
+export interface AvailabilityObservation {
+  version: 1;
+  observed_at_ms: number;
+  availability: ReturnType<typeof availabilityKind>;
+  stage: ScanStage;
+  reason: ScanReason;
+  status_class: StatusClass;
+}
+
+export type DailyGatewayObservation =
+  | DailyGatewayScanReport
+  | AvailabilityObservation;
+
+export function availabilityObservation(
+  stage: ScanStage,
+  reason: ScanReason,
+  status: number | undefined,
+  time: number,
+): AvailabilityObservation {
+  const statusClass = status === undefined
+    ? "none"
+    : STATUS_CLASSES[Math.floor(integer(status, 100, 599) / 100)];
   return {
-    summary: dailyGatewayStepSummary(report),
+    version: 1,
+    observed_at_ms: integer(time, 0, 8.64e15),
+    stage,
+    reason,
+    status_class: statusClass,
+    availability: availabilityKind(stage, reason, statusClass),
+  };
+}
+
+export function parseDailyGatewayObservation(
+  input: unknown,
+): DailyGatewayObservation {
+  const data = record(input);
+  if (!Object.hasOwn(data, "availability")) {
+    return parseDailyGatewayScanReport(input);
+  }
+  closed(data, [
+    "version",
+    "observed_at_ms",
+    "availability",
+    "stage",
+    "reason",
+    "status_class",
+  ]);
+  const stage = STAGES.find((v) => v === data.stage);
+  const reason = SCAN_REASONS.find((v) => v === data.reason);
+  const statusClass = STATUS_CLASSES.find((v) => v === data.status_class);
+  insist(
+    data.version === 1 && stage && reason && statusClass &&
+      data.availability === availabilityKind(stage, reason, statusClass),
+  );
+  insist(
+    reason !== "auth_failed" || statusClass === "4xx" || statusClass === "none",
+  );
+  insist(
+    stage !== "auth" || (reason === "auth_failed" && statusClass === "none"),
+  );
+  return {
+    version: 1,
+    observed_at_ms: integer(data.observed_at_ms, 0, 8.64e15),
+    stage,
+    reason,
+    status_class: statusClass,
+    availability: availabilityKind(stage, reason, statusClass),
+  };
+}
+
+export function availabilityDetails(report: AvailabilityObservation) {
+  return [
+    `Stage: ${report.stage}`,
+    `Reason: ${report.reason}`,
+    `HTTP status class: ${report.status_class}`,
+    `UTC time: ${new Date(report.observed_at_ms).toISOString()}`,
+  ];
+}
+
+export function dailyGatewayHandoff(report: DailyGatewayObservation) {
+  const qualifies = "availability" in report || needsIncidentIssue(report) ||
+    report.findings.length > 0;
+  return {
+    summary: "availability" in report
+      ? [
+        "## Daily gateway monitoring",
+        "",
+        `Observation: ${report.availability}`,
+        ...availabilityDetails(report),
+        "",
+      ].join("\n")
+      : dailyGatewayStepSummary(report),
     output: `findings_json=${
       canonicalStringify(report)
     }\nqualifies=${qualifies}\n`,

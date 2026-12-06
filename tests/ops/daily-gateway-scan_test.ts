@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import {
+  collectDailyGatewayHandoff,
   dailyGatewayStepSummary,
   parseDailyGatewayScanReport,
   scanDailyGateway,
 } from "../../ops/daily-gateway-scan.ts";
+import { publishDailyGatewayIssues } from "../../ops/daily-gateway-issues.ts";
 import type { GatewayTransportV1 } from "../../src/adapters/gateway/http.ts";
 
 const CURRENT = "1".repeat(40);
@@ -523,4 +525,155 @@ Deno.test("current-release upstream diagnostics remain separate from repair find
   assert(
     rendered.includes("| In-band upstream failure terminals (HTTP 200) | 1 |"),
   );
+});
+
+Deno.test("public handoff, summaries and both issue types exclude private gateway fields", async () => {
+  const inc = incident(987);
+  const poisons = {
+    model: "CANARY-model",
+    capture_id: "CANARY-capture",
+    error_text: "CANARY-error",
+    headers: "CANARY-header",
+    body: "CANARY-body",
+    reasoning: "CANARY-reasoning",
+  };
+  const rows = [
+    row(1, poisons),
+    row(2, poisons),
+    row(3, { ...poisons, status: 502, failure_kind: "CANARY-kind" }),
+    row(4, {
+      ...poisons,
+      provider: "CANARY-provider",
+      route: "CANARY-route",
+      terminal_type: "CANARY-terminal",
+    }),
+  ];
+  const handoff = await collectDailyGatewayHandoff(AUTH, {
+    now: NOW,
+    transport: fixture({
+      rows,
+      pages: [{
+        data: [inc, incident(988)],
+        coverage: { status: "complete" },
+        cursor: null,
+      }],
+    }).transport,
+  });
+  const [line, gate] = handoff.output.trimEnd().split("\n");
+  assert.equal(gate, "qualifies=true");
+  const data = JSON.parse(line.slice("findings_json=".length));
+  assert.equal(data.counts.active_incident_groups, 2);
+  assert.equal(data.dispositions.gateway_fault_unconfirmed, 1);
+  assert.equal(data.dispositions.repair_candidate, 2);
+  const writes: Record<string, unknown>[] = [];
+  const receipt = await publishDailyGatewayIssues(data, {
+    repository: "ubiquity-sentinel/sentinel",
+    runId: "987",
+  }, (method, path, body) => {
+    if (path.startsWith("/installation/")) {
+      return Promise.resolve({
+        total_count: 1,
+        repositories: [{
+          full_name: "ubiquity/ai.ubq.fi",
+          private: false,
+          has_issues: true,
+        }],
+      });
+    }
+    if (method === "GET") return Promise.resolve([]);
+    assert.equal(method, "POST");
+    assert.equal(path, "/repos/ubiquity/ai.ubq.fi/issues");
+    assert(body);
+    writes.push(body);
+    return Promise.resolve({
+      ...body,
+      labels: Array.isArray(body.labels)
+        ? body.labels.map((name) => ({ name }))
+        : [],
+      number: writes.length,
+      created_at: new Date(NOW).toISOString(),
+      user: { login: "ubiquity-sentinel[bot]", type: "Bot" },
+      repository_url: "https://api.github.com/repos/ubiquity/ai.ubq.fi",
+    });
+  });
+  assert.equal(writes.length, 2);
+  const publicText = [
+    handoff.output,
+    handoff.summary,
+    JSON.stringify(writes),
+    JSON.stringify(receipt),
+  ].join("\n");
+  for (
+    const canary of [
+      "CANARY-",
+      CREDENTIAL,
+      "private-test-marker",
+      inc.incident_id,
+      inc.fingerprint,
+      incident(988).incident_id,
+      incident(988).fingerprint,
+      "request-",
+    ]
+  ) {
+    assert(!publicText.includes(canary));
+  }
+  const clean = await collectDailyGatewayHandoff(AUTH, {
+    now: NOW,
+    transport: fixture().transport,
+  });
+  assert(clean.output.endsWith("\nqualifies=false\n"));
+});
+
+Deno.test("operational observations alone open the publisher gate", async () => {
+  const cases = [
+    { rows: [], groups: 2, faults: 0 },
+    { rows: [row(1)], groups: 0, faults: 1 },
+    {
+      rows: [
+        row(1, { status: 502, provider: "unknown" }),
+        row(2, { status: 503 }),
+        row(3, {
+          status: 200,
+          provider: "surplus",
+          stream: true,
+          terminal_type: "eof",
+        }),
+      ],
+      groups: 0,
+      faults: 3,
+    },
+  ];
+  for (const { rows, groups, faults } of cases) {
+    const handoff = await collectDailyGatewayHandoff(AUTH, {
+      now: NOW,
+      transport: fixture({
+        rows,
+        pages: [{
+          data: Array.from({ length: groups }, (_, i) => incident(i + 1)),
+          cursor: null,
+          coverage: { status: "complete" },
+        }],
+      }).transport,
+    });
+    assert(handoff.output.endsWith("\nqualifies=true\n"));
+    const report = parseDailyGatewayScanReport(
+      JSON.parse(handoff.output.split("\n")[0].slice("findings_json=".length)),
+    );
+    assert.deepEqual(report.findings, []);
+    assert.equal(report.counts.active_incident_groups, groups);
+    assert.equal(report.dispositions.gateway_fault_unconfirmed, faults);
+  }
+});
+
+Deno.test("broken collector configuration cannot become a gateway observation", async () => {
+  const { transport, calls } = fixture();
+  await assert.rejects(
+    collectDailyGatewayHandoff(AUTH, {
+      now: NOW,
+      requestTimeoutMs: 0,
+      transport,
+    }),
+    UNAVAILABLE,
+  );
+  assert.equal(calls.length, 0);
 });

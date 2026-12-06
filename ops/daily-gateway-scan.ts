@@ -6,6 +6,7 @@ import {
 } from "../src/adapters/gateway/http.ts";
 
 import {
+  availabilityObservation,
   type Count,
   DAILY_GATEWAY_COUNT_KEYS,
   DAILY_GATEWAY_DISPOSITIONS,
@@ -18,12 +19,15 @@ import {
   INCIDENT_LIMIT,
   insist,
   integer,
+  InvalidGatewayData,
   type Kind,
   MAX_INCIDENT_PAGES,
   MIN_REPEAT,
   parseDailyGatewayScanReport,
   record,
   type Route,
+  type ScanReason,
+  type ScanStage,
   SHA,
   text,
   UNAVAILABLE,
@@ -60,7 +64,7 @@ function adminAuth(raw: string): GatewayAuthProviderV1 {
   try {
     input = JSON.parse(raw);
   } catch {
-    throw new Error(UNAVAILABLE);
+    throw new InvalidGatewayData(UNAVAILABLE);
   }
   const parsed = record(input);
   const headers: Record<string, string> = {};
@@ -231,7 +235,7 @@ function classifyRow(
     counts.other_failures++;
   }
   if (
-    (row.stream && STREAM_ENDS.has(row.failure)) ||
+    (row.stream && (STREAM_ENDS.has(row.failure) || row.terminal === "eof")) ||
     (row.provider === "gateway" && row.status >= 500)
   ) return "gateway_fault_unconfirmed";
   if (upstream && (row.status === 429 || row.status >= 500 || inBand)) {
@@ -287,21 +291,14 @@ function summarizeRows(
   ).map(([, finding]) => finding);
 }
 
-type ReadStage = "health" | "errors" | "incidents";
-type ScanStage = ReadStage | "auth" | "output";
-type ScanReason =
-  | "auth_failed"
-  | "invalid_data"
-  | "http_status"
-  | "rate_limited"
-  | "deadline"
-  | "transport_unavailable"
-  | "pagination_incomplete"
-  | "pagination_bound"
-  | "output_unavailable";
+type ReadStage = Exclude<ScanStage, "auth">;
 
 class ScanFailure extends Error {
-  constructor(stage: ScanStage, reason: ScanReason, status?: number) {
+  constructor(
+    readonly stage: ScanStage,
+    readonly reason: ScanReason,
+    readonly status?: number,
+  ) {
     super(
       `${UNAVAILABLE} Stage ${stage}.${
         status === undefined ? "" : ` HTTP ${status}.`
@@ -324,19 +321,19 @@ export async function scanDailyGateway(
     requestTimeoutMs?: number;
   } = {},
 ): Promise<DailyGatewayScanReport> {
+  const end = integer(options.now ?? Date.now(), WINDOW_MS, 8.64e15);
+  const window = { start_ms: end - WINDOW_MS, end_ms: end };
+  const deadline = performance.now() + TOTAL_MS;
+  const requestTimeoutMs = integer(
+    options.requestTimeoutMs ?? PER_REQUEST_MS,
+    1,
+    PER_REQUEST_MS,
+  );
   let stage: ScanStage = "auth";
   let status: number | undefined;
   try {
     const auth = adminAuth(authJson);
     const transport = options.transport ?? fetch;
-    const end = integer(options.now ?? Date.now(), WINDOW_MS);
-    const window = { start_ms: end - WINDOW_MS, end_ms: end };
-    const deadline = performance.now() + TOTAL_MS;
-    const requestTimeoutMs = integer(
-      options.requestTimeoutMs ?? PER_REQUEST_MS,
-      1,
-      PER_REQUEST_MS,
-    );
     let healthHeader: string | null = null;
     let healthDeploymentHeader: string | null = null;
     const read = async (reading: ReadStage, query: URLSearchParams) => {
@@ -392,8 +389,9 @@ export async function scanDailyGateway(
           continue;
         }
         let reason: ScanReason = "http_status";
-        if (error?.kind === "auth_failed") reason = "auth_failed";
-        else if (error?.kind === "rate_limited") reason = "rate_limited";
+        if (status === 401 || status === 403 || error?.kind === "auth_failed") {
+          reason = "auth_failed";
+        } else if (error?.kind === "rate_limited") reason = "rate_limited";
         else if (error?.detail === "gateway request exceeded the time bound") {
           reason = "deadline";
         } else if (error?.kind === "invalid" && status === 200) {
@@ -484,11 +482,32 @@ export async function scanDailyGateway(
     }
     throw new ScanFailure("incidents", "pagination_bound", status);
   } catch (error) {
-    if (error instanceof ScanFailure) throw error;
+    if (!(error instanceof InvalidGatewayData)) throw error;
     throw new ScanFailure(
       stage,
       stage === "auth" ? "auth_failed" : "invalid_data",
       status,
+    );
+  }
+}
+
+// Only typed read failures cross the job boundary. A collector or output
+// failure still exits unsuccessfully and cannot masquerade as an observation.
+export async function collectDailyGatewayHandoff(
+  authJson: string,
+  options: Parameters<typeof scanDailyGateway>[1] = {},
+) {
+  try {
+    return dailyGatewayHandoff(await scanDailyGateway(authJson, options));
+  } catch (error) {
+    if (!(error instanceof ScanFailure)) throw error;
+    return dailyGatewayHandoff(
+      availabilityObservation(
+        error.stage,
+        error.reason,
+        error.status,
+        options.now ?? Date.now(),
+      ),
     );
   }
 }
@@ -500,16 +519,13 @@ if (import.meta.main) {
     summaryPath = Deno.env.get("GITHUB_STEP_SUMMARY");
     const outputPath = Deno.env.get("GITHUB_OUTPUT");
     insist(summaryPath && outputPath);
-    const report = await scanDailyGateway(
+    const handoff = await collectDailyGatewayHandoff(
       Deno.env.get("SENTINEL_GATEWAY_AUTH_JSON") ?? "",
     );
-    const handoff = dailyGatewayHandoff(report);
     await Deno.writeTextFile(summaryPath, handoff.summary, { append: true });
     await Deno.writeTextFile(outputPath, handoff.output, { append: true });
-  } catch (error) {
-    const message = error instanceof ScanFailure
-      ? error.message
-      : new ScanFailure("output", "output_unavailable").message;
+  } catch {
+    const message = UNAVAILABLE + " Stage output. Reason output_unavailable.";
     if (summaryPath) {
       try {
         await Deno.writeTextFile(summaryPath, `${message}\n`, {
