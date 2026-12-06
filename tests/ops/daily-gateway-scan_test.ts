@@ -223,6 +223,27 @@ Deno.test("collector emits only repeated current-release failures with a closed 
       release_sha: CURRENT,
     },
   ]);
+  assert.deepEqual(report.dispositions, {
+    repair_candidate: 4,
+    gateway_fault_unconfirmed: 1,
+    upstream_provider: 2,
+    client_or_auth: 4,
+    cancelled: 2,
+    prior_release: 1,
+    unclassified: 1,
+  });
+  assert.equal(
+    Object.values(report.dispositions).reduce((sum, n) => sum + n, 0),
+    report.counts.observed_requests,
+  );
+  for (const [name, n] of Object.entries(report.dispositions)) {
+    assert(dailyGatewayStepSummary(report).includes(`| ${name} | ${n} |`));
+  }
+  assert.throws(() =>
+    parseDailyGatewayScanReport({
+      ...report,
+      dispositions: { ...report.dispositions, unclassified: 0 },
+    }), UNAVAILABLE);
   assert.equal(report.counts.observed_requests, 15);
   assert.equal(report.counts.http_4xx, 5);
   assert.equal(report.counts.client_quota, 1);

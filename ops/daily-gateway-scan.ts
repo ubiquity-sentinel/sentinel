@@ -6,165 +6,47 @@ import {
   type GatewayTransportV1,
 } from "../src/adapters/gateway/http.ts";
 
+import {
+  type Count,
+  DAILY_GATEWAY_COUNT_KEYS,
+  DAILY_GATEWAY_DISPOSITIONS,
+  DAILY_GATEWAY_ROUTES,
+  type DailyGatewayScanReport,
+  dailyGatewayStepSummary,
+  type Disposition,
+  ERROR_LIMIT,
+  type Finding,
+  INCIDENT_LIMIT,
+  insist,
+  integer,
+  type Kind,
+  MAX_INCIDENT_PAGES,
+  MIN_REPEAT,
+  parseDailyGatewayScanReport,
+  record,
+  type Route,
+  SHA,
+  text,
+  UNAVAILABLE,
+  WINDOW_MS,
+} from "./daily-gateway-report.ts";
+export {
+  DAILY_GATEWAY_COUNT_KEYS,
+  DAILY_GATEWAY_KINDS,
+  DAILY_GATEWAY_ROUTES,
+  type DailyGatewayScanReport,
+  dailyGatewayStepSummary,
+  parseDailyGatewayScanReport,
+} from "./daily-gateway-report.ts";
+
 const ORIGIN = "https://ai.ubq.fi";
-const WINDOW_MS = 48 * 60 * 60 * 1000;
 const PER_REQUEST_MS = 8_000;
 const TOTAL_MS = 60_000;
 const RESPONSE_BYTE_CAP = 2 * 1024 * 1024;
-const ERROR_LIMIT = 500;
-const INCIDENT_LIMIT = 100;
-const MAX_INCIDENT_PAGES = 20;
-const MIN_REPEAT = 2;
-const SHA = /^[0-9a-f]{40}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const INCIDENT_ID =
   /^provider-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CURSOR = /^[A-Za-z0-9_-]+={0,2}$/;
-const UNAVAILABLE = "Daily gateway failure scan unavailable.";
-
-export const DAILY_GATEWAY_ROUTES = [
-  "responses",
-  "chat.completions",
-  "decisions",
-  "systemone",
-  "images.generations",
-  "images.edits",
-  "embeddings",
-  "embeddings.jobs.create",
-  "embeddings.jobs.get",
-] as const;
-export const DAILY_GATEWAY_KINDS = [
-  "gateway_5xx",
-  "unexpected_upstream_stream_end",
-] as const;
-const UPSTREAM_SIGNAL_LABELS = [
-  ["upstream_429", "Upstream HTTP 429"],
-  ["upstream_5xx", "Upstream HTTP 5xx"],
-  [
-    "upstream_in_band_failures",
-    "In-band upstream failure terminals (HTTP 200)",
-  ],
-] as const;
-
-export const DAILY_GATEWAY_COUNT_KEYS = [
-  "observed_requests",
-  "http_4xx",
-  "client_quota",
-  "cancellations",
-  "auth_security",
-  "provider_failures",
-  "other_failures",
-  "prior_release",
-  "singleton_clusters",
-  "active_incident_groups",
-  ...UPSTREAM_SIGNAL_LABELS.map(([key]) => key),
-  ...DAILY_GATEWAY_KINDS,
-] as const;
-
-type Route = typeof DAILY_GATEWAY_ROUTES[number];
-type Kind = typeof DAILY_GATEWAY_KINDS[number];
-type Count = typeof DAILY_GATEWAY_COUNT_KEYS[number];
-interface Finding {
-  kind: Kind;
-  route: Route;
-  count: number;
-  release_sha: string;
-}
-export interface DailyGatewayScanReport {
-  version: 1;
-  window: { start_ms: number; end_ms: number };
-  release_sha: string;
-  coverage: "complete" | "partial";
-  counts: Record<Count, number>;
-  findings: Finding[];
-}
-
-function insist(condition: unknown): asserts condition {
-  if (!condition) throw new Error(UNAVAILABLE);
-}
-
-function record(value: unknown): Record<string, unknown> {
-  insist(typeof value === "object" && value !== null && !Array.isArray(value));
-  return value as Record<string, unknown>;
-}
-
-function closed(value: Record<string, unknown>, keys: readonly string[]) {
-  insist(
-    Object.keys(value).length === keys.length &&
-      keys.every((key) => Object.hasOwn(value, key)),
-  );
-}
-
-function integer(value: unknown, min: number, max = Number.MAX_SAFE_INTEGER) {
-  insist(
-    typeof value === "number" && Number.isSafeInteger(value) &&
-      value >= min && value <= max,
-  );
-  return value;
-}
-
-function text(value: unknown, max = 256) {
-  insist(typeof value === "string" && value.length > 0 && value.length <= max);
-  return value;
-}
-
-export function parseDailyGatewayScanReport(
-  value: unknown,
-): DailyGatewayScanReport {
-  const report = record(value);
-  closed(report, [
-    "version",
-    "window",
-    "release_sha",
-    "coverage",
-    "counts",
-    "findings",
-  ]);
-  insist(
-    report.version === 1 && SHA.test(text(report.release_sha, 40)) &&
-      (report.coverage === "complete" || report.coverage === "partial"),
-  );
-  const window = record(report.window);
-  closed(window, ["start_ms", "end_ms"]);
-  insist(
-    integer(window.end_ms, WINDOW_MS) - integer(window.start_ms, 0) ===
-      WINDOW_MS,
-  );
-  const counts = record(report.counts);
-  closed(counts, DAILY_GATEWAY_COUNT_KEYS);
-  const observed = integer(counts.observed_requests, 0, ERROR_LIMIT);
-  for (const key of DAILY_GATEWAY_COUNT_KEYS) {
-    integer(
-      counts[key],
-      0,
-      key === "active_incident_groups"
-        ? MAX_INCIDENT_PAGES * INCIDENT_LIMIT
-        : observed,
-    );
-  }
-  insist(
-    Array.isArray(report.findings) &&
-      report.findings.length <=
-        DAILY_GATEWAY_ROUTES.length * DAILY_GATEWAY_KINDS.length,
-  );
-  const seen = new Set<string>();
-  const totals = { gateway_5xx: 0, unexpected_upstream_stream_end: 0 };
-  for (const item of report.findings) {
-    const finding = record(item);
-    closed(finding, ["kind", "route", "count", "release_sha"]);
-    const kind = DAILY_GATEWAY_KINDS.find((value) => value === finding.kind);
-    const route = DAILY_GATEWAY_ROUTES.find((value) => value === finding.route);
-    insist(kind && route && finding.release_sha === report.release_sha);
-    const key = kind + "/" + route;
-    insist(!seen.has(key));
-    seen.add(key);
-    totals[kind] += integer(finding.count, MIN_REPEAT, observed);
-  }
-  for (const kind of DAILY_GATEWAY_KINDS) {
-    insist(totals[kind] <= integer(counts[kind], 0, observed));
-  }
-  return value as DailyGatewayScanReport;
-}
 
 const AUTH_HEADER_NAMES = new Set([
   "authorization",
@@ -292,11 +174,83 @@ function eligible(row: ErrorRow): Kind | undefined {
   ) return "unexpected_upstream_stream_end";
 }
 
+function classifyRow(
+  row: ErrorRow,
+  release: string,
+  counts: Record<Count, number>,
+  clusters: Map<string, Finding>,
+): Disposition {
+  if (
+    row.status === 499 || TRANSPORT_ENDS.has(row.terminal) ||
+    TRANSPORT_ENDS.has(row.failure)
+  ) {
+    counts.cancellations++;
+    return "cancelled";
+  }
+  if (
+    row.status === 401 || row.status === 403 || AUTH_FAILURES.has(row.failure)
+  ) {
+    counts.auth_security++;
+    return "client_or_auth";
+  }
+  if (
+    row.provider === "gateway" &&
+    (row.status === 429 || CLIENT_QUOTA.has(row.failure))
+  ) {
+    counts.client_quota++;
+    return "client_or_auth";
+  }
+  const upstream = PROVIDERS.has(row.provider);
+  const inBand = row.status === 200 &&
+    (STREAM_TERMINALS.has(row.terminal) || row.terminal === "deadline");
+  if (upstream && row.release === release) {
+    if (row.status === 429) counts.upstream_429++;
+    else if (row.status >= 500) counts.upstream_5xx++;
+    else if (inBand) counts.upstream_in_band_failures++;
+  }
+  const kind = row.release === release ? eligible(row) : undefined;
+  if (kind && row.route) {
+    counts[kind]++;
+    // A failure for each of two different upstreams is not one repeat.
+    const key = [kind, row.route, row.provider].join("/");
+    const current = clusters.get(key);
+    if (current) current.count++;
+    else {
+      clusters.set(key, {
+        kind,
+        route: row.route,
+        count: 1,
+        release_sha: release,
+      });
+    }
+    return "gateway_fault_unconfirmed";
+  } else if (
+    upstream && (row.status === 429 || row.status >= 500)
+  ) {
+    counts.provider_failures++;
+  } else if (row.status < 400 || row.status >= 500) {
+    counts.other_failures++;
+  }
+  if (
+    (row.stream && STREAM_ENDS.has(row.failure)) ||
+    (row.provider === "gateway" && row.status >= 500)
+  ) return "gateway_fault_unconfirmed";
+  if (upstream && (row.status === 429 || row.status >= 500 || inBand)) {
+    return "upstream_provider";
+  }
+  if (row.status === 502) return "gateway_fault_unconfirmed";
+  if (
+    (row.status >= 400 && row.status < 500) || CLIENT_QUOTA.has(row.failure)
+  ) return "client_or_auth";
+  return "unclassified";
+}
+
 function summarizeRows(
   data: unknown[],
   window: DailyGatewayScanReport["window"],
   release: string,
   counts: Record<Count, number>,
+  dispositions: Record<Disposition, number>,
 ): Finding[] {
   const seen = new Set<string>();
   const clusters = new Map<string, Finding>();
@@ -313,51 +267,8 @@ function summarizeRows(
     if (row.status >= 400 && row.status < 500) counts.http_4xx++;
     if (row.release !== release) counts.prior_release++;
 
-    if (
-      row.status === 499 || TRANSPORT_ENDS.has(row.terminal) ||
-      TRANSPORT_ENDS.has(row.failure)
-    ) {
-      counts.cancellations++;
-    } else if (
-      row.status === 401 || row.status === 403 || AUTH_FAILURES.has(row.failure)
-    ) {
-      counts.auth_security++;
-    } else if (
-      row.provider === "gateway" &&
-      (row.status === 429 || CLIENT_QUOTA.has(row.failure))
-    ) {
-      counts.client_quota++;
-    } else {
-      const upstream = PROVIDERS.has(row.provider);
-      if (upstream && row.release === release) {
-        if (row.status === 429) counts.upstream_429++;
-        else if (row.status >= 500) counts.upstream_5xx++;
-        else if (
-          row.status === 200 &&
-          (STREAM_TERMINALS.has(row.terminal) || row.terminal === "deadline")
-        ) counts.upstream_in_band_failures++;
-      }
-      const kind = row.release === release ? eligible(row) : undefined;
-      if (kind && row.route) {
-        counts[kind]++;
-        // A failure for each of two different upstreams is not one repeat.
-        const key = [kind, row.route, row.provider].join("/");
-        const current = clusters.get(key);
-        if (current) current.count++;
-        else {clusters.set(key, {
-            kind,
-            route: row.route,
-            count: 1,
-            release_sha: release,
-          });}
-      } else if (
-        upstream && (row.status === 429 || row.status >= 500)
-      ) {
-        counts.provider_failures++;
-      } else if (row.status < 400 || row.status >= 500) {
-        counts.other_failures++;
-      }
-    }
+    const disposition = classifyRow(row, release, counts, clusters);
+    dispositions[row.release === release ? disposition : "prior_release"]++;
   }
   const findings = new Map<string, Finding>();
   for (const finding of clusters.values()) {
@@ -365,6 +276,8 @@ function summarizeRows(
       counts.singleton_clusters++;
       continue;
     }
+    dispositions.gateway_fault_unconfirmed -= finding.count;
+    dispositions.repair_candidate += finding.count;
     const key = finding.kind + "/" + finding.route;
     const current = findings.get(key);
     if (current) current.count += finding.count;
@@ -512,7 +425,16 @@ export async function scanDailyGateway(
     const counts = Object.fromEntries(
       DAILY_GATEWAY_COUNT_KEYS.map((key) => [key, 0]),
     ) as Record<Count, number>;
-    const findings = summarizeRows(errors.data, window, release, counts);
+    const dispositions = Object.fromEntries(
+      DAILY_GATEWAY_DISPOSITIONS.map((key) => [key, 0]),
+    ) as Record<Disposition, number>;
+    const findings = summarizeRows(
+      errors.data,
+      window,
+      release,
+      counts,
+      dispositions,
+    );
     const capped = errors.data.length === ERROR_LIMIT &&
       errorRow(errors.data[ERROR_LIMIT - 1]).at >= window.start_ms;
 
@@ -550,6 +472,7 @@ export async function scanDailyGateway(
           release_sha: release,
           coverage: capped ? "partial" : "complete",
           counts,
+          dispositions,
           findings,
         });
       }
@@ -569,55 +492,6 @@ export async function scanDailyGateway(
       status,
     );
   }
-}
-
-export function dailyGatewayStepSummary(
-  report: DailyGatewayScanReport,
-): string {
-  const window = `${new Date(report.window.start_ms).toISOString()} to ${
-    new Date(report.window.end_ms).toISOString()
-  }`;
-  const coverage = report.coverage === "partial"
-    ? "Partial error history. The latest 500 rows do not reach the start of the window."
-    : "Complete within the two gateway inventory endpoints.";
-  return [
-    "## Daily gateway failure scan",
-    "",
-    `Gateway release \`${report.release_sha}\``,
-    `Window ${window}`,
-    coverage,
-    "",
-    "Request counts describe observed gateway error records within the window.",
-    "",
-    "| Measure | Observed records |",
-    "| --- | ---: |",
-    ...DAILY_GATEWAY_COUNT_KEYS.filter((key) =>
-      !UPSTREAM_SIGNAL_LABELS.some(([signal]) => signal === key)
-    ).map((key) => `| ${key} | ${report.counts[key]} |`),
-    "",
-    "### Current-release upstream signals",
-    "",
-    "| Signal | Observed error records |",
-    "| --- | ---: |",
-    ...UPSTREAM_SIGNAL_LABELS.map(([key, label]) =>
-      `| ${label} | ${report.counts[key]} |`
-    ),
-    "",
-    `Qualifying groups observed ${report.findings.length}`,
-    "",
-    ...(report.findings.length === 0 ? [] : [
-      report.coverage === "partial"
-        ? "### Qualifying repeats observed within partial coverage"
-        : "### Qualifying repeats",
-      "",
-      "| Kind | Route | Observed count |",
-      "| --- | --- | ---: |",
-      ...report.findings.map(({ kind, route, count }) =>
-        `| ${kind} | ${route} | ${count} |`
-      ),
-      "",
-    ]),
-  ].join("\n");
 }
 
 if (import.meta.main) {

@@ -22,6 +22,15 @@ function report(release = RELEASE, start = START) {
       gateway_5xx: 6,
       unexpected_upstream_stream_end: 3,
     },
+    dispositions: {
+      repair_candidate: 9,
+      gateway_fault_unconfirmed: 0,
+      upstream_provider: 11,
+      client_or_auth: 0,
+      cancelled: 0,
+      prior_release: 0,
+      unclassified: 0,
+    },
     findings: [
       {
         kind: "gateway_5xx",
@@ -173,6 +182,8 @@ Deno.test("daily writer suppresses an open incident or a closed same-release sig
     const gh = fake({ listing: () => [prior] });
     const data = report();
     data.findings.pop();
+    data.dispositions.repair_candidate -= 3;
+    data.dispositions.upstream_provider += 3;
     const result = await publishDailyGatewayIssues(data, ACTIONS, gh.request);
     assert.deepEqual(result, {
       status: "unchanged",
@@ -209,6 +220,11 @@ Deno.test("daily writer refuses unsafe schema and unexpected token scope", async
     }, gh.request)
   );
   const partial = { ...report(), coverage: "partial", findings: [] };
+  partial.dispositions = {
+    ...partial.dispositions,
+    repair_candidate: 0,
+    upstream_provider: 20,
+  };
   const result = await publishDailyGatewayIssues(partial, ACTIONS, gh.request);
   assert.equal(result.status, "no_findings");
   assert.equal(gh.calls.length, 0);
