@@ -2,6 +2,7 @@ import {
   deferCandidateRowFault,
   reviewFirstTransitionFault,
 } from "./loop-candidate-hold.ts";
+import { persistIntakeBatch } from "./loop-intake-state.ts";
 import { createStepLog } from "./step-line.ts";
 import { reconcileExistingPrs } from "./loop-existing-pr.ts";
 /** Repair loop internals: intake. */
@@ -51,6 +52,7 @@ import {
   assignTarget,
   createIncidentWork,
   createIssueWork,
+  ReviewFirstTransitionParseError,
 } from "./transitions.ts";
 
 /** True when every configured target reads its work from GitHub issues alone. */
@@ -65,6 +67,7 @@ export function isIssueOnlyIntake(
 export async function prepareMatrixIntakeV1(
   deps: RepairCycleDepsV1,
   options: RepairCycleOptionsV1,
+  recordStepFailures?: Set<string>,
 ): Promise<RepairCycleOutcomeV1> {
   const bounds = createRunBounds(deps, options);
   if (deps.clock.now() >= bounds.runDeadline) {
@@ -102,25 +105,55 @@ export async function prepareMatrixIntakeV1(
   const takeoverAttempted = new Set<string>();
   const takeoverRefused = new Set<string>();
   const logStep = createStepLog();
+  const failedStep = "record_step_failed";
+  const recordError = (record: WorkRecordV1, error: unknown): StepResultV1 => {
+    if (error instanceof ReviewFirstTransitionParseError) {
+      return reviewFirstTransitionFault(error);
+    }
+    reviewFirstDeferredRecords.add(record.id);
+    logStep(record, "deferred", 0, undefined, failedStep);
+    recordStepFailures?.add(record.id);
+    return { kind: "deferred", detail: failedStep };
+  };
+  const reviewFault = (result: StepResultV1): StepResultV1 => {
+    if (result.kind !== "state_error" && result.kind !== "deferred") {
+      return result;
+    }
+    if (result.recordId === undefined) return result;
+    const record = context.snapshot.work.find((row) =>
+      row.id === result.recordId
+    );
+    if (record === undefined) return result;
+    const isolated = deferCandidateRowFault(record, result);
+    if (isolated.kind === "deferred" && isolated.reason !== undefined) {
+      reviewFirstDeferredRecords.add(record.id);
+      logStep(record, "deferred", 0, isolated.detail, isolated.reason);
+    }
+    return isolated;
+  };
   for (;;) {
     let takeover = await reconcileExistingPrs(
       deps,
       context,
       takeoverAttempted,
       takeoverRefused,
+      undefined,
+      recordError,
     ).catch(reviewFirstTransitionFault);
     if (takeover === null) break;
-    if (takeover.kind === "state_error" || takeover.kind === "deferred") {
-      const { recordId } = takeover;
-      const record = context.snapshot.work.find((row) => row.id === recordId);
-      if (record !== undefined) {
-        takeover = deferCandidateRowFault(record, takeover);
-        if (takeover.kind === "deferred" && takeover.reason !== undefined) {
-          reviewFirstDeferredRecords.add(record.id);
-          logStep(record, "deferred", 0, takeover.detail, takeover.reason);
-        }
+    if (
+      takeover.kind === "deferred" && takeover.detail === failedStep
+    ) {
+      // A throwing custody operation may already have written. Verify the
+      // context again before another record can read custody or act on it.
+      if ((await synchronizeSnapshot(deps, context)).status !== "ok") {
+        return {
+          status: "state_error",
+          detail: "matrix intake state moved or is unavailable",
+        };
       }
     }
+    takeover = reviewFault(takeover);
     if (takeover.kind === "state_error") {
       return { status: "state_error", detail: takeover.detail };
     }
@@ -136,26 +169,37 @@ export async function prepareMatrixIntakeV1(
     deps.configs,
     deps.clock.now(),
   );
-  const freshIds = new Set(ranked.ordered.filter((id) => {
-    if (takeoverRefused.has(id) || reviewFirstDeferredRecords.has(id)) {
-      return false;
+  const eligible = new Set(ranked.ordered);
+  const assignments = new Map<string, WorkRecordV1>();
+  const now = deps.clock.now();
+  for (const record of context.snapshot.work) {
+    if (
+      !eligible.has(record.id) || takeoverRefused.has(record.id) ||
+      reviewFirstDeferredRecords.has(record.id) ||
+      record.source.kind !== "issue" ||
+      record.nextStep !== "work" || record.intent !== null ||
+      record.target.branch !== null || record.target.head !== null ||
+      record.target.candidateState?.preserved === null
+    ) continue;
+    try {
+      assignments.set(
+        record.id,
+        assignTarget(record, {
+          base: record.target.base,
+          branch: candidateBranch(record.id),
+        }, now),
+      );
+    } catch (error) {
+      const result = reviewFault(recordError(record, error));
+      if (result.kind === "state_error") {
+        return { status: "state_error", detail: result.detail };
+      }
     }
-    const record = context.snapshot.work.find((row) => row.id === id);
-    return record !== undefined && record.source.kind === "issue" &&
-      record.nextStep === "work" && record.intent === null &&
-      record.target.branch === null && record.target.head === null &&
-      (record.target.candidateState === undefined ||
-        record.target.candidateState.preserved !== null);
-  }));
-  if (freshIds.size > 0) {
+  }
+  if (assignments.size > 0) {
     const assigned = await persistTransition(deps, context, (draft) => {
       draft.work = draft.work.map((record) =>
-        freshIds.has(record.id)
-          ? assignTarget(record, {
-            base: record.target.base,
-            branch: candidateBranch(record.id),
-          }, deps.clock.now())
-          : record
+        assignments.get(record.id) ?? record
       );
     });
     if (assigned.kind !== "progress") {
@@ -548,31 +592,14 @@ export async function pollIntake(
     };
   }
 
-  const persisted = await persistTransition(
-    deps,
-    context,
-    (draft) => {
-      for (const summary of newSummaries.values()) {
-        const index = draft.incidents.findIndex(
-          (incident) => incident.id === summary.id,
-        );
-        if (index === -1) draft.incidents.push(summary);
-        else draft.incidents[index] = summary;
-      }
-      for (const work of newWork) {
-        if (!draft.work.some((record) => record.id === work.id)) {
-          draft.work.push(work);
-        }
-      }
-      for (const [id, work] of updatedWork) {
-        const index = draft.work.findIndex((record) => record.id === id);
-        if (index !== -1) draft.work[index] = work;
-      }
-    },
-  );
+  const batch = await persistIntakeBatch(deps, context, {
+    newWork,
+    newSummaries,
+    updatedWork,
+  });
   return {
-    result: persisted,
-    changed: changed || updatedWork.size > 0,
+    result: batch.result,
+    changed: batch.changed,
     error,
     ...(issueSource === undefined ? {} : { issueSource }),
   };

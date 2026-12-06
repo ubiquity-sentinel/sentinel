@@ -115,6 +115,7 @@ export function delegableRecordV1(
 }
 
 export async function planRepairFanoutV1(input: {
+  excludeRecords?: ReadonlySet<string>;
   issueReviewFirst?: boolean;
   keepWithTrustedRepair?: (repository: RepositoryIdentityV1) => boolean;
   snapshot: RepairStateSnapshotV1;
@@ -135,6 +136,7 @@ export async function planRepairFanoutV1(input: {
     seen.add(cellId);
     const records = input.snapshot.work
       .filter((record) =>
+        !input.excludeRecords?.has(record.id) &&
         sameRepositoryV1(record.repository, repository) &&
         delegableRecordV1(record, input.issueReviewFirst)
       )

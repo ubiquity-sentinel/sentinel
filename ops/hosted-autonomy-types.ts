@@ -682,6 +682,8 @@ export interface HostedAutonomyDepsV1 {
    */
   repairTiers?: {
     store: import("../src/state/state-repair-tier-store.ts").RepairTierStore;
+    /** Committed targets, including repositories with no hot rows. */
+    configuredRepositories?: readonly RepositoryIdentityV1[];
     /** Complete open-issue numbers of one repository, or a typed failure. */
     listOpenIssueNumbers(
       repository: RepositoryIdentityV1,

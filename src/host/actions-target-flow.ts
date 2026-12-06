@@ -6,15 +6,17 @@ import {
 import { createRepairInvocation, type RepairInvocationV1 } from "../main.ts";
 import type { RepositoryConfigV1 } from "../contracts/repository-config.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
-import type {
-  RepairCycleOptionsV1,
-  RepairCycleOutcomeV1,
+import {
+  prepareMatrixIntakeV1,
+  type RepairCycleOptionsV1,
+  type RepairCycleOutcomeV1,
 } from "../repair/loop.ts";
 import { OPERATION_MARGIN_MS } from "../repair/loop-bounds.ts";
 import { reviewOperationKey } from "../repair/keys.ts";
 import { standingReviewAttempt } from "../repair/loop-review-records.ts";
 import {
   logTargetTiming,
+  type MatrixIntakeFailureV1,
   type TargetTimingCountsV1,
 } from "../repair/timing-lines.ts";
 import type {
@@ -38,6 +40,7 @@ export function createActionsTargetFlow(
   const listeners = new Set<() => void>();
   let outcome: RepairCycleOutcomeV1 | null = null;
   let cursor = 0;
+  let startedTarget = false;
   let fault: unknown;
   let failedAdvance = false;
   let advancing = false;
@@ -54,6 +57,7 @@ export function createActionsTargetFlow(
     // Advisory monotonic wall times (`sentinel_target_timing`); never read
     // back and never the injected run clock.
     timing: null as TargetTimingCountsV1 | null,
+    intakeFailure: undefined as MatrixIntakeFailureV1 | undefined,
   }));
   const slug = (config: RepositoryConfigV1) =>
     config.repository.owner + "/" + config.repository.name;
@@ -130,6 +134,9 @@ export function createActionsTargetFlow(
       throw new Error("target advances must be serial");
     }
     advancing = true;
+    // Only the ordinary planner has isolated, model-disabled one-shot intakes.
+    // Verification executions and invocations with sessions retain their failure.
+    let intakeSlot: (typeof slots)[number] | undefined;
     try {
       const start = cursor;
       for (let offset = 0; offset < slots.length; offset++) {
@@ -138,9 +145,13 @@ export function createActionsTargetFlow(
         if (slot.status !== "new" && slot.status !== "ready") continue;
         cursor = (index + 1) % slots.length;
         const config = slot.config;
+        intakeSlot = input.matrixIntake !== undefined &&
+            input.host?.execution.purpose === "ordinary"
+          ? slot
+          : undefined;
         if (
           !(input.clock.now() < input.deadline) ||
-          (slot.status === "new" && addressed.length > 0 &&
+          (slot.status === "new" && startedTarget &&
             input.deadline - input.clock.now() < OPERATION_MARGIN_MS)
         ) {
           slot.status = "done";
@@ -153,9 +164,12 @@ export function createActionsTargetFlow(
               await input.prepareTarget?.(config);
             });
           } catch (error) {
+            if (intakeSlot) slot.intakeFailure = "prepare_failed";
             failed.push(
               slug(config) + ": " +
-                (error instanceof Error
+                (intakeSlot
+                  ? "target preparation failed"
+                  : error instanceof Error
                   ? error.message
                   : "target preparation failed"),
             );
@@ -167,7 +181,8 @@ export function createActionsTargetFlow(
             slot.status = "done";
             continue;
           }
-          addressed.push(slug(config));
+          startedTarget = true;
+          if (!intakeSlot) addressed.push(slug(config));
           try {
             await timed(slot, "premergeMs", async () => {
               await input.premergeCi?.(config);
@@ -222,14 +237,32 @@ export function createActionsTargetFlow(
               ? {}
               : { excludeRecords: input.excludeRecords }),
           };
-          if (input.runCycle !== undefined) {
-            // The existing deterministic test seam; never used by production.
-            const runCycle = input.runCycle;
-            outcome = await timed(
-              slot,
-              "cycleMs",
-              () => runCycle(deps, options),
-            );
+          const runCycle = input.matrixIntake === undefined
+            ? input.runCycle
+            : prepareMatrixIntakeV1;
+          if (runCycle !== undefined) {
+            const result = await timed(slot, "cycleMs", () =>
+              runCycle(deps, {
+                ...options,
+                runStartedAt: input.matrixIntake?.startedAt ?? origin,
+              }, input.matrixIntake?.recordStepFailures));
+            if (input.matrixIntake !== undefined) {
+              if (result.status === "state_error") {
+                // An unassigned state/CAS failure affects the shared authority.
+                // Row-specific refusals are handled by intake at their source.
+                slot.intakeFailure = "state_error";
+                intakeSlot = undefined;
+                throw new Error("matrix intake authoritative state failed");
+              }
+              if (intakeSlot && result.status === "source_error") {
+                slot.intakeFailure = "source_error";
+                failed.push(slug(config) + ": source_error");
+                slot.status = "done";
+                return true;
+              }
+              if (intakeSlot) addressed.push(slug(config));
+            }
+            outcome = result;
             slot.timing!.advances++;
             slot.status = "done";
             return true;
@@ -304,6 +337,12 @@ export function createActionsTargetFlow(
       }
       return false;
     } catch (error) {
+      if (intakeSlot) {
+        intakeSlot.status = "done";
+        intakeSlot.intakeFailure = "step_exception";
+        failed.push(slug(intakeSlot.config) + ": matrix intake step threw");
+        return true;
+      }
       failedAdvance = true;
       fault = error;
       throw error;
@@ -381,7 +420,10 @@ export function createActionsTargetFlow(
           } catch { /* advisory progress comments never fail lifecycle work */ }
         }
         if (slot.timing !== null) {
-          logTargetTiming(slug(slot.config), slot.timing);
+          logTargetTiming(slug(slot.config), {
+            ...slot.timing,
+            intakeFailure: slot.intakeFailure,
+          });
         }
       }
       // Keep the public disposition and first-fault precedence in setting

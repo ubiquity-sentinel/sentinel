@@ -135,6 +135,9 @@ export async function readRepairTieredView(
   return portOk({ hot, cold: cold.value });
 }
 
+export const COLD_REPAIR_COLLISION =
+  "a cold repair record must be promoted before it is written";
+
 /**
  * Refuses an ordinary hot write that would recreate a row the cold tier
  * already holds; the row must be promoted by the tier transition first.
@@ -149,7 +152,7 @@ export function coldCollisionMessage(
   for (const file of files) {
     if (file.path === "manifest.json") continue;
     if (cold.has(logicalPath(file.path))) {
-      return "a cold repair record must be promoted before it is written";
+      return COLD_REPAIR_COLLISION;
     }
   }
   return null;

@@ -7,7 +7,7 @@ import type {
   MatrixCellGrantV1,
   MatrixCellResultV1,
 } from "../contracts/matrix.ts";
-import { createRunBounds, prepareMatrixIntakeV1 } from "../repair/loop.ts";
+import { createRunBounds } from "../repair/loop.ts";
 import {
   childRunDeadlineV1,
   runActionsRepairHost,
@@ -81,6 +81,7 @@ export async function runActionsMatrixHost(
         );
         // Only source intake and fresh branch assignment precede the manifest.
         // The serialized aggregate retains unrelated lifecycle reconciliation.
+        const recordStepFailures = new Set<string>();
         const cycles = await runActionsTargetCycles({
           ...input,
           deadline,
@@ -88,15 +89,9 @@ export async function runActionsMatrixHost(
           externalImplementations: true,
           // #335: the planner's intake writes waits too (`HOSTED_RECORD_WAIT_CAUSES`).
           recordWaitCauses: HOSTED_RECORD_WAIT_CAUSES,
-          runCycle: async (deps, options) => {
-            const outcome = await prepareMatrixIntakeV1(deps, {
-              ...options,
-              runStartedAt: host.execution.createdAt,
-            });
-            if (outcome.status === "state_error") {
-              throw new Error("matrix intake authoritative state failed");
-            }
-            return outcome;
+          matrixIntake: {
+            startedAt: host.execution.createdAt,
+            recordStepFailures,
           },
         });
         const configs = input.configs.filter((config) =>
@@ -121,6 +116,7 @@ export async function runActionsMatrixHost(
             deadline,
             runStartedAt: host.execution.createdAt,
             plannedAt: input.clock.now(),
+            recordStepFailures,
             modelStartsEnabled: input.modelStartsEnabled,
             githubForRepository: (repository) =>
               pooled.composeGithub(configured(pooled, repository)),
@@ -150,6 +146,7 @@ export async function runActionsMatrixHost(
         // It is an optimization: any failure plans no repository cell.
         phaseStarted = performance.now();
         await publishRepairFanoutOrNone({
+          excludeRecords: recordStepFailures,
           issueReviewFirst: input.issueReviewFirst,
           keepWithTrustedRepair: input.keepWithTrustedRepair,
           state: input.state,
