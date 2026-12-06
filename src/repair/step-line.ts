@@ -104,6 +104,7 @@ export const STEP_LINE_REASONS: readonly string[] = [
   "delivery_line",
   /** Held by another record's validation (`ciRefreshAhead`). */
   "ci_line",
+  "cold_repair_record",
   ...REVIEW_FIRST_DEFERRAL_REASONS,
 ];
 
@@ -183,13 +184,13 @@ export function createStepLog(
   elapsedMs: number,
   /** The step's own detail; only a recognized reason code is printed. */
   detail?: string,
-  reviewFirstReason?: ReviewFirstDeferralReasonV1,
+  reasonCode?: ReviewFirstDeferralReasonV1 | "cold_repair_record",
 ) => void {
   let printed = 0;
-  return (record, outcome, elapsedMs, detail, reviewFirstReason) => {
+  return (record, outcome, elapsedMs, detail, reasonCode) => {
     if (printed >= limit) return;
     try {
-      const reason = reviewFirstReason ?? stepLineReason(detail);
+      const reason = reasonCode ?? stepLineReason(detail);
       const line = parseStepLine({
         kind: STEP_LINE_KIND,
         recordId: record.id,

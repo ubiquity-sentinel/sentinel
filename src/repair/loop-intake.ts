@@ -2,6 +2,7 @@ import {
   deferCandidateRowFault,
   reviewFirstTransitionFault,
 } from "./loop-candidate-hold.ts";
+import { persistIntakeBatch } from "./loop-intake-state.ts";
 import { createStepLog } from "./step-line.ts";
 import { reconcileExistingPrs } from "./loop-existing-pr.ts";
 /** Repair loop internals: intake. */
@@ -548,31 +549,14 @@ export async function pollIntake(
     };
   }
 
-  const persisted = await persistTransition(
-    deps,
-    context,
-    (draft) => {
-      for (const summary of newSummaries.values()) {
-        const index = draft.incidents.findIndex(
-          (incident) => incident.id === summary.id,
-        );
-        if (index === -1) draft.incidents.push(summary);
-        else draft.incidents[index] = summary;
-      }
-      for (const work of newWork) {
-        if (!draft.work.some((record) => record.id === work.id)) {
-          draft.work.push(work);
-        }
-      }
-      for (const [id, work] of updatedWork) {
-        const index = draft.work.findIndex((record) => record.id === id);
-        if (index !== -1) draft.work[index] = work;
-      }
-    },
-  );
+  const batch = await persistIntakeBatch(deps, context, {
+    newWork,
+    newSummaries,
+    updatedWork,
+  });
   return {
-    result: persisted,
-    changed: changed || updatedWork.size > 0,
+    result: batch.result,
+    changed: batch.changed,
     error,
     ...(issueSource === undefined ? {} : { issueSource }),
   };

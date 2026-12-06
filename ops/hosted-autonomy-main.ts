@@ -102,6 +102,7 @@ import {
   isDeferredCurrentMatrixHistoryBudget,
   isHostedSelf,
 } from "./hosted-autonomy-policy.ts";
+import { parseAppInstallationId } from "../src/host/actions-target-cycles.ts";
 import { readTargetSlugsV1 } from "../src/host/targets.ts";
 import {
   reportedTokenScopeV1,
@@ -546,6 +547,14 @@ async function runHostedAutonomyMainResult(
       // when it is public; an unset report hides nothing.
       const reported = env(UNAVAILABLE_TARGETS_ENV);
       const listed = await readTargetSlugsV1({ root: Deno.cwd() });
+      const installationId = parseAppInstallationId(
+        env("SENTINEL_APP_INSTALLATION_ID") ?? undefined,
+      );
+      const configuredRepositories = listed.map(({ owner, name, slug }) =>
+        isDeploymentSelfSlugV1(HOSTED_CONTROLLER_PROFILE, slug)
+          ? HOSTED_AUTONOMY_SELF_SCOPE
+          : { owner, name, installationId }
+      );
       const outOfScope = reported === null ? [] : reportedTokenScopeV1(
         listed.map((target) => target.slug),
         reported,
@@ -633,6 +642,7 @@ async function runHostedAutonomyMainResult(
           // The same trusted repair writer moves rows between hot and cold.
           repairTiers: {
             store: state,
+            configuredRepositories,
             listOpenIssueNumbers: createHostedOpenIssueLister((repository) =>
               isHostedSelf(repository) ? selfToken : apiToken
             ),

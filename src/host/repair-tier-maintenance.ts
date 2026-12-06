@@ -39,6 +39,8 @@ export interface RepairTierMaintenanceDepsV1 {
     /** Read only with release enabled, to find wholly cold repositories. */
     readRepairTiered?: RepairTierStore["readRepairTiered"];
   };
+  /** Committed targets to check for reopened issues even when every row is cold. */
+  configuredRepositories?: readonly RepositoryIdentityV1[];
   /** Complete open-issue numbers of one repository, or a typed failure. */
   listOpenIssueNumbers(
     repository: RepositoryIdentityV1,
@@ -210,6 +212,9 @@ export async function runRepairTierMaintenance(
     for (const row of snapshot.releaseRequests) {
       addRepository(row.target.repository);
     }
+    for (const repository of deps.configuredRepositories ?? []) {
+      addRepository(repository);
+    }
     if (releasePath === "enabled") {
       for (const repository of await coldRepositories(deps)) {
         addRepository(repository);
@@ -220,12 +225,16 @@ export async function runRepairTierMaintenance(
     const tips = new Map<string, GitSha>();
     for (const repository of repositories.values()) {
       if (deps.clock.now() >= deps.deadlineAt) break;
-      const issues = await deps.listOpenIssueNumbers(repository);
-      if (issues.ok) {
-        listed.push(repository);
-        for (const number of issues.value) {
-          openIssueWorkIds.add(workItemIdForIssue(repository, number));
+      try {
+        const issues = await deps.listOpenIssueNumbers(repository);
+        if (issues.ok) {
+          listed.push(repository);
+          for (const number of issues.value) {
+            openIssueWorkIds.add(workItemIdForIssue(repository, number));
+          }
         }
+      } catch {
+        // An unread listing supplies neither closures nor reopenings.
       }
       if (releasePath !== "enabled" || deps.readTargetTip === undefined) {
         continue;
