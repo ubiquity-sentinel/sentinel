@@ -155,6 +155,7 @@ Deno.test("step line: a recognized deferral carries its closed reason code", () 
     "delivery_line",
     "ci_line",
     "cold_repair_record",
+    "record_step_failed",
     ...reviewFirstReasons,
   ]);
   assert.equal(stepLineReason(undefined), null);
