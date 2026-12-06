@@ -247,15 +247,16 @@ export function createActionsTargetFlow(
                 runStartedAt: input.matrixIntakeStartedAt ?? origin,
               }));
             if (input.matrixIntakeStartedAt !== undefined) {
-              if (
-                result.status === "state_error" ||
-                (intakeSlot && result.status === "source_error")
-              ) {
-                slot.intakeFailure = result.status;
-                if (!intakeSlot) {
-                  throw new Error("matrix intake authoritative state failed");
-                }
-                failed.push(slug(config) + ": " + result.status);
+              if (result.status === "state_error") {
+                // An unassigned state/CAS failure affects the shared authority.
+                // Row-specific refusals are handled by intake at their source.
+                slot.intakeFailure = "state_error";
+                intakeSlot = undefined;
+                throw new Error("matrix intake authoritative state failed");
+              }
+              if (intakeSlot && result.status === "source_error") {
+                slot.intakeFailure = "source_error";
+                failed.push(slug(config) + ": source_error");
                 slot.status = "done";
                 return true;
               }
