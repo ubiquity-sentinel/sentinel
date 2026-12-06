@@ -145,7 +145,7 @@ export function createActionsTargetFlow(
         if (slot.status !== "new" && slot.status !== "ready") continue;
         cursor = (index + 1) % slots.length;
         const config = slot.config;
-        intakeSlot = input.matrixIntakeStartedAt !== undefined &&
+        intakeSlot = input.matrixIntake !== undefined &&
             input.host?.execution.purpose === "ordinary"
           ? slot
           : undefined;
@@ -237,16 +237,16 @@ export function createActionsTargetFlow(
               ? {}
               : { excludeRecords: input.excludeRecords }),
           };
-          const runCycle = input.matrixIntakeStartedAt === undefined
+          const runCycle = input.matrixIntake === undefined
             ? input.runCycle
             : prepareMatrixIntakeV1;
           if (runCycle !== undefined) {
             const result = await timed(slot, "cycleMs", () =>
               runCycle(deps, {
                 ...options,
-                runStartedAt: input.matrixIntakeStartedAt ?? origin,
-              }));
-            if (input.matrixIntakeStartedAt !== undefined) {
+                runStartedAt: input.matrixIntake?.startedAt ?? origin,
+              }, input.matrixIntake?.recordStepFailures));
+            if (input.matrixIntake !== undefined) {
               if (result.status === "state_error") {
                 // An unassigned state/CAS failure affects the shared authority.
                 // Row-specific refusals are handled by intake at their source.

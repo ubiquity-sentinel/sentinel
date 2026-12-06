@@ -84,6 +84,8 @@ import {
 import { targetCapabilityRefusesV1 } from "../repair/target-capability.ts";
 
 export interface MatrixPlanOptionsV1 {
+  /** Run-owned row failures shared by intake, grant planning and fan-out. */
+  recordStepFailures?: Set<string>;
   waveId: string;
   run: MatrixRunIdentityV1;
   /** Trusted runtime implementation revision the wave is running. */
@@ -526,10 +528,10 @@ export async function planMatrixWave(
     MAX_MATRIX_CELLS,
     HOSTED_CONTROLLER_CYCLE_CELLS?.matrix ?? MAX_MATRIX_CELLS,
   );
-  const attemptedIds = new Set<string>();
+  const attemptedIds = new Set(options.recordStepFailures);
   const takeoverAttempted = new Set<string>();
   const publicationAttempted = new Set<string>();
-  const deferredIds = new Set<string>();
+  const deferredIds = new Set(attemptedIds);
   const takeoverRefused = new Set<string>();
   const cells: MatrixCellPlanV1[] = [];
   const manifest = (entries: MatrixCellPlanV1[]): MatrixPlanV1 => ({
@@ -541,9 +543,10 @@ export async function planMatrixWave(
     cells: entries,
   });
   let attempted = 0;
-  let deferred = 0;
+  let deferred = attemptedIds.size;
   let notReady = 0;
   const deferredByReason: Record<string, number> = {};
+  if (deferred > 0) deferredByReason[RECORD_STEP_FAILED] = deferred;
   const deferredRecords: MatrixPlanDeferredRecordV1[] = [];
   // Count one deferral under its closed key and name its record (#335).
   const noteDeferred = (
@@ -600,6 +603,7 @@ export async function planMatrixWave(
     deferredIds.add(record.id);
     attemptedIds.add(record.id);
     takeoverRefused.add(record.id);
+    options.recordStepFailures?.add(record.id);
     return { kind: "deferred", detail: RECORD_STEP_FAILED };
   };
   // Diagnostic: captured from the last planner iteration for zero-cell runs.

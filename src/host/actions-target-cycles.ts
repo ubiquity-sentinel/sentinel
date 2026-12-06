@@ -285,7 +285,7 @@ export interface ActionsTargetCyclesInputV1 {
    */
   composeCiEvidence?: (config: RepositoryConfigV1) => CiEvidenceReaderV1;
   /** Planner-only source intake anchored at the verified execution creation time. */
-  matrixIntakeStartedAt?: number;
+  matrixIntake?: { startedAt: number; recordStepFailures: Set<string> };
   /** Deterministic test entrypoint for a single target cycle. */
   runCycle?: typeof runRepairEntrypoint;
   /** One bounded advisory report of the targets addressed and skipped. */

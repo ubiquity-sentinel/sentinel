@@ -154,7 +154,11 @@ export function parseStepLine(value: unknown): StepLineV1 | null {
     (!reasoned && keys !== KEYS) ||
     line.kind !== STEP_LINE_KIND ||
     typeof line.recordId !== "string" ||
-    (!RECORD_ID.test(line.recordId) && !isWorkItemId(line.recordId)) ||
+    (!RECORD_ID.test(line.recordId) &&
+      !(line.outcome === "deferred" &&
+        (line.reason === "record_step_failed" ||
+          line.reason === "cold_repair_record") &&
+        isWorkItemId(line.recordId))) ||
     typeof line.step !== "string" || !STEP_LINE_STEPS.includes(line.step) ||
     !STEP_LINE_OUTCOMES.includes(line.outcome as StepResultV1["kind"]) ||
     (reasoned &&

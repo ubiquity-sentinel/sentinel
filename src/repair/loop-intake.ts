@@ -67,7 +67,7 @@ export function isIssueOnlyIntake(
 export async function prepareMatrixIntakeV1(
   deps: RepairCycleDepsV1,
   options: RepairCycleOptionsV1,
-  onRecordStepFailed?: (record: WorkRecordV1) => void,
+  recordStepFailures?: Set<string>,
 ): Promise<RepairCycleOutcomeV1> {
   const bounds = createRunBounds(deps, options);
   if (deps.clock.now() >= bounds.runDeadline) {
@@ -112,7 +112,7 @@ export async function prepareMatrixIntakeV1(
     }
     reviewFirstDeferredRecords.add(record.id);
     logStep(record, "deferred", 0, undefined, failedStep);
-    onRecordStepFailed?.(record);
+    recordStepFailures?.add(record.id);
     return { kind: "deferred", detail: failedStep };
   };
   const reviewFault = (result: StepResultV1): StepResultV1 => {

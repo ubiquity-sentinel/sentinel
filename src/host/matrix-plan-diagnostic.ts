@@ -18,6 +18,7 @@ import {
  * advisory and grants nothing.
  */
 import type { MatrixPlanDiagnosticV1 } from "./matrix-planner.ts";
+import { isWorkItemId } from "../contracts/brands.ts";
 import { MaxItems } from "../contracts/validation.ts";
 import {
   type MatrixPlanRefusalV1,
@@ -416,7 +417,9 @@ function parseDeferredRecords(
   for (const row of value) {
     if (
       !isRecord(row) || !exactKeys(row, DEFERRED_RECORD_KEYS) ||
-      typeof row.taskId !== "string" || !TASK_ID.test(row.taskId) ||
+      typeof row.taskId !== "string" ||
+      (!TASK_ID.test(row.taskId) &&
+        !(row.reason === RECORD_STEP_FAILED && isWorkItemId(row.taskId))) ||
       typeof row.repository !== "string" || !SLUG.test(row.repository) ||
       typeof row.reason !== "string" || !DEFERRED.has(row.reason)
     ) return null;
