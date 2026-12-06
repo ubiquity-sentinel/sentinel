@@ -829,7 +829,8 @@ export async function runActionsRepairHost(
         prepareTarget,
         composeTargetGithub,
         () => ownerSuccessorPorts,
-        startupReady && healthyOrdinaryExecution,
+        !isReadOnlyCellJob(identity.job) && startupReady &&
+          healthyOrdinaryExecution,
       );
       if (ownerOperationHandled) {
         outcome = {
