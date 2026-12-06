@@ -22,6 +22,7 @@ import { MaxItems } from "../contracts/validation.ts";
 import {
   type MatrixPlanRefusalV1,
   parseMatrixPlanRefusalV1,
+  RECORD_STEP_FAILED,
 } from "./matrix-plan-refusal.ts";
 
 export const MATRIX_PLAN_DIAGNOSTIC_KIND = "sentinel_matrix_plan_diagnostic";
@@ -80,6 +81,7 @@ export const MATRIX_PLAN_DEFERRED_REASONS: readonly string[] = [
   "memory_refused",
   "blocked",
   "state_error",
+  RECORD_STEP_FAILED,
   "bounds",
   "artifact",
   "cooldown",
@@ -112,6 +114,7 @@ export function planDeferredKey(
   if (outcome.kind === "state_error") return "state_error";
   if (outcome.kind !== "deferred") return "other";
   if (outcome.reason !== undefined) return outcome.reason;
+  if (outcome.detail === RECORD_STEP_FAILED) return RECORD_STEP_FAILED;
   const detail = (outcome.detail ?? "").toLowerCase();
   if (detail.includes("artifact")) return "artifact";
   if (

@@ -13,6 +13,9 @@ import {
 } from "../contracts/throughput-metrics.ts";
 import { REVIEW_FIRST_DEFERRAL_REASONS } from "../repair/loop-types.ts";
 
+/** A scoped record operation threw before the planner could issue its cell. */
+export const RECORD_STEP_FAILED = "record_step_failed";
+
 export interface MatrixPlanRefusalV1 {
   /** null when the pass refused nothing (or only hit the cell ceiling). */
   reason: PlannerRefusalReasonV1 | null;
@@ -66,6 +69,7 @@ function reasonOf(
       "artifact",
       "blocked",
       "state_error",
+      RECORD_STEP_FAILED,
       "deferred",
       "other",
       ...REVIEW_FIRST_DEFERRAL_REASONS,
