@@ -40,3 +40,29 @@ Deno.test("matrix intake skips a throwing first target and grants the next targe
     await r.cleanup();
   }
 });
+
+Deno.test("a failed matrix intake still spends the shared operation margin", async () => {
+  const r = await rig();
+  const log = captureConsoleLog();
+  try {
+    r.github.get("ubiquity-sentinel/sentinel")!.listOpenIssues = () => {
+      // The job has 110 minutes. Its last five are reserved.
+      r.clock.advance(108 * 60_000);
+      throw new Error("source unavailable");
+    };
+    const job = await r.job("intake-margin", "matrix_plan");
+    await assert.rejects(
+      () => runActionsMatrixHost(job),
+      /addressed no configured target/,
+    );
+    assert.ok(
+      !r.github.get("ubiquity/ai.ubq.fi")!.calls.includes("listOpenIssues"),
+    );
+    const state = await r.store.readRepair();
+    assert.ok(state.ok && state.value.status === "found");
+    assert.deepEqual(state.value.snapshot.reservations, []);
+  } finally {
+    log.restore();
+    await r.cleanup();
+  }
+});

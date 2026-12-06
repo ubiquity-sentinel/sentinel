@@ -40,6 +40,7 @@ export function createActionsTargetFlow(
   const listeners = new Set<() => void>();
   let outcome: RepairCycleOutcomeV1 | null = null;
   let cursor = 0;
+  let startedTarget = false;
   let fault: unknown;
   let failedAdvance = false;
   let advancing = false;
@@ -150,7 +151,7 @@ export function createActionsTargetFlow(
           : undefined;
         if (
           !(input.clock.now() < input.deadline) ||
-          (slot.status === "new" && addressed.length > 0 &&
+          (slot.status === "new" && startedTarget &&
             input.deadline - input.clock.now() < OPERATION_MARGIN_MS)
         ) {
           slot.status = "done";
@@ -180,6 +181,7 @@ export function createActionsTargetFlow(
             slot.status = "done";
             continue;
           }
+          startedTarget = true;
           if (!intakeSlot) addressed.push(slug(config));
           try {
             await timed(slot, "premergeMs", async () => {
