@@ -1,5 +1,33 @@
 # Sentinel decisions
 
+## Automatic triage of observed gateway failures (2026-12-06)
+
+The owner directed Sentinel to triage every observed gateway failure after the
+2026-12-05 daily scan counted eight requests and two active incident groups
+without producing a finding. In a successful scan, each distinct request in the
+48-hour error window contributes to exactly one disposition. The sum of
+`repair_candidate`, `gateway_fault_unconfirmed`, `upstream_provider`,
+`client_or_auth`, `cancelled`, `prior_release` and `unclassified` equals
+`observed_requests`. Incident groups are counted separately. The existing
+current-release repeat rule determines repair candidates.
+
+The App maintains one open operational issue per observation kind in
+`ubiquity/ai.ubq.fi`. Active incident groups or unconfirmed gateway faults
+trigger the incident issue. The inventories supply no verified association
+between an active group and a qualifying request cluster. Origin timeouts,
+transport failures and HTTP 5xx responses trigger the availability issue. Admin
+authentication failures trigger the credentials issue. Other read failures,
+including incomplete pagination, trigger a monitor-read issue. Retries update
+the open issue. A clean scan leaves it for the owner. The `sentinel:skip` label
+and first-line skip marker exclude operational issues from repair intake.
+
+The incident issue reports the UTC window, disposition counts, active group
+count, verified release SHA, coverage and run link. A failed read reports its
+stage, fixed reason, HTTP status class, UTC observation time and run link.
+Customer data and gateway free text stay in gateway custody. The collector uses
+the existing job outputs for these observations. A missing handoff fails the
+job.
+
 ## Opt-in gate for private target CI (2026-11-30)
 
 An enrolled private controller can run a target's own CI in a separate private repository in its billing organization. Enrollment pins both repository IDs, the workflow path and blob, the dispatch event and a coverage assertion. A changed base workflow needs a new assertion. The private controller accepts a nonempty document only when every row validates. Any invalid row holds all private target merges and makes the pacing estimate unavailable. Only an absent or literally empty value turns enrollment off. A public controller refuses a supplied value before parsing it.
