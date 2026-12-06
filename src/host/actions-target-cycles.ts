@@ -284,7 +284,9 @@ export interface ActionsTargetCyclesInputV1 {
    * on the cell's scoped read token (generation 81). Absent elsewhere.
    */
   composeCiEvidence?: (config: RepositoryConfigV1) => CiEvidenceReaderV1;
-  /** The production entrypoint; injectable for deterministic tests only. */
+  /** Planner-only source intake anchored at the verified execution creation time. */
+  matrixIntakeStartedAt?: number;
+  /** Deterministic test entrypoint for a single target cycle. */
   runCycle?: typeof runRepairEntrypoint;
   /** One bounded advisory report of the targets addressed and skipped. */
   report?: (result: ActionsTargetCyclesResultV1) => void;

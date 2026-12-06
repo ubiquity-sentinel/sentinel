@@ -7,7 +7,7 @@ import type {
   MatrixCellGrantV1,
   MatrixCellResultV1,
 } from "../contracts/matrix.ts";
-import { createRunBounds, prepareMatrixIntakeV1 } from "../repair/loop.ts";
+import { createRunBounds } from "../repair/loop.ts";
 import {
   childRunDeadlineV1,
   runActionsRepairHost,
@@ -88,16 +88,7 @@ export async function runActionsMatrixHost(
           externalImplementations: true,
           // #335: the planner's intake writes waits too (`HOSTED_RECORD_WAIT_CAUSES`).
           recordWaitCauses: HOSTED_RECORD_WAIT_CAUSES,
-          runCycle: async (deps, options) => {
-            const outcome = await prepareMatrixIntakeV1(deps, {
-              ...options,
-              runStartedAt: host.execution.createdAt,
-            });
-            if (outcome.status === "state_error") {
-              throw new Error("matrix intake authoritative state failed");
-            }
-            return outcome;
-          },
+          matrixIntakeStartedAt: host.execution.createdAt,
         });
         const configs = input.configs.filter((config) =>
           cycles.addressed.includes(
