@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isLocalRepairIssue } from "../../src/repair/issue-admission.ts";
 import { publishDailyGatewayIssues } from "../../ops/daily-gateway-issues.ts";
 import { DAILY_GATEWAY_COUNT_KEYS } from "../../ops/daily-gateway-scan.ts";
 
@@ -59,6 +60,7 @@ function issue(
     body,
     state,
     title: "fixture",
+    labels: [] as { name: string }[],
     repository_url: REPOSITORY,
     created_at: "2026-11-24T04:20:00Z",
     user: { login: author, type: author === APP ? "Bot" : "User" },
@@ -104,6 +106,22 @@ function fake(options: {
           },
         );
       }
+      if (method === "PATCH") {
+        const existing = opened.find((item) =>
+          path === "/repos/ubiquity/ai.ubq.fi/issues/" + item.number
+        );
+        assert(existing);
+        Object.assign(existing, body);
+        return Promise.resolve(existing);
+      }
+      if (method === "POST" && path.endsWith("/labels")) {
+        const existing = opened.find((item) =>
+          path === "/repos/ubiquity/ai.ubq.fi/issues/" + item.number + "/labels"
+        );
+        assert(existing && Array.isArray(body?.labels));
+        existing.labels.push(...body.labels.map((name) => ({ name })));
+        return Promise.resolve(existing.labels);
+      }
       if (method === "POST") {
         assert.equal(path, "/repos/ubiquity/ai.ubq.fi/issues");
         assert.equal(typeof body?.body, "string");
@@ -116,12 +134,20 @@ function fake(options: {
         const openedIssue = {
           ...issue(880 + opened.length, String(body?.body)),
           title: String(body?.title),
+          labels: Array.isArray(body?.labels)
+            ? body.labels.map((name) => ({ name }))
+            : [],
         };
         opened.push(openedIssue);
         return Promise.resolve(openedIssue);
       }
       const url = new URL("https://api.github.com" + path);
       assert.equal(url.pathname, "/repos/ubiquity/ai.ubq.fi/issues");
+      if (url.searchParams.get("state") === "open") {
+        assert.equal(url.searchParams.get("creator"), APP);
+        assert.equal(url.searchParams.get("direction"), "asc");
+        return Promise.resolve(opened.filter((item) => item.state === "open"));
+      }
       assert.equal(url.searchParams.get("state"), "all");
       assert.equal(url.searchParams.get("creator"), APP);
       return Promise.resolve(
@@ -286,6 +312,88 @@ Deno.test("daily writer fails closed on truncated pagination and ambiguity after
   );
   assert.equal(
     ambiguous.calls.filter((call) => call.method === "POST").length,
+    1,
+  );
+});
+
+Deno.test("daily writer reconciles two active incident groups across retries, overlap and a clean scan", async () => {
+  const gh = fake();
+  const data = report();
+  data.findings = [];
+  data.counts.observed_requests = 8;
+  Object.assign(data.counts, {
+    gateway_5xx: 0,
+    unexpected_upstream_stream_end: 0,
+    other_failures: 8,
+    upstream_in_band_failures: 1,
+    active_incident_groups: 2,
+  });
+  Object.assign(data.dispositions, {
+    repair_candidate: 0,
+    upstream_provider: 1,
+    unclassified: 7,
+  });
+  await publishDailyGatewayIssues(data, ACTIONS, gh.request);
+  assert.equal(gh.opened.length, 1);
+  const first = gh.opened[0];
+  assert.equal(
+    first.title,
+    "Gateway incidents observed without a reproducible repair case",
+  );
+  assert.match(first.body, /Active incident groups: 2/);
+  assert.match(first.body, /unclassified: 7/);
+  assert.match(first.body, /upstream_provider: 1/);
+  assert.match(first.body, /Coverage: complete/);
+  assert(first.body.includes(RELEASE));
+  assert(first.body.includes(new Date(START).toISOString()));
+  assert(first.body.includes("/actions/runs/1234"));
+  assert.deepEqual(
+    gh.calls.find((call) => call.method === "POST")?.body?.labels,
+    ["sentinel:skip"],
+  );
+  const labels = first.labels.map((label) => label.name);
+  assert.equal(isLocalRepairIssue({ body: "", labels }), false);
+  first.labels = [{ name: "owner-label" }];
+  await publishDailyGatewayIssues(data, ACTIONS, gh.request);
+  assert.deepEqual(first.labels, [{ name: "owner-label" }, {
+    name: "sentinel:skip",
+  }]);
+  data.window.start_ms += 3600000;
+  data.window.end_ms += 3600000;
+  await publishDailyGatewayIssues(
+    data,
+    { ...ACTIONS, runId: "1235" },
+    gh.request,
+  );
+  assert.equal(gh.opened.length, 1);
+  assert(
+    gh.opened[0].body.includes(new Date(data.window.start_ms).toISOString()),
+  );
+  assert(gh.opened[0].body.includes("/actions/runs/1235"));
+  Object.assign(data.counts, {
+    active_incident_groups: 0,
+    observed_requests: 0,
+    other_failures: 0,
+    upstream_in_band_failures: 0,
+  });
+  Object.assign(data.dispositions, { upstream_provider: 0, unclassified: 0 });
+  const count = gh.calls.length;
+  await publishDailyGatewayIssues(data, ACTIONS, gh.request);
+  assert.equal(gh.calls.length, count);
+  assert.equal(first.state, "open");
+});
+
+Deno.test("an unconfirmed gateway fault is operational even alongside an unrelated repair", async () => {
+  const gh = fake();
+  const data = report();
+  data.dispositions.gateway_fault_unconfirmed++;
+  data.dispositions.upstream_provider--;
+  await publishDailyGatewayIssues(data, ACTIONS, gh.request);
+  assert.equal(gh.opened.length, 3);
+  assert.equal(
+    gh.opened.filter((item) =>
+      item.labels.some((label) => label.name === "sentinel:skip")
+    ).length,
     1,
   );
 });

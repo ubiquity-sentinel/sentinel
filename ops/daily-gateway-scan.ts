@@ -1,4 +1,3 @@
-import { canonicalStringify } from "../src/contracts/canonical.ts";
 import { portOk } from "../src/contracts/ports.ts";
 import {
   type GatewayAuthProviderV1,
@@ -11,8 +10,8 @@ import {
   DAILY_GATEWAY_COUNT_KEYS,
   DAILY_GATEWAY_DISPOSITIONS,
   DAILY_GATEWAY_ROUTES,
+  dailyGatewayHandoff,
   type DailyGatewayScanReport,
-  dailyGatewayStepSummary,
   type Disposition,
   ERROR_LIMIT,
   type Finding,
@@ -504,15 +503,9 @@ if (import.meta.main) {
     const report = await scanDailyGateway(
       Deno.env.get("SENTINEL_GATEWAY_AUTH_JSON") ?? "",
     );
-    await Deno.writeTextFile(summaryPath, dailyGatewayStepSummary(report), {
-      append: true,
-    });
-    const qualifies = report.findings.length > 0;
-    await Deno.writeTextFile(
-      outputPath,
-      `findings_json=${canonicalStringify(report)}\nqualifies=${qualifies}\n`,
-      { append: true },
-    );
+    const handoff = dailyGatewayHandoff(report);
+    await Deno.writeTextFile(summaryPath, handoff.summary, { append: true });
+    await Deno.writeTextFile(outputPath, handoff.output, { append: true });
   } catch (error) {
     const message = error instanceof ScanFailure
       ? error.message

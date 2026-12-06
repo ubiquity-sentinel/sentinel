@@ -1,12 +1,19 @@
-import { PUBLIC_CONTROLLER_PROFILE, deploymentRunsServiceV1 } from "../src/contracts/hosted-controller-deployment.ts";
+import { SENTINEL_SKIP_MARKER } from "../src/repair/trust-markers.ts";
 import {
+  deploymentRunsServiceV1,
+  PUBLIC_CONTROLLER_PROFILE,
+} from "../src/contracts/hosted-controller-deployment.ts";
+import {
+  DAILY_GATEWAY_DISPOSITIONS,
   DAILY_GATEWAY_KINDS,
   DAILY_GATEWAY_ROUTES,
   type DailyGatewayScanReport,
+  needsIncidentIssue,
   parseDailyGatewayScanReport,
-} from "./daily-gateway-scan.ts";
+} from "./daily-gateway-report.ts";
 import {
   createHostedFollowUpIssues,
+  findOpenMarkedIssue,
   parseIssueItem,
 } from "./hosted-autonomy-github-issues.ts";
 import {
@@ -27,6 +34,7 @@ const MAX_LIST_PAGES = 8;
 const SHA = /^[a-f0-9]{40}$/;
 const RUN_ID = /^[1-9][0-9]{0,19}$/;
 const MARKER_PREFIX = "<!-- sentinel:daily-gateway-failure:v1 ";
+const SKIP_LABEL = "sentinel:skip";
 const MARKER =
   /^<!-- sentinel:daily-gateway-failure:v1 kind=([a-z0-9_]+) route=([a-z0-9.]+) release=([a-f0-9]{40}) -->$/;
 
@@ -73,7 +81,10 @@ function githubRequest(token: string): IssueRequest {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       if (
-        response.status !== (method === "POST" ? 201 : 200) ||
+        response.status !==
+          (method === "POST" && path === REPOSITORY_API + "/issues"
+            ? 201
+            : 200) ||
         response.body === null
       ) {
         await response.body?.cancel();
@@ -224,6 +235,78 @@ function issueFor(
   };
 }
 
+function operationalIssue(report: DailyGatewayScanReport, run: string) {
+  if (!needsIncidentIssue(report)) return;
+  const marker = MARKER_PREFIX + "operational=incidents -->";
+  const body = [
+    SENTINEL_SKIP_MARKER,
+    marker,
+    "",
+    `Window: ${new Date(report.window.start_ms).toISOString()} to ${
+      new Date(report.window.end_ms).toISOString()
+    }`,
+    ...DAILY_GATEWAY_DISPOSITIONS.map((key) =>
+      `${key}: ${report.dispositions[key]}`
+    ),
+    `Active incident groups: ${report.counts.active_incident_groups}`,
+    `Gateway release: ${report.release_sha}`,
+    `Coverage: ${report.coverage}`,
+    "https://github.com/" + CONTROLLER + "/actions/runs/" + run,
+  ].join("\n");
+  return {
+    marker,
+    body,
+    title: "Gateway incidents observed without a reproducible repair case",
+  };
+}
+
+function hasSkipLabel(labels: unknown) {
+  return Array.isArray(labels) &&
+    labels.some((label) => record(label)?.name === SKIP_LABEL);
+}
+
+async function reconcileOperationalIssue(
+  request: IssueRequest,
+  issue: { marker: string; body: string; title: string },
+) {
+  const found = await findOpenMarkedIssue(request, REPOSITORY, issue.marker);
+  require(found, "existing operational issue listing unavailable");
+  const { title, body } = issue;
+  if (found.number === null) {
+    const number = await createHostedFollowUpIssues(request, REPOSITORY).create(
+      {
+        title,
+        body,
+        labels: [SKIP_LABEL],
+      },
+    );
+    require(
+      number !== null,
+      "operational issue create not verified; reconcile the marker before retrying",
+    );
+    return { created: number };
+  }
+
+  const path = REPOSITORY_API + "/issues/" + found.number;
+  const raw = record(await request("PATCH", path, { title, body }));
+  const item = parseIssueItem(raw, API_BASE + REPOSITORY_API);
+  require(
+    raw && item && item.number === found.number && item.state === "open" &&
+      !item.pullRequest &&
+      item.author === HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR &&
+      raw.title === title && raw.body === body,
+    "operational issue update not verified",
+  );
+  // Preserve owner-managed labels. Restore a missing skip label additively.
+  if (!hasSkipLabel(raw.labels)) {
+    const labels = await request("POST", path + "/labels", {
+      labels: [SKIP_LABEL],
+    });
+    require(hasSkipLabel(labels), "operational issue skip label not verified");
+  }
+  return { updated: found.number };
+}
+
 export async function publishDailyGatewayIssues(
   input: unknown,
   actions: { repository: string | undefined; runId: string | undefined },
@@ -232,16 +315,20 @@ export async function publishDailyGatewayIssues(
   const report = parseDailyGatewayScanReport(input);
   const run = actions.runId;
   require(
-    deploymentRunsServiceV1(actions.repository, "gatewayMonitor") && run !== undefined && RUN_ID.test(run),
+    deploymentRunsServiceV1(actions.repository, "gatewayMonitor") &&
+      run !== undefined && RUN_ID.test(run),
     "daily publisher Actions identity is not trusted",
   );
 
-  if (report.findings.length === 0) {
+  const operational = operationalIssue(report, run);
+  if (!operational && report.findings.length === 0) {
     return { status: "no_findings", created: [], existing: 0, deferred: 0 };
   }
 
   await verifyTokenScope(request);
-  const markers = await readExisting(request);
+  const operation = operational &&
+    await reconcileOperationalIssue(request, operational);
+  const markers = report.findings.length ? await readExisting(request) : [];
   const pending = report.findings.filter((finding) =>
     !markers.some((marker) =>
       marker.kind === finding.kind && marker.route === finding.route &&
@@ -249,7 +336,7 @@ export async function publishDailyGatewayIssues(
     )
   );
   const existing = report.findings.length - pending.length;
-  if (pending.length === 0) {
+  if (!operation && pending.length === 0) {
     return { status: "unchanged", created: [], existing, deferred: 0 };
   }
 
@@ -260,7 +347,7 @@ export async function publishDailyGatewayIssues(
     a.kind.localeCompare(b.kind)
   );
   const issuer = createHostedFollowUpIssues(request, REPOSITORY);
-  const created: number[] = [];
+  const created: number[] = operation?.created ? [operation.created] : [];
   for (const finding of pending) {
     const number = await issuer.create(issueFor(finding, report, run));
     require(
@@ -269,7 +356,13 @@ export async function publishDailyGatewayIssues(
     );
     created.push(number);
   }
-  return { status: "published", created, existing, deferred: 0 };
+  return {
+    status: "published",
+    created,
+    ...(operation?.updated ? { updated: [operation.updated] } : {}),
+    existing,
+    deferred: 0,
+  };
 }
 
 if (import.meta.main) {

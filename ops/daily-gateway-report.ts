@@ -1,3 +1,5 @@
+import { canonicalStringify } from "../src/contracts/canonical.ts";
+
 export const WINDOW_MS = 48 * 60 * 60 * 1000;
 export const ERROR_LIMIT = 500;
 export const INCIDENT_LIMIT = 100;
@@ -235,4 +237,21 @@ export function dailyGatewayStepSummary(
       "",
     ]),
   ].join("\n");
+}
+
+export function needsIncidentIssue(report: DailyGatewayScanReport): boolean {
+  // The two inventories provide no proven join from an incident group to a
+  // qualifying request cluster. An unrelated repeat cannot cover the group.
+  return report.counts.active_incident_groups > 0 ||
+    report.dispositions.gateway_fault_unconfirmed > 0;
+}
+
+export function dailyGatewayHandoff(report: DailyGatewayScanReport) {
+  const qualifies = needsIncidentIssue(report) || report.findings.length > 0;
+  return {
+    summary: dailyGatewayStepSummary(report),
+    output: `findings_json=${
+      canonicalStringify(report)
+    }\nqualifies=${qualifies}\n`,
+  };
 }
