@@ -16,6 +16,7 @@ import type {
   PortResultV1,
 } from "../../src/contracts/ports.ts";
 import { portError, portOk } from "../../src/contracts/ports.ts";
+import { assertConventionalCommit } from "../repair/commit-message-helpers.ts";
 import { DenoGitExecutor } from "../../src/github/git-executor.ts";
 import { createPrepareBaseRefresh } from "../../src/host/local.ts";
 
@@ -239,6 +240,9 @@ Deno.test(
         first.value,
         second.value,
         "the same parents always produce the identical prepared SHA",
+      );
+      assertConventionalCommit(
+        (await ctx.git(["show", "-s", "--format=%B", first.value])).stdout,
       );
       const parents = await ctx.git([
         "rev-list",
@@ -766,3 +770,58 @@ Deno.test(
     }
   },
 );
+
+Deno.test("base refresh adapter: recovers the exact legacy prepared commit without changing new refreshes", async () => {
+  const ctx = await makeRefreshCtx();
+  try {
+    const current = await executor(ctx).integrateBase(
+      ctx.candidate,
+      ctx.newBase,
+    );
+    assert.ok(current.ok, JSON.stringify(current));
+    const raw = await ctx.git(["cat-file", "commit", current.value]);
+    assert.ok(raw.ok);
+    // Reconstitute a historical prepared object, with the original identity,
+    // parents, tree and timestamp. Only its pre-#443 subject differs.
+    const legacyFile = `${ctx.tmp}/legacy-commit`;
+    await Deno.writeTextFile(
+      legacyFile,
+      raw.stdout.split("\n\n")[0] + "\n\nSentinel deterministic base refresh\n",
+    );
+    const legacy = await ctx.git([
+      "hash-object",
+      "-t",
+      "commit",
+      "-w",
+      legacyFile,
+    ]);
+    assert.ok(legacy.ok);
+    const preparedHead = legacy.stdout.trim() as GitSha;
+    assert.notEqual(preparedHead, current.value);
+    const recovered = await adapter(
+      ctx,
+      new ObserverStub(
+        pullRequest(ctx, { head: preparedHead }),
+        ctx.newBase,
+      ),
+    )({
+      pullRequestNumber: 7,
+      branch: BRANCH,
+      expectedHead: ctx.candidate,
+      previousBase: ctx.oldBase,
+      expectedBase: ctx.newBase,
+      preparedHead,
+    });
+    assert.ok(recovered.ok, JSON.stringify(recovered));
+    assert.equal(recovered.value, preparedHead);
+    const fresh = await executor(ctx).integrateBase(ctx.candidate, ctx.newBase);
+    assert.ok(fresh.ok);
+    assert.equal(
+      fresh.value,
+      current.value,
+      "legacy recovery cannot change new writes",
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
