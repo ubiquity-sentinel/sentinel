@@ -47,6 +47,28 @@ updates a separate issue for origin unavailability, monitor credentials or other
 incomplete reads. Each operational issue carries `sentinel:skip` and stays open
 for the owner across clean scans.
 
+## Automatic incident intake
+
+The five-minute public supervisor runs **Publish unresolved gateway incidents**
+before the repair runtime on ordinary cycles. The Sentinel App opens one issue
+per unresolved fingerprint in `ubiquity/ai.ubq.fi`, matching its own open issues
+by their first-line fingerprint marker. It omits the `sentinel:skip` label and
+skip marker so these issues enter normal repair intake.
+
+The issue records structured incident metadata, the capture reference and
+digest, and the supervisor run link. A different capture reference triggers one
+comment with the count, last seen time, reference and run link. The App appends
+changed fields to the body. An unchanged reference produces no write. The step
+validates the 32-byte replay key, reads only the index and discards its
+diagnostic text. The gateway retains custody of the encrypted captures and their
+request and response payloads.
+
+Each run reads up to 32 incident pages and eight pages per open-issue or comment
+listing, with up to 100 entries per page. The App creates issues and posts
+comments up to a combined limit of 18, then logs the deferred count for the next
+run. An incomplete or failed read fails the intake step. Its five-minute timeout
+and `continue-on-error` let repair proceed.
+
 ## Operate
 
 Run once from the published default branch for a first check or recovery.
