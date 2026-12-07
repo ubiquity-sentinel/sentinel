@@ -98,7 +98,6 @@ const SHIPPED_TARGETS = [
   "ubiquity/work.ubq.fi",
   "ubiquity/ubq.fi-router",
   "ubiquity/pay.ubq.fi",
-  "ubiquity/arbitrage-bot",
   "ubiquity/xp.ubq.fi",
   "ubiquity/permit2-rpc-manager",
   "ubiquity/deno-deploy-workflow",
@@ -114,7 +113,6 @@ const SHIPPED_TARGETS = [
   "ubiquity/partner.ubq.fi",
   "ubiquity/notifications.ubq.fi",
   "ubiquity/github-labels-processor",
-  "ubiquity/card-issuance",
   // The renamed Passport (2026-11-22, owner): private, so only the private
   // deployment works it; the public host reads it private and skips it.
   "ubiquity/auth.ubq.fi",

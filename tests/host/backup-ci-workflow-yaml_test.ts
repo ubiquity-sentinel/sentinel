@@ -182,10 +182,8 @@ Deno.test("the backup targets enrol every ubiquity committed target, never the s
   const targets = parseBackupCiTargets(
     JSON.parse(await Deno.readTextFile("sentinel.backup-ci-targets.json")),
   );
-  // Parse through the committed-setting validator: the 2026-11-01 expanded
-  // set (33 targets since 2026-11-23: passport.ubq.fi left; the private
-  // auth.ubq.fi, google-apps-script, arbitrage-uusd and ubiquibot-config
-  // joined) must still be a valid bounded slug array.
+  // Parse through the committed-setting validator to exercise the same slug
+  // and fan-out rules as the supervisor.
   const committed = parseTargetSlugsV1(
     JSON.parse(await Deno.readTextFile("sentinel.targets.json")),
   ).map((entry) => entry.slug);
