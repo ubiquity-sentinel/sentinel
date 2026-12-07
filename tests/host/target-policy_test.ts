@@ -14,8 +14,12 @@ const gateway = () =>
 Deno.test("target policy: gateway validation is the target's full verification gate", () => {
   const config = gateway();
   const spec = config.commandRegistry.commands[config.commands.test];
-  assert.equal(spec.executable, "sh");
-  assert.deepEqual(spec.args, ["scripts/verify.sh"]);
+  assert.equal(spec.executable, "bash");
+  assert.deepEqual(spec.args, [
+    "cpp/gateway/tools/ci-build.sh",
+    "--config",
+    "debug",
+  ]);
   assert.equal(config.baseBranch, "trunk");
   assert.deepEqual(config.sessionBound, template.sessionBound);
   assert.deepEqual(config.liveStartLimits, template.liveStartLimits);
@@ -24,14 +28,9 @@ Deno.test("target policy: gateway validation is the target's full verification g
 Deno.test("target policy: gateway replay is the documented credential-free consumer", () => {
   const config = gateway();
   const spec = config.commandRegistry.commands[config.commands.replay];
-  assert.equal(spec.executable, "deno");
+  assert.equal(spec.executable, "bash");
   assert.deepEqual(spec.args, [
-    "run",
-    "--no-prompt",
-    "--no-config",
-    "--no-remote",
-    "--allow-read=.",
-    "scripts/replay.ts",
+    "cpp/gateway/tools/sentinel-replay/run.sh",
   ]);
 });
 
