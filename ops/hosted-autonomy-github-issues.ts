@@ -3,11 +3,11 @@
  * issues in ONE target repository, over the sentinel App token the
  * maintenance job already holds. They live on the launcher's port, never in
  * `src/github`, so neither the runtime nor a model worker ever holds them.
- * Only four endpoints are used: the created-since issues listing, the
- * App-created issues listing, one issue read and one issue create. Every
- * answer must name exactly this repository; anything unproven is null.
+ * The incident publisher also reconciles App-authored capture comments.
  */
 import type { RepositoryIdentityV1 } from "../src/contracts/shared.ts";
+import { githubAgentJobsMutationApi } from "./agent-jobs-publish-github.ts";
+import { readBoundedBody } from "./backup-ci-materialize.ts";
 import { HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR } from "./hosted-autonomy-policy.ts";
 import {
   SENTINEL_SKIP_MARKER,
@@ -20,6 +20,7 @@ import {
   LISTING_PAGE_SIZE,
   MAX_COMPARE_RESPONSE_BYTES,
   MAX_LISTING_PAGES,
+  MAX_RESPONSE_BYTES,
 } from "./hosted-autonomy-github-listing.ts";
 import type {
   HostedAppIssueV1,
@@ -88,6 +89,63 @@ export function parseIssueItem(
 
 /** Pages are read at the ordinary 100-item size. */
 export const FOLLOW_UP_LISTING_PAGE_SIZE = LISTING_PAGE_SIZE;
+
+/** Bounded issue and comment access over the launcher's existing GitHub transport. */
+export function hostedIssueThreads(
+  repository: RepositoryIdentityV1,
+  token: string,
+  transport: typeof fetch,
+) {
+  const path = `${repository.owner}/${repository.name}/issues`;
+  const { request } = githubAgentJobsMutationApi(token, transport);
+  async function json(response: Response, expected: number, limit: number) {
+    if (response.status !== expected) {
+      await response.body?.cancel();
+      throw new Error("GitHub issue request failed");
+    }
+    const bytes = await readBoundedBody(response, limit);
+    if (!bytes) throw new Error("GitHub issue response exceeded its bound");
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    ) as unknown;
+  }
+  return {
+    async *list(suffix: string, filters: Record<string, string> = {}) {
+      const query = new URLSearchParams({
+        ...filters,
+        per_page: String(LISTING_PAGE_SIZE),
+      });
+      for (let page = 1; page <= 8; page++) {
+        query.set("page", String(page));
+        const response = await request(path + suffix + "?" + query);
+        const rows = await json(response, 200, MAX_COMPARE_RESPONSE_BYTES);
+        if (!Array.isArray(rows) || rows.length > LISTING_PAGE_SIZE) {
+          throw new Error("GitHub issue listing is invalid");
+        }
+        yield* rows as unknown[];
+        const link = response.headers.get("link");
+        // GitHub can explicitly end a full last page. Without Link, a full
+        // page alone does not prove coverage. Never follow a supplied URL.
+        if (
+          !link?.includes('rel="next"') &&
+          (link || rows.length < LISTING_PAGE_SIZE)
+        ) return;
+      }
+      throw new Error("GitHub issue listing exceeded its page bound");
+    },
+    async json(
+      method: "GET" | "POST" | "PATCH",
+      suffix: string,
+      body?: Record<string, unknown>,
+    ) {
+      return await json(
+        await request(path + suffix, method, body),
+        method === "POST" ? 201 : 200,
+        MAX_RESPONSE_BYTES,
+      );
+    },
+  };
+}
 
 export function createHostedFollowUpIssues(
   request: ReturnType<typeof createHostedAutonomyRequest>,
