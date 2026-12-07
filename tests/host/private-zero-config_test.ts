@@ -67,6 +67,8 @@ const SECRETS: Readonly<Record<string, "required" | "optional">> = {
   SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: "required",
   UOS_AI_TOKEN: "required",
   SENTINEL_DEEPSEEK_API_KEY: "optional",
+  SENTINEL_GATEWAY_AUTH_JSON: "optional",
+  SENTINEL_REPLAY_KEY_B64: "optional",
 };
 
 interface Read {
