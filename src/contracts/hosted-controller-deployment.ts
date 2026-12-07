@@ -774,9 +774,9 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       admission: "public-only",
       profileSwitch: "gatewayMonitor",
       if: GATEWAY_MONITOR_ADMISSION +
-        " && needs.collect.result == 'success' && needs.replay.result == 'success' && " +
-        "needs.collect.outputs.findings_json != '' && " +
-        "(needs.collect.outputs.qualifies == 'true' || needs.replay.outputs.selected != '0')",
+        " && needs.collect.result == 'success' && needs.collect.outputs.findings_json != '' && " +
+        "(needs.collect.outputs.qualifies == 'true' || (needs.replay.result == 'success' && " +
+        "needs.replay.outputs.selected != '0'))",
     },
   },
   "gateway-source-verify.yml": {

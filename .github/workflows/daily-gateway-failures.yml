@@ -143,9 +143,8 @@ jobs:
       github.ref == 'refs/heads/development' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.collect.result == 'success' &&
-      needs.replay.result == 'success' &&
       needs.collect.outputs.findings_json != '' &&
-      (needs.collect.outputs.qualifies == 'true' || needs.replay.outputs.selected != '0')
+      (needs.collect.outputs.qualifies == 'true' || (needs.replay.result == 'success' && needs.replay.outputs.selected != '0'))
     runs-on: ubuntu-latest
     timeout-minutes: 4
     environment: sentinel-supervisor
