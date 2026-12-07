@@ -223,14 +223,19 @@ async function ensureComment(
   const path = "/" + number + "/comments";
   const ref = field(REF_FIELD, incident[REF_FIELD]);
   // A POST can land even if its response or the following PATCH was lost.
-  // Only an App comment on this exact issue can acknowledge the capture.
+  // Only the latest capture comment from the App acknowledges that write.
+  let lastCaptureLine: string | undefined;
   let lastId = 0;
   for await (const raw of threads.list(path)) {
     const comment = readComment(raw, issueUrl);
     require(comment.id > lastId, "GitHub comment listing shifted");
     lastId = comment.id;
-    if (comment.owned && issueFirstLine(comment.body) === ref) return false;
+    const line = issueFirstLine(comment.body);
+    if (comment.owned && line?.startsWith("- " + REF_FIELD + ": ")) {
+      lastCaptureLine = line;
+    }
   }
+  if (lastCaptureLine === ref) return false;
   const body = [
     ref,
     field("count", incident.count),
@@ -280,6 +285,17 @@ async function publish(
       continue;
     }
     const path = "/" + issue.number;
+    const readCurrentBody = async () => {
+      const current = readIssue(await threads.json("GET", path), repositoryUrl);
+      require(
+        current.owned && current.number === issue.number &&
+          current.firstLine === issue.firstLine,
+        "marked GitHub issue changed during intake",
+      );
+      return current.body;
+    };
+    const beforeRef = latestRef(await readCurrentBody());
+    if (beforeRef === ref) continue;
     if (
       await ensureComment(
         threads,
@@ -292,18 +308,14 @@ async function publish(
     }
     // Preserve edits made since the listing and keep the first-line marker
     // and all earlier observations. PATCH only the body.
-    const current = readIssue(await threads.json("GET", path), repositoryUrl);
+    const currentBody = await readCurrentBody();
+    const currentRef = latestRef(currentBody);
+    if (currentRef === ref) continue;
     require(
-      current.owned && current.number === issue.number &&
-        current.firstLine === issue.firstLine,
-      "marked GitHub issue changed during intake",
-    );
-    if (latestRef(current.body) === ref) continue;
-    require(
-      latestRef(current.body) === latestRef(issue.body),
+      currentRef === beforeRef,
       "marked GitHub issue capture changed during intake",
     );
-    const body = appendMetadata(current.body, incident);
+    const body = appendMetadata(currentBody, incident);
     const saved = readIssue(
       await threads.json("PATCH", path, { body }),
       repositoryUrl,
