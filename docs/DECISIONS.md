@@ -7305,8 +7305,10 @@ Rollback: revert the commit; the three names leave both files.
     (`SENTINEL_MODEL_BASE_URL` set, or `SENTINEL_MODEL_FALLBACK=deepseek`)
     use it; absent, it is an empty step variable that is never forwarded or
     required (its `--allow-env` grant just reads an empty value).
-  - `SENTINEL_GATEWAY_AUTH_JSON`, `SENTINEL_REPLAY_KEY_B64`: not needed;
-    only the manual `observe.yml` reads them.
+  - `SENTINEL_GATEWAY_AUTH_JSON`, `SENTINEL_REPLAY_KEY_B64`: read by the
+    daily gateway workflow (`daily-gateway-failures.yml`); the replay key is
+    also read by the manual `observe.yml`. They are bound only to the jobs
+    that read gateway capture metadata or decrypt retained captures.
   - Neither required value can be committed: the repository is public, and
     the App key signs write tokens for every installation of the App while
     the gateway token spends paid model capacity.
@@ -7394,3 +7396,49 @@ Private jobs use the installed, healthy protected launcher. Trusted planning sta
 Private on-demand admission uses the private dispatcher's estimate of month-to-date Actions minutes. Compare the available portion of 2,000 included minutes with the runner-weighted deadlines of the planned cells. The deadline includes queue time and applies across implementation, review and correction. Jobs sharing a runner overlap. The estimate is a point-in-time check and reserves no future minutes. A billing administrator who enables paid overage at GitHub can set the repository variable `SENTINEL_PRIVATE_PAID_ACTIONS_OVERAGE` to `on`. Unset means the included-minutes check applies. Private jobs default to `linux-arm64` (`ubuntu-24.04-arm`). [Private dispatcher](../.github/workflows/private-daily.yml)
 
 To roll this back, disable the private on-demand workflows, revert the feature through public development and repeat the ordinary CI, launcher fast-forward, private sync, private CI and bootstrap sequence. The installation controller retains its exact-prior rollback for a failed bootstrap.
+
+## 2026-12-07 — captured gateway payload replay on the existing daily cron
+
+Owner directive: "Sentinel should handle playing back captured payloads from
+requests that crashed the AI gateway. Make sure that is also fixed. That should
+be handled on the GitHub side, probably with a GitHub Action cron job."
+
+This is the owner's explicit exception to the 2026-11-05 "no new scheduled or
+background mechanism" rule. Replay is a new job on the existing
+`daily-gateway-failures.yml` cron (`37 0 * * *`) and `workflow_dispatch`, not a
+second schedule. The metadata sweep remains unchanged.
+
+The replay job runs on `ubuntu-26.04-arm`, the qualified gateway platform. It
+checks out `ubiquity/ai.ubq.fi` at the production release SHA reported by the
+metadata scan (falling back to development head), builds only the fixed
+`cpp/gateway/tools/sentinel-replay` target on the runner, and replays at most
+twenty newest retained captures, one per incident group, for the same 48-hour
+window. The target takes the decrypted request envelope and recorded upstream
+trace and replays the recorded Codex Responses attempts through the real
+recorded transport and the real Responses SSE parser. It performs no network,
+KV or write operation; reserved synthetic hosts reject every other dispatch.
+Other provider projections return `unsupported` rather than a guessed verdict.
+
+The verdict classes are `reproduced`, `not_reproduced`, `unavailable`,
+`expired` and `unsupported`. A reproduced capture creates one App-authored
+repair issue per capture id; the issue contains the capture id, release, route
+and class only. The existing operational issue carries a `Replay` section with
+counts and capture ids. Request bytes, upstream chunks, ciphertext, keys and
+consumer error text never enter logs, summaries, issues or artifacts. Private
+fixture files live under the runner temporary directory and are deleted after
+each capture. Judged capture ids are cached by `actions/cache`; transient
+`unavailable` results are retried on the next daily run.
+
+Evidence on 2026-12-07: `SENTINEL_REPLAY_KEY_B64` decrypted all 247 retained
+captures exposed by the live export, so the key matches the current producer.
+The window contained one complete truthful upstream trace; the other captures
+were diagnostic-only (`cancelled`/`delivery_interrupted`) or had no upstream
+attempts, and the one replayable capture was a client 404, not a gateway crash.
+The first production window therefore reports `not_reproduced` and
+`unavailable`, not a fabricated `reproduced`. Gateway capture retention must
+preserve complete traces for future crash classes before replay can reproduce
+them; that retention change is a separate gateway decision.
+
+Rollback: disable or remove the `replay` job and the replay inputs to the
+publisher. The metadata sweep, issue markers, caches and gateway captures stay
+valid, and no state migration is required.

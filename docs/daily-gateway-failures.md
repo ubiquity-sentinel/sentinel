@@ -25,22 +25,48 @@ rules unchanged. The error history endpoint returns at most 500 rows, so a busy
 window can provide a lower bound on occurrences. A confirmed repeat within that
 sample still qualifies.
 
-Only the allowlisted scan report or availability observation crosses the job
-boundary. The publisher uses the existing `sentinel-supervisor` environment to
-mint a short-lived Issues write token for `ubiquity/ai.ubq.fi`. It reconciles
-duplicate findings against existing issues and reports created issue numbers,
-existing matches and any deferred findings. The workflow handles failure
-metadata and issue summaries. Request bodies, response bodies, ciphertext and
-replay keys stay outside the workflow.
+Only the allowlisted scan report, the bounded replay report or an availability
+observation crosses the job boundary. The publisher uses the existing
+`sentinel-supervisor` environment to mint a short-lived Issues write token for
+`ubiquity/ai.ubq.fi`. It reconciles duplicate findings against existing issues
+and reports created issue numbers, existing matches and any deferred findings.
+The workflow handles failure metadata and issue summaries. Request bodies,
+response bodies, ciphertext and replay keys never enter job outputs, summaries
+or issues.
 
-Each job uses a standard GitHub-hosted Ubuntu runner with a four-minute timeout
-and a two-minute script timeout plus five seconds of termination grace. The
-daily invocation is capped at eight runner minutes with both jobs or four when
-publication is skipped. Standard runners in the public repository are free. The
-sweep makes no model calls. The two supported failure classes and nine routes
-allow at most 18 distinct repair issues in one scan. Repair issues enter the
-existing Sentinel repair queue and can consume its normal implementation and
-review capacity.
+## Captured payload replay
+
+A second job replays retained captures on the same daily cron and manual
+dispatch. It runs on the ARM64 gateway-qualified runner, checks out
+`ubiquity/ai.ubq.fi` at the production release SHA reported by the metadata scan
+(falling back to development head), and builds only
+`cpp/gateway/tools/sentinel-replay`. The fixed consumer replays the recorded
+Codex Responses attempts through the real recorded transport and the real
+Responses SSE parser. It has no network, KV or write capability; reserved
+synthetic hosts reject every other dispatch.
+
+The job scans the same 48-hour window and selects at most twenty newest
+captures, one per incident group. Already judged capture ids are cached, and
+transient `unavailable` results are retried on the next run. Verdicts are
+`reproduced`, `not_reproduced`, `unavailable`, `expired` and `unsupported`.
+Reproduced captures create one App-authored repair issue per capture id; the
+existing operational issue carries a `Replay` section with counts and capture
+ids only. A reproduced capture is not proof of a fix target until its recorded
+failure class and the source revision are reviewed.
+
+The key must decrypt current producer captures. A decrypt failure is reported as
+`unavailable`, never as a clean pass. Private decrypted fixtures exist only
+under the runner temporary directory and are deleted after each capture. The
+replay job has a 30-minute timeout and a 10-minute script timeout.
+
+Each job uses a standard GitHub-hosted Ubuntu runner; the replay job uses the
+ARM64 image. The metadata jobs have four-minute timeouts and a two-minute script
+timeout plus five seconds of termination grace. The replay job is the only heavy
+job. Standard runners in the public repository are free. The sweep makes no
+model calls. The two supported failure classes and nine routes allow at most 18
+distinct metadata repair issues in one scan, plus at most 20 replay repair
+issues. Repair issues enter the existing Sentinel repair queue and can consume
+its normal implementation and review capacity.
 
 Active groups and unconfirmed faults share one operational issue. The App
 updates a separate issue for origin unavailability, monitor credentials or other

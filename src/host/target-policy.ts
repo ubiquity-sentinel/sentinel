@@ -208,24 +208,22 @@ export function selectTrustedTargetPolicyV1(
       version: "v1",
       commands: {
         gateway_verify: {
-          executable: "sh",
-          args: ["scripts/verify.sh"],
+          // The C++ migration removed the TypeScript verify and replay
+          // scripts. The portable driver is the gateway's checked-in verify
+          // gate; it builds every production object and runs the registered
+          // test closures without the production SDK or credentials.
+          executable: "bash",
+          args: ["cpp/gateway/tools/ci-build.sh", "--config", "debug"],
           maxDurationMs: 1_800_000,
           maxOutputBytes: 4_194_304,
         },
         gateway_replay: {
-          executable: "deno",
-          // docs/sentinel.md's fixed local replay consumer uses real gateway
-          // parsers with recorded transports and no credentials/network.
-          args: [
-            "run",
-            "--no-prompt",
-            "--no-config",
-            "--no-remote",
-            "--allow-read=.",
-            "scripts/replay.ts",
-          ],
-          maxDurationMs: 600_000,
+          // The fixed C++ consumer reads the frozen dispatch metadata and
+          // replays the recorded upstream through the real gateway parsers
+          // with no credentials or network. It builds only that target.
+          executable: "bash",
+          args: ["cpp/gateway/tools/sentinel-replay/run.sh"],
+          maxDurationMs: 900_000,
           maxOutputBytes: 1_048_576,
         },
       },

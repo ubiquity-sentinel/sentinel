@@ -23,6 +23,14 @@ import {
   LISTING_PAGE_SIZE,
 } from "./hosted-autonomy-github-listing.ts";
 import { HOSTED_AUTONOMY_TRUSTED_APP_AUTHOR } from "./hosted-autonomy-policy.ts";
+import {
+  InvalidReplayReport,
+  parseReplayReport,
+  REPLAY_CAPTURE_MARKER,
+  replayRepairIssue,
+  type ReplayReportV1,
+  replaySectionLines,
+} from "./daily-gateway-replay-report.ts";
 
 const REPOSITORY = {
   owner: "ubiquity",
@@ -140,9 +148,12 @@ async function verifyTokenScope(request: IssueRequest) {
   );
 }
 
-async function readExisting(request: IssueRequest): Promise<ExistingIssue[]> {
+async function readExisting(
+  request: IssueRequest,
+): Promise<{ markers: ExistingIssue[]; replayCaptureIds: Set<string> }> {
   const seen = new Set<number>();
   const markers: ExistingIssue[] = [];
+  const replayCaptureIds = new Set<string>();
   let latest = Number.POSITIVE_INFINITY;
   for (let page = 1; page <= MAX_LIST_PAGES; page++) {
     const query = new URLSearchParams({
@@ -179,6 +190,12 @@ async function readExisting(request: IssueRequest): Promise<ExistingIssue[]> {
       ) {
         continue;
       }
+      const replayMarker = REPLAY_CAPTURE_MARKER.exec(item.firstLine);
+      if (replayMarker) {
+        require(item.state, "an existing replay issue marker is invalid");
+        replayCaptureIds.add(replayMarker[3]);
+        continue;
+      }
       const m = MARKER.exec(item.firstLine);
       require(
         m && item.state && DAILY_GATEWAY_KINDS.some((kind) => kind === m[1]) &&
@@ -193,7 +210,7 @@ async function readExisting(request: IssueRequest): Promise<ExistingIssue[]> {
         release: m[3],
       });
     }
-    if (raw.length < LISTING_PAGE_SIZE) return markers;
+    if (raw.length < LISTING_PAGE_SIZE) return { markers, replayCaptureIds };
   }
   throw new PublicationError("existing issue listing exceeded its page budget");
 }
@@ -237,7 +254,11 @@ function issueFor(
   };
 }
 
-function operationalIssue(report: DailyGatewayObservation, run: string) {
+function operationalIssue(
+  report: DailyGatewayObservation,
+  run: string,
+  replaySection: string[] | null,
+) {
   let kind, title, details;
   if ("availability" in report) {
     kind = report.availability;
@@ -248,7 +269,7 @@ function operationalIssue(report: DailyGatewayObservation, run: string) {
     }[report.availability];
     details = availabilityDetails(report);
   } else {
-    if (!needsIncidentIssue(report)) return;
+    if (!needsIncidentIssue(report) && replaySection === null) return;
     kind = "incidents";
     title = "Gateway incidents observed without a reproducible repair case";
     details = [
@@ -261,6 +282,7 @@ function operationalIssue(report: DailyGatewayObservation, run: string) {
       `Active incident groups: ${report.counts.active_incident_groups}`,
       `Gateway release: ${report.release_sha}`,
       `Coverage: ${report.coverage}`,
+      ...(replaySection === null ? [] : ["", ...replaySection]),
     ];
   }
   const marker = MARKER_PREFIX + "operational=" + kind + " -->";
@@ -325,8 +347,19 @@ export async function publishDailyGatewayIssues(
   input: unknown,
   actions: { repository: string | undefined; runId: string | undefined },
   request: IssueRequest,
+  replayInput?: unknown,
 ) {
   const report = parseDailyGatewayObservation(input);
+  let replay: ReplayReportV1 | null = null;
+  try {
+    replay = replayInput === undefined ? null : parseReplayReport(replayInput);
+  } catch (error) {
+    if (error instanceof InvalidReplayReport) {
+      throw new PublicationError("replay report refused");
+    }
+    throw error;
+  }
+  const replaySection = replay === null ? null : replaySectionLines(replay);
   const run = actions.runId;
   require(
     deploymentRunsServiceV1(actions.repository, "gatewayMonitor") &&
@@ -334,29 +367,41 @@ export async function publishDailyGatewayIssues(
     "daily publisher Actions identity is not trusted",
   );
 
-  const operational = operationalIssue(report, run);
+  const operational = operationalIssue(report, run, replaySection);
   const findings = "findings" in report
     ? report.findings.map((finding) => ({
       ...finding,
       issue: issueFor(finding, report, run),
     }))
     : [];
-  if (!operational && findings.length === 0) {
+  const reproducedReplay = replay === null
+    ? []
+    : replay.results.filter((result) =>
+      result.verdict === "reproduced" && SHA.test(result.release_sha)
+    );
+  if (
+    !operational && findings.length === 0 && reproducedReplay.length === 0
+  ) {
     return { status: "no_findings", created: [], existing: 0, deferred: 0 };
   }
 
   await verifyTokenScope(request);
   const operation = operational &&
     await reconcileOperationalIssue(request, operational);
-  const markers = findings.length ? await readExisting(request) : [];
+  const existingListing = findings.length > 0 || reproducedReplay.length > 0
+    ? await readExisting(request)
+    : { markers: [], replayCaptureIds: new Set<string>() };
   const pending = findings.filter((finding) =>
-    !markers.some((marker) =>
+    !existingListing.markers.some((marker) =>
       marker.kind === finding.kind && marker.route === finding.route &&
       (marker.state === "open" || marker.release === finding.release_sha)
     )
   );
   const existing = findings.length - pending.length;
-  if (!operation && pending.length === 0) {
+  const replayPending = reproducedReplay.filter((result) =>
+    !existingListing.replayCaptureIds.has(result.capture_id)
+  );
+  if (!operation && pending.length === 0 && replayPending.length === 0) {
     return { status: "unchanged", created: [], existing, deferred: 0 };
   }
 
@@ -373,6 +418,15 @@ export async function publishDailyGatewayIssues(
     require(
       number !== null,
       "issue create not verified; reconcile the marker before retrying",
+    );
+    created.push(number);
+  }
+  for (const result of replayPending) {
+    const issue = replayRepairIssue(replay!, result, run);
+    const number = await issuer.create(issue);
+    require(
+      number !== null,
+      "replay issue create not verified; reconcile the marker before retrying",
     );
     created.push(number);
   }
@@ -397,10 +451,22 @@ if (import.meta.main) {
       typeof token === "string" && token.startsWith("ghs_"),
       "scoped App token missing",
     );
-    const result = await publishDailyGatewayIssues(JSON.parse(raw), {
-      repository: Deno.env.get("GITHUB_REPOSITORY"),
-      runId: Deno.env.get("GITHUB_RUN_ID"),
-    }, githubRequest(token));
+    const replayRaw = Deno.env.get("DAILY_GATEWAY_REPLAY_JSON");
+    require(
+      replayRaw === undefined || replayRaw.length <= 32 * 1024,
+      "replay payload oversized",
+    );
+    const result = await publishDailyGatewayIssues(
+      JSON.parse(raw),
+      {
+        repository: Deno.env.get("GITHUB_REPOSITORY"),
+        runId: Deno.env.get("GITHUB_RUN_ID"),
+      },
+      githubRequest(token),
+      replayRaw === undefined || replayRaw === ""
+        ? undefined
+        : JSON.parse(replayRaw),
+    );
     console.log(JSON.stringify(result));
   } catch (error) {
     console.error(JSON.stringify({

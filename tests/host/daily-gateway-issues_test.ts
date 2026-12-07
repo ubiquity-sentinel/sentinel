@@ -536,3 +536,69 @@ Deno.test("publisher rejects untrusted availability fields and contradictory out
   }
   assert.equal(gh.calls.length, 0);
 });
+
+Deno.test("publisher adds the replay section and one repair issue per reproduced capture", async () => {
+  const gh = fake();
+  const scan = report();
+  scan.findings = [];
+  scan.counts.gateway_5xx = 0;
+  scan.counts.unexpected_upstream_stream_end = 0;
+  scan.dispositions.repair_candidate = 0;
+  scan.dispositions.gateway_fault_unconfirmed = 20;
+  scan.dispositions.upstream_provider = 0;
+  const replay = {
+    version: 1,
+    window: { start_ms: START, end_ms: START + WINDOW_MS },
+    scanned: 4,
+    selected: 1,
+    skipped_judged: 0,
+    counts: {
+      reproduced: 1,
+      not_reproduced: 0,
+      unavailable: 0,
+      expired: 0,
+      unsupported: 0,
+    },
+    results: [{
+      capture_id: "capture-1",
+      verdict: "reproduced",
+      class: "premature_eof",
+      release_sha: RELEASE,
+      route: "/v1/responses",
+    }],
+    consumer_sha256: "c".repeat(64),
+  };
+  const first = await publishDailyGatewayIssues(
+    scan,
+    ACTIONS,
+    gh.request,
+    replay,
+  );
+  assert.deepEqual(first, {
+    status: "published",
+    created: [880, 881],
+    existing: 0,
+    deferred: 0,
+  });
+  assert.equal(gh.opened.length, 2);
+  assert.match(gh.opened[0].body, /## Replay/);
+  assert.match(gh.opened[0].body, /capture-1 \(reproduced\/premature_eof\)/);
+  assert.match(
+    gh.opened[1].body,
+    /kind=replay_reproduced route=responses release=a{40} capture=capture-1/,
+  );
+  assert(!JSON.stringify(gh.opened).includes("SECRET_PAYLOAD"));
+  const retry = await publishDailyGatewayIssues(
+    scan,
+    ACTIONS,
+    gh.request,
+    replay,
+  );
+  assert.deepEqual(retry, {
+    status: "published",
+    created: [],
+    updated: [880],
+    existing: 0,
+    deferred: 0,
+  });
+});

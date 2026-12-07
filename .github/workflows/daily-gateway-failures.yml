@@ -54,15 +54,98 @@ jobs:
             exit 1
           fi
 
-  publish:
+  replay:
     needs: collect
     if: >-
       github.repository == 'ubiquity-sentinel/sentinel' &&
       github.ref == 'refs/heads/development' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.collect.result == 'success'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    outputs:
+      replay_json: ${{ steps.replay.outputs.replay_json }}
+      selected: ${{ steps.replay.outputs.selected }}
+      reproduced: ${{ steps.replay.outputs.reproduced }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Resolve the production gateway source revision
+        id: source
+        env:
+          SCAN_FINDINGS_JSON: ${{ needs.collect.outputs.findings_json }}
+        run: |
+          set -euo pipefail
+          sha=$(printf '%s' "$SCAN_FINDINGS_JSON" | jq -r '.release_sha // empty' 2>/dev/null || true)
+          if [[ ! "$sha" =~ ^[a-f0-9]{40}$ ]]; then
+            sha=$(git ls-remote https://github.com/ubiquity/ai.ubq.fi.git refs/heads/development | cut -f1)
+          fi
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ubiquity/ai.ubq.fi
+          ref: ${{ steps.source.outputs.sha }}
+          path: gateway
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.7
+      - name: Install the portable replay build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build mold ccache pkg-config libboost-json-dev libboost-container-dev \
+            libssl-dev zlib1g-dev libicu-dev libbrotli-dev libzstd-dev libsqlite3-dev
+      - name: Link the native Boost archives expected by the portable profile
+        run: |
+          for library in boost_json boost_container; do
+            source=$(find /usr/lib -name "lib${library}.a" -print -quit)
+            test -n "$source"
+            if [[ ! -e "/usr/lib/lib${library}.a" ]]; then sudo ln -s "$source" "/usr/lib/lib${library}.a"; fi
+          done
+      - name: Build only the fixed replay consumer
+        env:
+          CC: gcc
+          CXX: g++
+        run: bash gateway/cpp/gateway/tools/sentinel-replay-build.sh "$RUNNER_TEMP/sentinel-replay"
+      - name: Restore judged capture ids
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .sentinel-gateway-replay
+          key: sentinel-gateway-replay-v1-${{ github.run_id }}
+          restore-keys: |
+            sentinel-gateway-replay-v1-
+      - name: Replay newest retained captures
+        id: replay
+        env:
+          SENTINEL_GATEWAY_AUTH_JSON: ${{ secrets.SENTINEL_GATEWAY_AUTH_JSON }}
+          SENTINEL_REPLAY_KEY_B64: ${{ secrets.SENTINEL_REPLAY_KEY_B64 }}
+          GATEWAY_REPLAY_CONSUMER: ${{ runner.temp }}/sentinel-replay
+          GATEWAY_REPLAY_STATE_DIR: .sentinel-gateway-replay
+        run: |
+          set -euo pipefail
+          timeout --kill-after=5s 600s deno run --cached-only --frozen --no-prompt \
+            --allow-env=SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64,GATEWAY_REPLAY_CONSUMER,GATEWAY_REPLAY_STATE_DIR,RUNNER_TEMP,GITHUB_OUTPUT,GITHUB_STEP_SUMMARY \
+            --allow-net=ai.ubq.fi:443 \
+            --allow-read="$GATEWAY_REPLAY_CONSUMER,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \
+            --allow-write="$GITHUB_OUTPUT,$GITHUB_STEP_SUMMARY,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \
+            --allow-run="$GATEWAY_REPLAY_CONSUMER" \
+            ops/gateway-replay-scan.ts
+
+  publish:
+    needs: [collect, replay]
+    if: >-
+      github.repository == 'ubiquity-sentinel/sentinel' &&
+      github.ref == 'refs/heads/development' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.collect.result == 'success' &&
-      needs.collect.outputs.qualifies == 'true' &&
-      needs.collect.outputs.findings_json != ''
+      needs.replay.result == 'success' &&
+      needs.collect.outputs.findings_json != '' &&
+      (needs.collect.outputs.qualifies == 'true' || needs.replay.outputs.selected != '0')
     runs-on: ubuntu-latest
     timeout-minutes: 4
     environment: sentinel-supervisor
@@ -87,10 +170,11 @@ jobs:
       - name: Reconcile qualifying gateway issues
         env:
           DAILY_GATEWAY_FINDINGS_JSON: ${{ needs.collect.outputs.findings_json }}
+          DAILY_GATEWAY_REPLAY_JSON: ${{ needs.replay.outputs.replay_json }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
         run: |
           set -euo pipefail
           timeout --kill-after=5s 120s deno run --cached-only --frozen --no-prompt \
-            --allow-env=DAILY_GATEWAY_FINDINGS_JSON,GH_TOKEN,GITHUB_REPOSITORY,GITHUB_RUN_ID \
+            --allow-env=DAILY_GATEWAY_FINDINGS_JSON,DAILY_GATEWAY_REPLAY_JSON,GH_TOKEN,GITHUB_REPOSITORY,GITHUB_RUN_ID \
             --allow-net=api.github.com:443 \
             ops/daily-gateway-issues.ts
