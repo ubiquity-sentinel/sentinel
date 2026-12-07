@@ -103,9 +103,11 @@ const FOLLOW_GUARD_RETRY: FollowRetryPolicy = {
  * runtime for a whole ~30 minute cycle (2026-11-13: run 43504030921 deferred on
  * one non-200 read, run 43520076144 on a listing still inconsistent after three
  * reads 1 s apart), while those follow steps took 49 s and 33 s against the
- * 100 s scan deadline. At most 30 s of pauses is added per pass: up to four
- * reads (1, 2, 4 s), five listings (1, 2, 4, 8 s) and a 429 Retry-After of at
- * most 10 s. The unchanged deadline, not the budget, still bounds the step.
+ * 100 s scan deadline. The 130 s default leaves room for the follow step's
+ * bounded post-CAS readback retry (2026-12-07). At most 30 s of pauses is
+ * added per pass: up to four reads (1, 2, 4 s), five listings (1, 2, 4, 8 s)
+ * and a 429 Retry-After of at most 10 s. The deadline, not the budget, still
+ * bounds the step.
  */
 export const FOLLOW_SCAN_RETRY: FollowRetryPolicy = {
   readAttempts: 4,
@@ -122,7 +124,7 @@ export class HostedRuntimeFollowApi {
   constructor(
     private readonly http: HttpTransportV1,
     private readonly token: string,
-    deadlineMs = 100_000,
+    deadlineMs = 130_000,
     private readonly maxPages = 10,
     private readonly pause: (ms: number) => Promise<void> = defaultPause,
     private readonly retry: FollowRetryPolicy = FOLLOW_GUARD_RETRY,
