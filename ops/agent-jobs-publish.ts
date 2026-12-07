@@ -15,7 +15,11 @@ import {
   agentJobReviewRoundVerdict,
   agentJobTask,
 } from "./agent-jobs-native-review.ts";
-import type { AgentJobsPlanV1, AgentJobV1 } from "./agent-jobs-plan.ts";
+import {
+  agentJobPlanTrust,
+  type AgentJobsPlanV1,
+  type AgentJobV1,
+} from "./agent-jobs-plan.ts";
 import {
   agentJobTreeChanged,
   importAgentJobBundle,
@@ -150,6 +154,8 @@ export function linkAgentMessage(
 function trustedJobs(input: AgentJobsPublishInput): AgentJobV1[] {
   if (
     input.plan.schema !== "sentinel.agent-jobs.plan/v1" ||
+    (input.plan.trustedOperator !== undefined &&
+      typeof input.plan.trustedOperator !== "boolean") ||
     !RUN_TAG.test(input.runTag)
   ) {
     refuse("trusted plan or run identity is malformed");
@@ -442,8 +448,9 @@ async function publishOne(
     {
       base: baseSha,
       ownRepository: isPublicControllerSlugV1(job.repository.toLowerCase()),
-      // The manual plan carries no independently verified issue provenance.
-      trust: () => Promise.resolve("unavailable"),
+      // A manual plan records that its workflow_dispatch sender was verified
+      // as a User with write access; a push inbox plan carries no such check.
+      trust: () => Promise.resolve(agentJobPlanTrust(input.plan)),
     },
     head,
   );
