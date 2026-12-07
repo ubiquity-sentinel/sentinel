@@ -91,7 +91,6 @@ const SHIPPED_TARGETS = [
   "ubiquity/prospector",
   "ubiquity/prospector-chrome-extension",
   "ubiquity/ubiquity-dollar",
-  "ubiquity/ubiquibar",
   "ubiquity/stake.ubq.fi",
   "ubiquity/prospector-monorepo",
   "ubiquity/uusd.ubq.fi",
@@ -107,10 +106,8 @@ const SHIPPED_TARGETS = [
   "ubiquity/demo.ubq.fi",
   "ubiquity/checkout.ubq.fi",
   "ubiquity/uad-contracts",
-  "ubiquity/supabase-payments-audit",
   "ubiquity/permit3",
   "ubiquity/permit2-allowance.ubq.fi",
-  "ubiquity/partner.ubq.fi",
   "ubiquity/notifications.ubq.fi",
   "ubiquity/github-labels-processor",
   // The renamed Passport (2026-11-22, owner): private, so only the private
