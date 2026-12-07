@@ -937,7 +937,7 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
         "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
           " && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
         "steps[Publish unresolved gateway incidents].if":
-          "${{ github.repository == 'ubiquity-sentinel/sentinel' && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
+          "${{ github.repository == 'ubiquity-sentinel/sentinel' }}",
         "steps[Run selected Sentinel runtime].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
           PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
       },

@@ -1030,7 +1030,7 @@ jobs:
           # directly; a hint can only remove listed names, never add.
           known-unavailable: ${{ needs.maintenance.outputs.unavailableRepositories }}
       - name: Publish unresolved gateway incidents
-        if: ${{ github.repository == 'ubiquity-sentinel/sentinel' && needs.prepare.outputs.executionPurpose == 'ordinary' }}
+        if: ${{ github.repository == 'ubiquity-sentinel/sentinel' }}
         working-directory: launcher
         timeout-minutes: 5
         continue-on-error: true

@@ -50,7 +50,7 @@ for the owner across clean scans.
 ## Automatic incident intake
 
 The five-minute public supervisor runs **Publish unresolved gateway incidents**
-before the repair runtime on ordinary cycles. The Sentinel App opens one issue
+before the repair runtime on every repair cycle. The Sentinel App opens one issue
 per unresolved fingerprint in `ubiquity/ai.ubq.fi`, matching its own open issues
 by their first-line fingerprint marker. It omits the `sentinel:skip` label and
 skip marker so these issues enter normal repair intake.
