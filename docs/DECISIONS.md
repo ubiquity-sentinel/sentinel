@@ -1,8 +1,8 @@
 # Sentinel decisions
 
-## Automatic gateway failure triage (2026-12-06)
+## Gateway triage (2026-12-06)
 
-Owner directive: every observed gateway failure gets a disposition. Record: [runbook](daily-gateway-failures.md#decision-record-2026-12-06).
+[Record](daily-gateway-failures.md#decision-record-2026-12-06).
 
 ## Opt-in gate for private target CI (2026-11-30)
 
@@ -7305,8 +7305,7 @@ Rollback: revert the commit; the three names leave both files.
     (`SENTINEL_MODEL_BASE_URL` set, or `SENTINEL_MODEL_FALLBACK=deepseek`)
     use it; absent, it is an empty step variable that is never forwarded or
     required (its `--allow-env` grant just reads an empty value).
-  - `SENTINEL_GATEWAY_AUTH_JSON`, `SENTINEL_REPLAY_KEY_B64`: not needed;
-    only the manual `observe.yml` reads them.
+  - `SENTINEL_GATEWAY_AUTH_JSON`, `SENTINEL_REPLAY_KEY_B64`: daily workflow.
   - Neither required value can be committed: the repository is public, and
     the App key signs write tokens for every installation of the App while
     the gateway token spends paid model capacity.
@@ -7394,3 +7393,7 @@ Private jobs use the installed, healthy protected launcher. Trusted planning sta
 Private on-demand admission uses the private dispatcher's estimate of month-to-date Actions minutes. Compare the available portion of 2,000 included minutes with the runner-weighted deadlines of the planned cells. The deadline includes queue time and applies across implementation, review and correction. Jobs sharing a runner overlap. The estimate is a point-in-time check and reserves no future minutes. A billing administrator who enables paid overage at GitHub can set the repository variable `SENTINEL_PRIVATE_PAID_ACTIONS_OVERAGE` to `on`. Unset means the included-minutes check applies. Private jobs default to `linux-arm64` (`ubuntu-24.04-arm`). [Private dispatcher](../.github/workflows/private-daily.yml)
 
 To roll this back, disable the private on-demand workflows, revert the feature through public development and repeat the ordinary CI, launcher fast-forward, private sync, private CI and bootstrap sequence. The installation controller retains its exact-prior rollback for a failed bootstrap.
+
+## Replay (2026-12-07)
+
+[Owner exception](daily-gateway-failures.md#captured-payload-replay).
