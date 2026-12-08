@@ -2,7 +2,10 @@ import { INACTIVE_CI_MINUTES } from "../../src/budget/ci-minutes.ts";
 import assert from "node:assert/strict";
 import type { WorkItemId } from "../../src/contracts/brands.ts";
 import type { ReviewReceiptV1 } from "../../src/contracts/review-receipt.ts";
-import { reviewTaskStatementDigest } from "../../src/contracts/review-receipt.ts";
+import {
+  parseReviewReceiptV1,
+  reviewTaskStatementDigest,
+} from "../../src/contracts/review-receipt.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import {
   candidateBranch,
@@ -11,6 +14,8 @@ import {
 import { RETIRED_MERGED_MESSAGE } from "../../src/repair/selection.ts";
 import { buildHostedReleaseRequest } from "../../ops/hosted-autonomy.ts";
 import { runHostedClosurePass } from "../../ops/hosted-autonomy-closure-pass.ts";
+import { resolveHostedDelivery } from "../../ops/hosted-autonomy-delivery-proof.ts";
+import { hostedDeliveryKey } from "../../ops/hosted-autonomy-policy.ts";
 import {
   createHostedAutonomyScopes,
   type HostedAutonomyPassContextV1,
@@ -393,6 +398,178 @@ Deno.test("hosted closure: a self delivery awaiting its release costs no read un
           assert.deepEqual(rig.closed, []);
           assert.deepEqual(context.actions, []);
         }
+      } finally {
+        await Deno.remove(rig.tmp, { recursive: true });
+      }
+    });
+  }
+});
+
+async function rememberDelivery(context: HostedAutonomyPassContextV1) {
+  const current = context.snapshot.work[0];
+  const scope = await context.scopeFor(current.repository);
+  const proof = await resolveHostedDelivery(
+    context,
+    current,
+    scope,
+    await context.readPull(scope, current.target.pr!),
+    "delivery",
+  );
+  assert.ok(
+    proof,
+    "the real delivery resolver must authorize the merge first",
+  );
+  context.foreignMerged.set(
+    hostedDeliveryKey(current.repository, current.target.pr!, HEAD, BASE),
+    proof,
+  );
+  return proof;
+}
+
+Deno.test("hosted closure throughput: reuse a pass-local proof while retaining the final PR check", async () => {
+  const record = passportRecord();
+  const { rig, github, reads, pulls, checks, context } = await closureRig(
+    [record],
+    [passportReceipt()],
+  );
+  try {
+    // The hosted surface has a lightweight retirement status read; it is not
+    // the full PR/merge-tree read whose repeated latency this test measures.
+    github.readPullStatus = (number) =>
+      Promise.resolve({ number, state: "closed", merged: true });
+    await rememberDelivery(context);
+    pulls.length = 0;
+    reads.clear();
+    const result = await runHostedClosurePass(context);
+    assert.equal(result?.reason, "closed_issues");
+    assert.deepEqual(
+      pulls,
+      [FOREIGN_PR],
+      "only the immediately-preceding closure PR check may repeat the delivery read",
+    );
+    assert.ok(
+      (reads.get(120) ?? 0) >= 3,
+      "fresh task reads still gate closure",
+    );
+    assert.deepEqual(checks, [HEAD], "current-head CI still gates closure");
+    assert.deepEqual(rig.closed, [120]);
+    assert.equal(rig.writes, 1);
+    assert.equal(rig.merges, 0);
+  } finally {
+    await Deno.remove(rig.tmp, { recursive: true });
+  }
+});
+
+Deno.test("hosted closure throughput: copied or stale-receipt proofs require fresh PR evidence", async (t) => {
+  for (const mode of ["copied", "stale_receipt"]) {
+    await t.step(mode, async () => {
+      const { rig, github, pulls, context } = await closureRig(
+        [passportRecord()],
+        [passportReceipt()],
+      );
+      try {
+        github.readPullStatus = (number) =>
+          Promise.resolve({ number, state: "closed", merged: true });
+        const authoritative = context.snapshot;
+        if (mode === "stale_receipt") {
+          context.snapshot = {
+            ...authoritative,
+            reviews: authoritative.reviews.map((row) => ({
+              ...row,
+              observedAt: row.observedAt + 1,
+            })),
+          };
+        }
+        const proof = await rememberDelivery(context);
+        context.snapshot = authoritative;
+        if (mode === "copied") {
+          const key = hostedDeliveryKey(PASSPORT, FOREIGN_PR, HEAD, BASE);
+          context.foreignMerged.set(key, { ...proof });
+        }
+        pulls.length = 0;
+        const result = await runHostedClosurePass(context);
+        assert.equal(result?.reason, "closed_issues");
+        assert.deepEqual(
+          pulls,
+          [FOREIGN_PR, FOREIGN_PR],
+          "an invalid cached proof needs fresh discovery and final closure reads",
+        );
+        assert.deepEqual(rig.closed, [120]);
+        assert.equal(rig.writes, 1);
+      } finally {
+        await Deno.remove(rig.tmp, { recursive: true });
+      }
+    });
+  }
+});
+
+Deno.test("hosted closure throughput: a cached proof never bypasses fresh closure gates", async (t) => {
+  const body = `${FOREIGN_TASK.body} (changed after merge verification)`;
+  const drifted = {
+    ...FOREIGN_TASK,
+    body,
+    digest: await reviewTaskStatementDigest({
+      issueNumber: FOREIGN_TASK.issueNumber,
+      title: FOREIGN_TASK.title,
+      body,
+    }),
+  };
+  for (
+    const gate of [
+      "changed_task",
+      "unavailable_task",
+      "final_task_drift",
+      "P0",
+      "red_ci",
+      "unavailable_pr",
+      "unmerged_pr",
+    ]
+  ) {
+    await t.step(gate, async () => {
+      const { rig, github, context } = await closureRig(
+        [passportRecord()],
+        [passportReceipt()],
+      );
+      try {
+        github.readPullStatus = (number) =>
+          Promise.resolve({ number, state: "closed", merged: true });
+        await rememberDelivery(context);
+        if (gate === "changed_task" || gate === "unavailable_task") {
+          github.readIssueTask = () =>
+            Promise.resolve(gate === "changed_task" ? drifted : null);
+        } else if (gate === "final_task_drift") {
+          let reads = 0;
+          github.readIssueTask = () =>
+            Promise.resolve(++reads < 3 ? FOREIGN_TASK : drifted);
+        } else if (gate === "P0") {
+          context.snapshot = {
+            ...context.snapshot,
+            reviews: context.snapshot.reviews.map((row) =>
+              parseReviewReceiptV1({
+                ...row,
+                findings: [finding("P0")],
+                unresolvedSeverities: ["P0"],
+              })
+            ),
+          };
+        } else if (gate === "red_ci") {
+          github.hasAllChecksGreen = () => Promise.resolve(false);
+        } else {
+          github.readPull = () =>
+            Promise.resolve(
+              gate === "unavailable_pr" ? null : foreignPullFacts({
+                merged: false,
+                mergeCommitSha: null,
+              }),
+            );
+        }
+        await runHostedClosurePass(context);
+        assert.deepEqual(rig.closed, [], "no issue closure on a refused gate");
+        assert.equal(rig.writes, 0, "no trusted state or accounting write");
+        assert.equal(rig.merges, 0);
+        const after = await rig.state.readRepair();
+        assert.ok(after.ok && after.value.status === "found");
+        assert.equal(after.value.head, context.initialHead);
       } finally {
         await Deno.remove(rig.tmp, { recursive: true });
       }
