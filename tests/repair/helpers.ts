@@ -463,6 +463,7 @@ export class FakeGithub implements GitHubPort {
     // pending/failed/empty checks override via options.checks.
     const green: GitHubCheckV1 = {
       name: "ci",
+      app: "github-actions",
       status: "completed",
       conclusion: "success",
       head: _head,

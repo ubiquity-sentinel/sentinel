@@ -121,18 +121,28 @@ export function decideCiGate(
  * CI-executable path is judged with `requireSuccess` against the expectation
  * read from the base branch's merged pull requests (unreadable: wait). A
  * head shown unchanged, or not shown at all, gets exactly `decideCiGate`'s
- * verdict; the merge executors hold the unknown case fail closed.
+ * verdict; the merge executors hold the unknown case fail closed. Owner-landing
+ * heads additionally need a native Actions success on their exact head even
+ * when they change no CI-executable path; skipped jobs cannot qualify them.
  */
 export async function decideHeadCiGate(
   deps:
     & Pick<RepairCycleDepsV1, "github">
     & Partial<Pick<RepairCycleDepsV1, "configs">>,
-  record: Pick<WorkRecordV1, "target" | "repository">,
+  record: Pick<WorkRecordV1, "target" | "repository" | "ownerLanding">,
   checks: GitHubCheckV1[],
   repository?: Pick<RepositoryIdentityV1, "owner" | "name">,
 ): Promise<"proceed" | "wait" | { blocked: string }> {
+  if (record.ownerLanding !== undefined) {
+    checks = checks.filter((check) => check.head === record.target.head);
+  }
   const decision = decideCiGate(checks, repository);
   if (decision !== "proceed") return decision;
+  if (
+    record.ownerLanding !== undefined &&
+    actionsSuccessNames(selectMergeGateChecksV1(repository, checks).checks)
+        .length === 0
+  ) return "wait";
   if (await headCiChange(deps, record) !== "ci") return decision;
   return decideCiGate(checks, repository, {
     requireSuccess: true,
