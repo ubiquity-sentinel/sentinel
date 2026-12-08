@@ -123,6 +123,11 @@ export function selectReplayCaptures<T extends ReplayCandidate>(
   return { selected, skippedJudged };
 }
 
+export function shouldCacheReplayVerdict(verdict: ReplayVerdict): boolean {
+  return verdict === "not_reproduced" || verdict === "unsupported" ||
+    verdict === "expired";
+}
+
 class ReplayFailure extends Error {}
 
 function insist(condition: unknown, message: string): asserts condition {
@@ -641,11 +646,7 @@ async function main(): Promise<void> {
         release_sha: observed.releaseSha,
         route: observed.route,
       });
-      if (
-        observed.verdict === "reproduced" ||
-        observed.verdict === "not_reproduced" ||
-        observed.verdict === "unsupported" || observed.verdict === "expired"
-      ) {
+      if (shouldCacheReplayVerdict(observed.verdict)) {
         state.verdicts[capture.manifest.captureId] = {
           verdict: observed.verdict,
           class: observed.class,

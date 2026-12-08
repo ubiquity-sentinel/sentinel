@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { selectReplayCaptures } from "../../ops/gateway-replay-scan.ts";
+import {
+  selectReplayCaptures,
+  shouldCacheReplayVerdict,
+} from "../../ops/gateway-replay-scan.ts";
 
 function capture(
   captureId: string,
@@ -38,4 +41,12 @@ Deno.test("replay selection applies its count bound after group deduplication", 
     "one",
   ]);
   assert.equal(selected.skippedJudged, 0);
+});
+
+Deno.test("reproduced and transient verdicts remain reportable after a failed publish", () => {
+  assert.equal(shouldCacheReplayVerdict("reproduced"), false);
+  assert.equal(shouldCacheReplayVerdict("unavailable"), false);
+  assert.equal(shouldCacheReplayVerdict("not_reproduced"), true);
+  assert.equal(shouldCacheReplayVerdict("unsupported"), true);
+  assert.equal(shouldCacheReplayVerdict("expired"), true);
 });
