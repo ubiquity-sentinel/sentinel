@@ -24,6 +24,8 @@ export type ReplayVerdict =
   | "expired"
   | "unsupported";
 
+export type ReplayKeyStatus = "ready" | "missing" | "invalid";
+
 export interface ReplayResultV1 {
   capture_id: string;
   verdict: ReplayVerdict;
@@ -35,6 +37,7 @@ export interface ReplayResultV1 {
 export interface ReplayReportV1 {
   version: 1;
   window: { start_ms: number; end_ms: number };
+  key_status: ReplayKeyStatus;
   scanned: number;
   selected: number;
   skipped_judged: number;
@@ -78,6 +81,11 @@ function verdict(value: unknown): ReplayVerdict {
   return value;
 }
 
+function keyStatus(value: unknown): ReplayKeyStatus {
+  insist(value === "ready" || value === "missing" || value === "invalid");
+  return value;
+}
+
 export function parseReplayReport(input: unknown): ReplayReportV1 {
   const value = record(input);
   insist(value.version === 1);
@@ -85,6 +93,7 @@ export function parseReplayReport(input: unknown): ReplayReportV1 {
   const start = safeInteger(window.start_ms, Number.MAX_SAFE_INTEGER);
   const end = safeInteger(window.end_ms, Number.MAX_SAFE_INTEGER);
   insist(end >= start);
+  const replayKey = keyStatus(value.key_status);
   const countsInput = record(value.counts);
   const counts: Record<ReplayVerdict, number> = {
     reproduced: safeInteger(countsInput.reproduced, MAX_RESULTS),
@@ -129,6 +138,7 @@ export function parseReplayReport(input: unknown): ReplayReportV1 {
   return {
     version: 1,
     window: { start_ms: start, end_ms: end },
+    key_status: replayKey,
     scanned,
     selected,
     skipped_judged: skipped,
@@ -148,6 +158,7 @@ export function replaySectionLines(report: ReplayReportV1): string[] {
     `Window: ${new Date(report.window.start_ms).toISOString()} to ${
       new Date(report.window.end_ms).toISOString()
     }`,
+    `Replay key: ${report.key_status}`,
     `Captures scanned: ${report.scanned}; selected: ${report.selected}; skipped already judged: ${report.skipped_judged}`,
     `reproduced: ${report.counts.reproduced}; not_reproduced: ${report.counts.not_reproduced}; unavailable: ${report.counts.unavailable}; expired: ${report.counts.expired}; unsupported: ${report.counts.unsupported}`,
     `Capture ids: ${ids.length === 0 ? "none" : ids}`,
