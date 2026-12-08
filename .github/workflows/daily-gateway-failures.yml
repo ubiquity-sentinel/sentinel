@@ -138,12 +138,12 @@ jobs:
           SENTINEL_GATEWAY_AUTH_JSON: ${{ secrets.SENTINEL_GATEWAY_AUTH_JSON }}
           SENTINEL_REPLAY_KEY_B64: ${{ secrets.SENTINEL_REPLAY_KEY_B64 }}
           GATEWAY_REPLAY_CONSUMER: ${{ runner.temp }}/sentinel-replay
-          GATEWAY_REPLAY_CONSUMER_UNAVAILABLE: ${{ steps.source.outputs.available == 'true' && '' || 'consumer_source_unavailable' }}
+          GATEWAY_REPLAY_CONSUMER_UNAVAILABLE: ${{ steps.source.outputs.available == 'true' && 'none' || 'consumer_source_unavailable' }}
           GATEWAY_REPLAY_STATE_DIR: .sentinel-gateway-replay
         run: |
           set -euo pipefail
           timeout --kill-after=5s 600s deno run --cached-only --frozen --no-prompt \
-            --allow-env=SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64,GATEWAY_REPLAY_CONSUMER,GATEWAY_REPLAY_CONSUMER_UNAVAILABLE,GATEWAY_REPLAY_STATE_DIR,RUNNER_TEMP,GITHUB_OUTPUT,GITHUB_STEP_SUMMARY \
+            --allow-env=SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64,GATEWAY_REPLAY_CONSUMER,GATEWAY_REPLAY_CONSUMER_UNAVAILABLE,GATEWAY_REPLAY_STATE_DIR,GATEWAY_REPLAY_BASE_URL,GATEWAY_REPLAY_LIMIT,GATEWAY_REPLAY_NOW_MS,RUNNER_TEMP,GITHUB_OUTPUT,GITHUB_STEP_SUMMARY \
             --allow-net=ai.ubq.fi:443 \
             --allow-read="$GATEWAY_REPLAY_CONSUMER,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \
             --allow-write="$GITHUB_OUTPUT,$GITHUB_STEP_SUMMARY,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \

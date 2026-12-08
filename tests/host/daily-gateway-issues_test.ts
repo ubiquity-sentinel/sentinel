@@ -549,6 +549,7 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
   const replay = {
     version: 1,
     window: { start_ms: START, end_ms: START + WINDOW_MS },
+    key_status: "ready",
     scanned: 4,
     selected: 1,
     skipped_judged: 0,
@@ -582,6 +583,7 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
   });
   assert.equal(gh.opened.length, 2);
   assert.match(gh.opened[0].body, /## Replay/);
+  assert.match(gh.opened[0].body, /Replay key: ready/);
   assert.match(gh.opened[0].body, /capture-1 \(reproduced\/premature_eof\)/);
   assert.match(
     gh.opened[1].body,

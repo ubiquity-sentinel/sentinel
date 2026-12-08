@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  replayKeyState,
   selectReplayCaptures,
   shouldCacheReplayVerdict,
 } from "../../ops/gateway-replay-scan.ts";
@@ -49,4 +50,15 @@ Deno.test("reproduced and transient verdicts remain reportable after a failed pu
   assert.equal(shouldCacheReplayVerdict("not_reproduced"), true);
   assert.equal(shouldCacheReplayVerdict("unsupported"), true);
   assert.equal(shouldCacheReplayVerdict("expired"), true);
+});
+
+Deno.test("replay key shape is reported without failing the scan", () => {
+  assert.deepEqual(replayKeyState(""), { bytes: null, status: "missing" });
+  assert.deepEqual(replayKeyState("not-a-32-byte-key"), {
+    bytes: null,
+    status: "invalid",
+  });
+  const ready = replayKeyState(btoa("k".repeat(32)));
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.bytes?.length, 32);
 });

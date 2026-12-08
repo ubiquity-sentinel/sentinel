@@ -20,7 +20,10 @@ import {
 } from "../src/adapters/gateway/store.ts";
 import { sha256Hex } from "../src/adapters/gateway/decrypt-crypto.ts";
 import { decryptRetainedGatewayCapture } from "../src/adapters/gateway/decrypt.ts";
-import { parseObserveReplayKey } from "../src/observe-main.ts";
+import {
+  ObserveConfigurationError,
+  parseObserveReplayKey,
+} from "../src/observe-main.ts";
 import {
   concatReplayChunks,
   type GatewayReplayCaptureV1,
@@ -62,6 +65,8 @@ export type ReplayVerdict =
   | "expired"
   | "unsupported";
 
+export type ReplayKeyStatus = "ready" | "missing" | "invalid";
+
 export interface ReplayResultV1 {
   capture_id: string;
   verdict: ReplayVerdict;
@@ -73,6 +78,7 @@ export interface ReplayResultV1 {
 export interface ReplayReportV1 {
   version: 1;
   window: { start_ms: number; end_ms: number };
+  key_status: ReplayKeyStatus;
   scanned: number;
   selected: number;
   skipped_judged: number;
@@ -128,7 +134,39 @@ export function shouldCacheReplayVerdict(verdict: ReplayVerdict): boolean {
     verdict === "expired";
 }
 
+export function replayKeyState(
+  raw: string,
+): { bytes: Uint8Array<ArrayBuffer> | null; status: ReplayKeyStatus } {
+  try {
+    return { bytes: parseObserveReplayKey(raw), status: "ready" };
+  } catch (error) {
+    if (!(error instanceof ObserveConfigurationError)) throw error;
+    return {
+      bytes: null,
+      status: error.code === "observe_replay_key_missing"
+        ? "missing"
+        : "invalid",
+    };
+  }
+}
+
 class ReplayFailure extends Error {}
+
+function isPermissionFailure(error: unknown): boolean {
+  return error instanceof Deno.errors.NotCapable ||
+    error instanceof Deno.errors.PermissionDenied;
+}
+
+function env(name: string): string | undefined {
+  try {
+    return Deno.env.get(name);
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_env");
+    }
+    throw error;
+  }
+}
 
 function insist(condition: unknown, message: string): asserts condition {
   if (!condition) throw new ReplayFailure(message);
@@ -216,8 +254,19 @@ function statePath(stateDir: string): string {
 }
 
 async function readState(stateDir: string): Promise<StoredStateV1> {
+  let raw: string;
   try {
-    const raw = await Deno.readTextFile(statePath(stateDir));
+    raw = await Deno.readTextFile(statePath(stateDir));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      return { version: STATE_VERSION, verdicts: {} };
+    }
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_read");
+    }
+    throw new ReplayFailure("state_dir_read");
+  }
+  try {
     const parsed = record(JSON.parse(raw));
     insist(parsed.version === STATE_VERSION, "state_version");
     const verdicts: StoredStateV1["verdicts"] = {};
@@ -238,13 +287,10 @@ async function readState(stateDir: string): Promise<StoredStateV1> {
     }
     return { version: STATE_VERSION, verdicts };
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) {
+    if (error instanceof ReplayFailure || error instanceof SyntaxError) {
       return { version: STATE_VERSION, verdicts: {} };
     }
-    if (error instanceof ReplayFailure) {
-      return { version: STATE_VERSION, verdicts: {} };
-    }
-    return { version: STATE_VERSION, verdicts: {} };
+    throw error;
   }
 }
 
@@ -252,11 +298,18 @@ async function writeState(
   stateDir: string,
   state: StoredStateV1,
 ): Promise<void> {
-  await Deno.mkdir(stateDir, { recursive: true });
-  const target = statePath(stateDir);
-  const temporary = target + ".tmp";
-  await Deno.writeTextFile(temporary, JSON.stringify(state), { mode: 0o600 });
-  await Deno.rename(temporary, target);
+  try {
+    await Deno.mkdir(stateDir, { recursive: true });
+    const target = statePath(stateDir);
+    const temporary = target + ".tmp";
+    await Deno.writeTextFile(temporary, JSON.stringify(state), { mode: 0o600 });
+    await Deno.rename(temporary, target);
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_write");
+    }
+    throw new ReplayFailure("state_dir_write");
+  }
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -304,16 +357,41 @@ async function enumerateCaptures(
       limit: String(PAGE_LIMIT),
     });
     if (cursor !== null) query.set("cursor", cursor);
-    const response = await fetch(
-      baseUrl + "/admin/sentinel/replay-captures?" + query,
-      {
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(PER_REQUEST_TIMEOUT_MS),
-      },
-    );
-    insist(response.status === 200, "gateway_enumeration_status");
-    const page = parseGatewayReplayPageV1(await readJson(response));
+    let response: Response;
+    try {
+      response = await fetch(
+        baseUrl + "/admin/sentinel/replay-captures?" + query,
+        {
+          headers,
+          redirect: "error",
+          signal: AbortSignal.timeout(PER_REQUEST_TIMEOUT_MS),
+        },
+      );
+    } catch (error) {
+      if (isPermissionFailure(error)) {
+        throw new ReplayFailure("permission_denied_net");
+      }
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        throw new ReplayFailure("export_timeout");
+      }
+      throw new ReplayFailure("export_network");
+    }
+    if (response.status !== 200) {
+      throw new ReplayFailure(`export_http_${response.status}`);
+    }
+    let body: unknown;
+    try {
+      body = await readJson(response);
+    } catch (error) {
+      if (error instanceof ReplayFailure) throw error;
+      throw new ReplayFailure("export_body");
+    }
+    let page: ReturnType<typeof parseGatewayReplayPageV1>;
+    try {
+      page = parseGatewayReplayPageV1(body);
+    } catch {
+      throw new ReplayFailure("export_payload_invalid");
+    }
     for (const capture of page.captures) {
       totalBytes += capture.manifest.ciphertextBytes;
       insist(
@@ -342,6 +420,17 @@ async function removeTree(path: string): Promise<void> {
   }
 }
 
+async function writePrivate(path: string, text: string): Promise<void> {
+  try {
+    await Deno.writeTextFile(path, text, { mode: 0o600 });
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_write");
+    }
+    throw new ReplayFailure("fixture_write");
+  }
+}
+
 async function runConsumer(
   consumer: string,
   fixture: string,
@@ -360,7 +449,17 @@ async function runConsumer(
     clearEnv: true,
     env: { PATH: "/usr/bin:/bin", TMPDIR: fixture, HOME: fixture },
   });
-  const child = command.spawn();
+  let child: Deno.ChildProcess;
+  try {
+    child = command.spawn();
+  } catch (error) {
+    return {
+      verdict: "unavailable",
+      class: isPermissionFailure(error)
+        ? "consumer_spawn_denied"
+        : "consumer_spawn",
+    };
+  }
   const timeout = setTimeout(() => {
     try {
       child.kill("SIGKILL");
@@ -393,7 +492,10 @@ async function runConsumer(
       "consumer_verdict",
     );
     return { verdict, class: classification };
-  } catch {
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      return { verdict: "unavailable", class: "consumer_spawn_denied" };
+    }
     return { verdict: "unavailable", class: "consumer_unavailable" };
   } finally {
     clearTimeout(timeout);
@@ -403,7 +505,7 @@ async function runConsumer(
 async function replayCapture(
   consumer: string | null,
   tempRoot: string,
-  keyBytes: Uint8Array<ArrayBuffer>,
+  keyBytes: Uint8Array<ArrayBuffer> | null,
   capture: CaptureRecord,
   nowMs: number,
 ): Promise<
@@ -415,6 +517,14 @@ async function replayCapture(
   if (manifest.expiresAt <= nowMs) {
     return { verdict: "expired", class: "source_expired", releaseSha, route };
   }
+  if (keyBytes === null) {
+    return {
+      verdict: "unavailable",
+      class: "decrypt_failed",
+      releaseSha,
+      route,
+    };
+  }
   if (consumer === null) {
     return {
       verdict: "unavailable",
@@ -424,7 +534,14 @@ async function replayCapture(
     };
   }
   const fixture = fixtureRoot(tempRoot, manifest.captureId);
-  await Deno.mkdir(fixture, { recursive: true, mode: 0o700 });
+  try {
+    await Deno.mkdir(fixture, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_write");
+    }
+    throw new ReplayFailure("runner_temp_write");
+  }
   const storeRoot = fixture + "/artifact";
   const limits: ArtifactStoreLimitsV1 = {
     totalMaxBytes: 128 * 1024 * 1024,
@@ -545,21 +662,12 @@ async function replayCapture(
       provider_route: value.observation.providerRoute,
       stream: value.clientObservation.stream,
     };
-    await Deno.writeTextFile(
-      fixture + "/request.json",
-      JSON.stringify(request),
-      { mode: 0o600 },
-    );
-    await Deno.writeTextFile(
+    await writePrivate(fixture + "/request.json", JSON.stringify(request));
+    await writePrivate(
       fixture + "/upstream.json",
       JSON.stringify(value.upstream),
-      { mode: 0o600 },
     );
-    await Deno.writeTextFile(
-      fixture + "/expected.json",
-      JSON.stringify(expected),
-      { mode: 0o600 },
-    );
+    await writePrivate(fixture + "/expected.json", JSON.stringify(expected));
     const observed = await runConsumer(consumer, fixture);
     return {
       verdict: observed.verdict,
@@ -574,38 +682,51 @@ async function replayCapture(
 
 async function main(): Promise<void> {
   const auth = parseAuthHeaders(
-    Deno.env.get("SENTINEL_GATEWAY_AUTH_JSON") ?? "",
+    env("SENTINEL_GATEWAY_AUTH_JSON") ?? "",
   );
-  const keyRaw = Deno.env.get("SENTINEL_REPLAY_KEY_B64") ?? "";
-  const keyBytes = parseObserveReplayKey(keyRaw);
-  const consumerUnavailable = Deno.env.get(
+  const key = replayKeyState(env("SENTINEL_REPLAY_KEY_B64") ?? "");
+  const consumerUnavailable = env(
     "GATEWAY_REPLAY_CONSUMER_UNAVAILABLE",
   ) === CONSUMER_UNAVAILABLE;
   const consumer = consumerUnavailable
     ? null
-    : Deno.env.get("GATEWAY_REPLAY_CONSUMER") ?? "";
+    : env("GATEWAY_REPLAY_CONSUMER") ?? "";
   if (consumer !== null) {
     insist(consumer.length > 0 && consumer.length <= 4096, "consumer_missing");
     try {
       const info = await Deno.stat(consumer);
       insist(info.isFile, "consumer_missing");
-    } catch {
+    } catch (error) {
+      if (isPermissionFailure(error)) {
+        throw new ReplayFailure("permission_denied_read");
+      }
       throw new ReplayFailure("consumer_missing");
     }
   }
-  const consumerDigest = consumer === null
-    ? await sha256Hex(new TextEncoder().encode(CONSUMER_UNAVAILABLE))
-    : await sha256Hex(await Deno.readFile(consumer));
-  const baseUrl = parseBaseUrl(Deno.env.get("GATEWAY_REPLAY_BASE_URL"));
-  const limit = parseLimit(Deno.env.get("GATEWAY_REPLAY_LIMIT"));
-  const stateDir = Deno.env.get("GATEWAY_REPLAY_STATE_DIR") ??
-    ".sentinel-gateway-replay";
-  const nowMs = Deno.env.get("GATEWAY_REPLAY_NOW_MS") === undefined
-    ? Date.now()
-    : integer(
-      Number(Deno.env.get("GATEWAY_REPLAY_NOW_MS")),
-      Number.MAX_SAFE_INTEGER,
+  let consumerDigest: string;
+  if (consumer === null) {
+    consumerDigest = await sha256Hex(
+      new TextEncoder().encode(CONSUMER_UNAVAILABLE),
     );
+  } else {
+    try {
+      consumerDigest = await sha256Hex(await Deno.readFile(consumer));
+    } catch (error) {
+      if (isPermissionFailure(error)) {
+        throw new ReplayFailure("permission_denied_read");
+      }
+      throw new ReplayFailure("consumer_read");
+    }
+  }
+  const baseUrl = parseBaseUrl(env("GATEWAY_REPLAY_BASE_URL"));
+  const limit = parseLimit(env("GATEWAY_REPLAY_LIMIT"));
+  const stateDir = env("GATEWAY_REPLAY_STATE_DIR") ??
+    ".sentinel-gateway-replay";
+  const nowRaw = env("GATEWAY_REPLAY_NOW_MS");
+  const nowMs = nowRaw === undefined ? Date.now() : integer(
+    Number(nowRaw),
+    Number.MAX_SAFE_INTEGER,
+  );
   const window = { start_ms: nowMs - WINDOW_MS, end_ms: nowMs };
   const state = await readState(stateDir);
   const { captures, pages } = await enumerateCaptures(baseUrl, auth, window);
@@ -617,10 +738,17 @@ async function main(): Promise<void> {
     new Set(Object.keys(state.verdicts)),
     limit,
   );
-  const tempRoot = (Deno.env.get("RUNNER_TEMP") ?? "/tmp") +
+  const tempRoot = (env("RUNNER_TEMP") ?? "/tmp") +
     "/sentinel-gateway-replay-" +
     String(nowMs) + "-" + String(Deno.pid);
-  await Deno.mkdir(tempRoot, { recursive: true, mode: 0o700 });
+  try {
+    await Deno.mkdir(tempRoot, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_write");
+    }
+    throw new ReplayFailure("runner_temp_write");
+  }
   const counts: Record<ReplayVerdict, number> = {
     reproduced: 0,
     not_reproduced: 0,
@@ -634,7 +762,7 @@ async function main(): Promise<void> {
       const observed = await replayCapture(
         consumer,
         tempRoot,
-        keyBytes,
+        key.bytes,
         capture,
         nowMs,
       );
@@ -661,6 +789,7 @@ async function main(): Promise<void> {
   const report: ReplayReportV1 = {
     version: 1,
     window,
+    key_status: key.status,
     scanned: captures.length,
     selected: selected.length,
     skipped_judged: skippedJudged,
@@ -676,6 +805,7 @@ async function main(): Promise<void> {
     `Window: ${new Date(window.start_ms).toISOString()} to ${
       new Date(window.end_ms).toISOString()
     }`,
+    `Replay key: ${key.status}`,
     `Captures scanned: ${captures.length} in ${pages} pages; selected ${selected.length}; skipped judged ${skippedJudged}`,
     `reproduced: ${counts.reproduced}; not_reproduced: ${counts.not_reproduced}; unavailable: ${counts.unavailable}; expired: ${counts.expired}; unsupported: ${counts.unsupported}`,
     "",
@@ -687,17 +817,24 @@ async function main(): Promise<void> {
       ).join(", ")),
     "",
   ].join("\n");
-  const outputPath = Deno.env.get("GITHUB_OUTPUT");
-  const summaryPath = Deno.env.get("GITHUB_STEP_SUMMARY");
-  if (outputPath) {
-    await Deno.writeTextFile(
-      outputPath,
-      `replay_json=${json}\nreproduced=${counts.reproduced}\nselected=${selected.length}\n`,
-      { append: true },
-    );
-  }
-  if (summaryPath) {
-    await Deno.writeTextFile(summaryPath, summary, { append: true });
+  const outputPath = env("GITHUB_OUTPUT");
+  const summaryPath = env("GITHUB_STEP_SUMMARY");
+  try {
+    if (outputPath) {
+      await Deno.writeTextFile(
+        outputPath,
+        `replay_json=${json}\nreproduced=${counts.reproduced}\nselected=${selected.length}\n`,
+        { append: true },
+      );
+    }
+    if (summaryPath) {
+      await Deno.writeTextFile(summaryPath, summary, { append: true });
+    }
+  } catch (error) {
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_write");
+    }
+    throw new ReplayFailure("report_write");
   }
   console.log(json);
 }
@@ -708,7 +845,7 @@ if (import.meta.main) {
   } catch (error) {
     const reason = error instanceof ReplayFailure
       ? error.message
-      : "replay_scan_failed";
+      : "internal_error";
     console.error(JSON.stringify({ status: "blocked", reason }));
     Deno.exitCode = 1;
   }
