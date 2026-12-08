@@ -51,6 +51,99 @@ Deno.test("CI coverage: a head with 3 of 4 expected check names misses the fourt
   );
 });
 
+const ROBUSTNESS_TARGETS = [
+  "base64",
+  "bigint_library",
+  "console_format",
+  "date_parse",
+  "env_file",
+  "fetch_response",
+  "fetch_response_library",
+  "headers_library",
+  "http_request",
+  "http_server_library",
+  "json",
+  "kv_jsc",
+  "passkeys",
+  "passkeys_asn1_library",
+  "passkeys_cbor_library",
+  "posix_path",
+  "regex",
+  "regex_library",
+  "sse",
+  "string_icu_library",
+  "url",
+  "url_library",
+  "utf8",
+  "websocket",
+  "websocket_library",
+] as const;
+
+/** A head check whose job-level `if:` skipped the matrix before expansion. */
+function skippedMatrixPlaceholder(name: string): GitHubCheckV1 {
+  return {
+    ...suiteCheck(name, HEAD, 10, T0),
+    conclusion: "skipped",
+  };
+}
+
+Deno.test("CI coverage: a skipped matrix placeholder covers the base suite's concrete matrix jobs", () => {
+  const base = [
+    suiteCheck("Discover robustness targets", BASE, 20, T0),
+    ...ROBUSTNESS_TARGETS.map((target) =>
+      suiteCheck(`robustness (${target})`, BASE, 20, T0)
+    ),
+  ];
+  const head = [
+    suiteCheck("Discover robustness targets", HEAD, 10, T0),
+    skippedMatrixPlaceholder("robustness (${{ matrix.target }})"),
+  ];
+  assert.deepEqual(missingExpectedChecks(head, base), []);
+});
+
+Deno.test("CI coverage: a skipped placeholder with a different prefix or suffix covers nothing", () => {
+  const base = [
+    suiteCheck("Discover robustness targets", BASE, 20, T0),
+    suiteCheck("robustness (base64)", BASE, 20, T0),
+  ];
+  const shared = suiteCheck("Discover robustness targets", HEAD, 10, T0);
+  assert.deepEqual(
+    missingExpectedChecks([
+      shared,
+      skippedMatrixPlaceholder("coverage (${{ matrix.target }})"),
+    ], base),
+    ["robustness (base64)"],
+  );
+  assert.deepEqual(
+    missingExpectedChecks([
+      shared,
+      skippedMatrixPlaceholder("robustness [${{ matrix.target }}]"),
+    ], base),
+    ["robustness (base64)"],
+  );
+});
+
+Deno.test("CI coverage: a non-skipped matrix placeholder covers nothing", () => {
+  const base = [
+    suiteCheck("Discover robustness targets", BASE, 20, T0),
+    suiteCheck("robustness (base64)", BASE, 20, T0),
+  ];
+  const head = [
+    suiteCheck("Discover robustness targets", HEAD, 10, T0),
+    suiteCheck("robustness (${{ matrix.target }})", HEAD, 10, T0),
+  ];
+  assert.deepEqual(missingExpectedChecks(head, base), ["robustness (base64)"]);
+});
+
+Deno.test("CI coverage: a missing matrix name with no placeholder is still absent", () => {
+  const base = [
+    suiteCheck("Discover robustness targets", BASE, 20, T0),
+    suiteCheck("robustness (base64)", BASE, 20, T0),
+  ];
+  const head = [suiteCheck("Discover robustness targets", HEAD, 10, T0)];
+  assert.deepEqual(missingExpectedChecks(head, base), ["robustness (base64)"]);
+});
+
 Deno.test("CI coverage: the live verify-artifact gap misses verify-artifact until GitHub creates it", () => {
   const tip = liveGapChecks("tip", LIVE_GAP.tip);
   assert.deepEqual(
