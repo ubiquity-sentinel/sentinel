@@ -3,6 +3,7 @@ import {
   HOSTED_CONTROLLER_PROFILE,
   type HostedControllerProfileV1,
 } from "../src/contracts/hosted-controller-deployment.ts";
+import { transientTargetReadV1 } from "../src/host/target-read-observer.ts";
 import type { RemoteUrl } from "./agent-jobs-git.ts";
 import type {
   AgentJobCommitReviewInput,
@@ -13,6 +14,9 @@ import type {
 export const AGENT_JOB_REVIEW_COMMENT = "sentinel-agent-job-review";
 const MAX_COMMENT_PAGES = 5;
 const PUBLISHER = "ubiquity-sentinel[bot]";
+/** A read-only GET can outlast a short GitHub burst: four reads, 500 ms base. */
+const TARGET_READ_ATTEMPTS = 4;
+const TARGET_READ_RETRY_MS = 500;
 
 export class AgentJobPublicationRefusal extends Error {}
 
@@ -60,11 +64,50 @@ function exactComment(
   return `https://github.com/${input.repository}/commit/${input.headSha}#commitcomment-${row.id}`;
 }
 
+function targetReadRefusal(
+  profile: HostedControllerProfileV1,
+  response: Response | null,
+): AgentJobPublicationRefusal {
+  const outcome = response === null
+    ? "no HTTP response"
+    : `HTTP ${response.status}`;
+  return new AgentJobPublicationRefusal(
+    `target visibility does not match the ${profile.targetVisibility} deployment or is unavailable (${outcome})`,
+  );
+}
+
+/** A 403's rate-limit evidence may be a header or GitHub's secondary-limit body. */
+async function transientTargetReadFailure(
+  response: Response,
+): Promise<boolean> {
+  let bodyText = "";
+  try {
+    if (response.status === 403) bodyText = await response.clone().text();
+  } catch {
+    // The status and rate-limit headers are still enough to classify it.
+  }
+  try {
+    return await transientTargetReadV1(
+      { status: response.status, headers: response.headers, bodyText },
+      Date.now(),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function archivedTarget(body: unknown): boolean {
+  return typeof body === "object" && body !== null &&
+    !Array.isArray(body) && (body as { archived?: unknown }).archived === true;
+}
+
 /** Authenticated, nonredirecting access shared by trusted publication and cleanup. */
 export function githubAgentJobsMutationApi(
   token: string,
   fetchResponse: typeof fetch = fetch,
   profile: HostedControllerProfileV1 = HOSTED_CONTROLLER_PROFILE,
+  sleep: (milliseconds: number) => Promise<void> = (milliseconds) =>
+    new Promise((resolve) => setTimeout(resolve, milliseconds)),
 ) {
   const request = (path: string, method = "GET", body?: unknown) =>
     fetchResponse(`https://api.github.com/repos/${path}`, {
@@ -79,17 +122,33 @@ export function githubAgentJobsMutationApi(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+  /** Retry only a read that can clear; every definitive answer refuses now. */
   async function assertTarget(repository: string): Promise<void> {
-    const response = await request(repository).catch(() => null);
-    if (!response?.ok) {
+    for (let attempt = 1; attempt <= TARGET_READ_ATTEMPTS; attempt++) {
+      let response: Response | null = null;
+      try {
+        response = await request(repository);
+      } catch {
+        response = null;
+      }
+      if (response?.ok) {
+        const body = await response.json().catch(() => null);
+        if (
+          !archivedTarget(body) &&
+          deploymentWorksAgentJobTargetV1(profile, repository, body)
+        ) return;
+        // A definitive 2xx answer never becomes transient by retrying it.
+        throw targetReadRefusal(profile, response);
+      }
+      const transient = response === null ||
+        await transientTargetReadFailure(response);
       await response?.body?.cancel();
+      if (!transient || attempt === TARGET_READ_ATTEMPTS) {
+        throw targetReadRefusal(profile, response);
+      }
+      await sleep(TARGET_READ_RETRY_MS * 2 ** (attempt - 1));
     }
-    const body = response?.ok ? await response.json().catch(() => null) : null;
-    if (!deploymentWorksAgentJobTargetV1(profile, repository, body)) {
-      throw new AgentJobPublicationRefusal(
-        `target visibility does not match the ${profile.targetVisibility} deployment or is unavailable`,
-      );
-    }
+    throw targetReadRefusal(profile, null);
   }
   return { request, assertTarget };
 }
