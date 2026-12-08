@@ -1,8 +1,8 @@
 # Sentinel decisions
 
-## Automatic gateway failure triage (2026-12-06)
+## Gateway triage (2026-12-06)
 
-Owner directive: every observed gateway failure gets a disposition. Record: [runbook](daily-gateway-failures.md#decision-record-2026-12-06).
+[Record](daily-gateway-failures.md#decision-record-2026-12-06).
 
 ## Opt-in gate for private target CI (2026-11-30)
 
@@ -7396,4 +7396,4 @@ To roll this back, disable the private on-demand workflows, revert the feature t
 
 ## Replay (2026-12-07)
 
-Owner exception: [record](daily-gateway-failures.md#captured-payload-replay).
+[Owner exception](daily-gateway-failures.md#captured-payload-replay).
