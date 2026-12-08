@@ -705,9 +705,6 @@ if (import.meta.main) {
   try {
     await main();
   } catch (error) {
-    if (Deno.env.get("GATEWAY_REPLAY_DEBUG") === "1") {
-      console.error(String(error));
-    }
     const reason = error instanceof ReplayFailure
       ? error.message
       : "replay_scan_failed";
