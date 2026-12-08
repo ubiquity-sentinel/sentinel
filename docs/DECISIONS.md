@@ -3685,12 +3685,19 @@ standing approval above. Applied as follows.
   fallback) as a repair task (`isCiOutageNotice`), because no code change fixes
   billing; the same first line on anyone else's issue is ordinary work. On
   recovery every notice Sentinel filed for the target closes.
-- Wedge report v0: finalize reads state once (advisory, 60-second bound) and adds `wedges` to `hosted_runtime_run_summary`, with three classes:
-  - `holder_not_runnable`: a `holdsDeliveryLine` record blocked now (non-`ci_pending` wait or in-flight implementation) while another published record of its repository waits;
-  - `open_ended_wait`: `until: null` on a live row outside the allowlist (`backoff` anywhere; `unavailable` at delivery);
-  - `stalled`: `counters.stalled >= 24`, except a row with a release request (its named exit).
-  - Each class keeps five `samples` and adds sorted `records` (up to 200) plus `truncated`.
-- Healthy jobs with any wedge make the run `degraded`; `failed` and `unavailable` keep precedence. An unreadable state gives `wedges: null` and changes nothing.
+- Wedge report v0: finalize reads the repair state once (advisory, with a
+  60-second bound) and adds `wedges` to `hosted_runtime_run_summary`. It has
+  three classes:
+  - `holder_not_runnable`: a `holdsDeliveryLine` record that cannot move now (an
+    unexpired wait other than `ci_pending`, or an implementation in flight)
+    while another published record of its repository waits;
+  - `open_ended_wait`: `until: null` on a live row outside the allowlist
+    (`backoff` at any step; `unavailable` at `delivery`);
+  - `stalled`: `counters.stalled >= 24`, except a row whose release request is
+    recorded (the disabled release path is its named exit).
+- Healthy jobs with any wedge make the run `degraded`; `failed` and
+  `unavailable` keep precedence. An unreadable state gives `wedges: null` and
+  changes nothing. The report decides nothing.
 
 ## 2026-10-25: protected paths named in the prompt, and the `sentinel:retry` exit
 
