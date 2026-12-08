@@ -79,13 +79,23 @@ jobs:
           SCAN_FINDINGS_JSON: ${{ needs.collect.outputs.findings_json }}
         run: |
           set -euo pipefail
-          sha=$(printf '%s' "$SCAN_FINDINGS_JSON" | jq -r '.release_sha // empty' 2>/dev/null || true)
-          if [[ ! "$sha" =~ ^[a-f0-9]{40}$ ]]; then
-            sha=$(git ls-remote https://github.com/ubiquity/ai.ubq.fi.git refs/heads/development | cut -f1)
+          release_sha=$(printf '%s' "$SCAN_FINDINGS_JSON" | jq -r '.release_sha // empty' 2>/dev/null || true)
+          development_sha=$(git ls-remote https://github.com/ubiquity/ai.ubq.fi.git refs/heads/development | cut -f1 || true)
+          sha=$release_sha
+          available=false
+          if [[ "$release_sha" =~ ^[a-f0-9]{40}$ ]] && curl --fail --silent --show-error --location --head --retry 2 --retry-all-errors \
+            "https://raw.githubusercontent.com/ubiquity/ai.ubq.fi/$release_sha/cpp/gateway/tools/sentinel-replay-build.sh" >/dev/null; then
+            sha=$release_sha
+            available=true
+          elif [[ "$development_sha" =~ ^[a-f0-9]{40}$ ]] && curl --fail --silent --show-error --location --head --retry 2 --retry-all-errors \
+            "https://raw.githubusercontent.com/ubiquity/ai.ubq.fi/$development_sha/cpp/gateway/tools/sentinel-replay-build.sh" >/dev/null; then
+            sha=$development_sha
+            available=true
           fi
-          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          if [[ ! "$sha" =~ ^[a-f0-9]{40}$ ]]; then sha=$development_sha; fi
+          printf 'sha=%s\navailable=%s\n' "$sha" "$available" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.source.outputs.available == 'true'
         with:
           repository: ubiquity/ai.ubq.fi
           ref: ${{ steps.source.outputs.sha }}
@@ -96,11 +106,13 @@ jobs:
         with:
           deno-version: v2.9.7
       - name: Install the portable replay build dependencies
+        if: steps.source.outputs.available == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build mold ccache pkg-config libboost-json-dev libboost-container-dev \
             libssl-dev zlib1g-dev libicu-dev libbrotli-dev libzstd-dev libsqlite3-dev
       - name: Link the native Boost archives expected by the portable profile
+        if: steps.source.outputs.available == 'true'
         run: |
           for library in boost_json boost_container; do
             source=$(find /usr/lib -name "lib${library}.a" -print -quit)
@@ -108,6 +120,7 @@ jobs:
             if [[ ! -e "/usr/lib/lib${library}.a" ]]; then sudo ln -s "$source" "/usr/lib/lib${library}.a"; fi
           done
       - name: Build only the fixed replay consumer
+        if: steps.source.outputs.available == 'true'
         env:
           CC: gcc
           CXX: g++
@@ -125,11 +138,12 @@ jobs:
           SENTINEL_GATEWAY_AUTH_JSON: ${{ secrets.SENTINEL_GATEWAY_AUTH_JSON }}
           SENTINEL_REPLAY_KEY_B64: ${{ secrets.SENTINEL_REPLAY_KEY_B64 }}
           GATEWAY_REPLAY_CONSUMER: ${{ runner.temp }}/sentinel-replay
+          GATEWAY_REPLAY_CONSUMER_UNAVAILABLE: ${{ steps.source.outputs.available == 'true' && '' || 'consumer_source_unavailable' }}
           GATEWAY_REPLAY_STATE_DIR: .sentinel-gateway-replay
         run: |
           set -euo pipefail
           timeout --kill-after=5s 600s deno run --cached-only --frozen --no-prompt \
-            --allow-env=SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64,GATEWAY_REPLAY_CONSUMER,GATEWAY_REPLAY_STATE_DIR,RUNNER_TEMP,GITHUB_OUTPUT,GITHUB_STEP_SUMMARY \
+            --allow-env=SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64,GATEWAY_REPLAY_CONSUMER,GATEWAY_REPLAY_CONSUMER_UNAVAILABLE,GATEWAY_REPLAY_STATE_DIR,RUNNER_TEMP,GITHUB_OUTPUT,GITHUB_STEP_SUMMARY \
             --allow-net=ai.ubq.fi:443 \
             --allow-read="$GATEWAY_REPLAY_CONSUMER,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \
             --allow-write="$GITHUB_OUTPUT,$GITHUB_STEP_SUMMARY,$GATEWAY_REPLAY_STATE_DIR,$RUNNER_TEMP" \

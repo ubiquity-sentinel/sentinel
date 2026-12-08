@@ -44,6 +44,7 @@ const CONSUMER_STDOUT_MAX_BYTES = 16 * 1024;
 const CONSUMER_STDERR_MAX_BYTES = 4 * 1024;
 const STATE_VERSION = 1;
 const STATE_FILE = "state.json";
+const CONSUMER_UNAVAILABLE = "consumer_source_unavailable";
 const CURSOR = /^[A-Za-z0-9_-]+={0,2}$/;
 const CAPTURE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -85,12 +86,41 @@ interface CaptureRecord {
   capture: GatewayReplayCaptureV1;
 }
 
+type ReplayCandidate = {
+  manifest: Pick<
+    GatewayReplayManifestV1,
+    "captureId" | "caseGroupDigest" | "capturedAt"
+  >;
+};
+
 interface StoredStateV1 {
   version: 1;
   verdicts: Record<
     string,
     { verdict: ReplayVerdict; class: string; at_ms: number }
   >;
+}
+
+export function selectReplayCaptures<T extends ReplayCandidate>(
+  captures: readonly T[],
+  judged: ReadonlySet<string>,
+  limit: number,
+): { selected: T[]; skippedJudged: number } {
+  const selected: T[] = [];
+  const seenGroups = new Set<string>();
+  let skippedJudged = 0;
+  for (const capture of captures) {
+    if (selected.length >= limit) break;
+    const group = capture.manifest.caseGroupDigest;
+    if (seenGroups.has(group)) continue;
+    seenGroups.add(group);
+    if (judged.has(capture.manifest.captureId)) {
+      skippedJudged++;
+      continue;
+    }
+    selected.push(capture);
+  }
+  return { selected, skippedJudged };
 }
 
 class ReplayFailure extends Error {}
@@ -366,7 +396,7 @@ async function runConsumer(
 }
 
 async function replayCapture(
-  consumer: string,
+  consumer: string | null,
   tempRoot: string,
   keyBytes: Uint8Array<ArrayBuffer>,
   capture: CaptureRecord,
@@ -379,6 +409,14 @@ async function replayCapture(
   const route = "";
   if (manifest.expiresAt <= nowMs) {
     return { verdict: "expired", class: "source_expired", releaseSha, route };
+  }
+  if (consumer === null) {
+    return {
+      verdict: "unavailable",
+      class: CONSUMER_UNAVAILABLE,
+      releaseSha,
+      route,
+    };
   }
   const fixture = fixtureRoot(tempRoot, manifest.captureId);
   await Deno.mkdir(fixture, { recursive: true, mode: 0o700 });
@@ -535,15 +573,24 @@ async function main(): Promise<void> {
   );
   const keyRaw = Deno.env.get("SENTINEL_REPLAY_KEY_B64") ?? "";
   const keyBytes = parseObserveReplayKey(keyRaw);
-  const consumer = Deno.env.get("GATEWAY_REPLAY_CONSUMER") ?? "";
-  insist(consumer.length > 0 && consumer.length <= 4096, "consumer_missing");
-  try {
-    const info = await Deno.stat(consumer);
-    insist(info.isFile, "consumer_missing");
-  } catch {
-    throw new ReplayFailure("consumer_missing");
+  const consumerUnavailable = Deno.env.get(
+    "GATEWAY_REPLAY_CONSUMER_UNAVAILABLE",
+  ) === CONSUMER_UNAVAILABLE;
+  const consumer = consumerUnavailable
+    ? null
+    : Deno.env.get("GATEWAY_REPLAY_CONSUMER") ?? "";
+  if (consumer !== null) {
+    insist(consumer.length > 0 && consumer.length <= 4096, "consumer_missing");
+    try {
+      const info = await Deno.stat(consumer);
+      insist(info.isFile, "consumer_missing");
+    } catch {
+      throw new ReplayFailure("consumer_missing");
+    }
   }
-  const consumerDigest = await sha256Hex(await Deno.readFile(consumer));
+  const consumerDigest = consumer === null
+    ? await sha256Hex(new TextEncoder().encode(CONSUMER_UNAVAILABLE))
+    : await sha256Hex(await Deno.readFile(consumer));
   const baseUrl = parseBaseUrl(Deno.env.get("GATEWAY_REPLAY_BASE_URL"));
   const limit = parseLimit(Deno.env.get("GATEWAY_REPLAY_LIMIT"));
   const stateDir = Deno.env.get("GATEWAY_REPLAY_STATE_DIR") ??
@@ -560,20 +607,11 @@ async function main(): Promise<void> {
   captures.sort((left, right) =>
     right.manifest.capturedAt - left.manifest.capturedAt
   );
-  const selected: CaptureRecord[] = [];
-  const seenGroups = new Set<string>();
-  let skippedJudged = 0;
-  for (const capture of captures) {
-    if (selected.length >= limit) break;
-    const existing = state.verdicts[capture.manifest.captureId];
-    if (existing !== undefined) {
-      skippedJudged++;
-      continue;
-    }
-    if (seenGroups.has(capture.manifest.caseGroupDigest)) continue;
-    seenGroups.add(capture.manifest.caseGroupDigest);
-    selected.push(capture);
-  }
+  const { selected, skippedJudged } = selectReplayCaptures(
+    captures,
+    new Set(Object.keys(state.verdicts)),
+    limit,
+  );
   const tempRoot = (Deno.env.get("RUNNER_TEMP") ?? "/tmp") +
     "/sentinel-gateway-replay-" +
     String(nowMs) + "-" + String(Deno.pid);

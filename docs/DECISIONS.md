@@ -7394,4 +7394,6 @@ Private on-demand admission uses the private dispatcher's estimate of month-to-d
 
 To roll this back, disable the private on-demand workflows, revert the feature through public development and repeat the ordinary CI, launcher fast-forward, private sync, private CI and bootstrap sequence. The installation controller retains its exact-prior rollback for a failed bootstrap.
 
-## 2026-12-07 replay: owner exception.
+## Replay (2026-12-07)
+
+Owner exception: [record](daily-gateway-failures.md#captured-payload-replay).
