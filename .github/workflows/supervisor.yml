@@ -1029,6 +1029,20 @@ jobs:
           # Maintenance's dropped names: removed up front so this job mints
           # directly; a hint can only remove listed names, never add.
           known-unavailable: ${{ needs.maintenance.outputs.unavailableRepositories }}
+      - name: Publish unresolved gateway incidents
+        if: ${{ github.repository == 'ubiquity-sentinel/sentinel' && needs.prepare.outputs.executionPurpose == 'ordinary' }}
+        working-directory: launcher
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          SENTINEL_GATEWAY_AUTH_JSON: ${{ secrets.SENTINEL_GATEWAY_AUTH_JSON }}
+          SENTINEL_REPLAY_KEY_B64: ${{ secrets.SENTINEL_REPLAY_KEY_B64 }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          deno run --no-lock --no-prompt --allow-read
+          --allow-net=api.github.com:443,ai.ubq.fi:443
+          --allow-env=GH_TOKEN,GITHUB_REPOSITORY,GITHUB_RUN_ID,RUNNER_TEMP,SENTINEL_GATEWAY_AUTH_JSON,SENTINEL_REPLAY_KEY_B64
+          ops/gateway-incident-intake.ts
       - name: Mint the scoped self installation token
         id: self-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
