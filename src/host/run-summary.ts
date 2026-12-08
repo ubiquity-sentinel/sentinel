@@ -437,13 +437,17 @@ export function runSummaryMarkdown(summary: HostedRuntimeRunSummaryV1): string {
   if (summary.wedges !== null && summary.wedges.total > 0) {
     const wedges = summary.wedges;
     lines.push(
-      "| Wedge | Records | Examples |",
-      "| --- | --- | --- |",
+      "| Wedge | Records | Examples | All record ids |",
+      "| --- | --- | --- | --- |",
       ...WEDGE_CLASSES.filter((name) => wedges.classes[name].count > 0).map(
-        (name) =>
-          `| ${name} | ${wedges.classes[name].count} | ${
-            cell(wedges.classes[name].samples.join(", "))
-          } |`,
+        (name) => {
+          const row = wedges.classes[name];
+          return `| ${name} | ${row.count} | ${
+            cell(row.samples.join(", "))
+          } | ${cell(row.records.join(", "))}${
+            row.truncated === 0 ? "" : ` (+${row.truncated} more)`
+          } |`;
+        },
       ),
       "",
     );

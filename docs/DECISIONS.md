@@ -3695,6 +3695,10 @@ standing approval above. Applied as follows.
     (`backoff` at any step; `unavailable` at `delivery`);
   - `stalled`: `counters.stalled >= 24`, except a row whose release request is
     recorded (the disabled release path is its named exit).
+  - Each class keeps its five `samples` and adds sorted `records` with every
+    member up to 200, plus `truncated` for the remainder. The complete list is
+    bounded to keep the advisory line compact; it grants no authority and adds
+    no read.
 - Healthy jobs with any wedge make the run `degraded`; `failed` and
   `unavailable` keep precedence. An unreadable state gives `wedges: null` and
   changes nothing. The report decides nothing.
