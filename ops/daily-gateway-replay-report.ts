@@ -34,14 +34,22 @@ export interface ReplayResultV1 {
   route: string;
 }
 
+export interface NonReplayableSampleV1 {
+  capture_id: string;
+  class: string;
+}
+
 export interface ReplayReportV1 {
-  version: 1;
+  version: 2;
   window: { start_ms: number; end_ms: number };
   key_status: ReplayKeyStatus;
   scanned: number;
-  selected: number;
+  replayable: number;
+  replayed: number;
   skipped_judged: number;
   counts: Record<ReplayVerdict, number>;
+  non_replayable: Record<string, number>;
+  non_replayable_sample: NonReplayableSampleV1[];
   results: ReplayResultV1[];
   consumer_sha256: string;
 }
@@ -106,7 +114,7 @@ function releaseSha(value: unknown, outcome: ReplayVerdict): string {
 
 export function parseReplayReport(input: unknown): ReplayReportV1 {
   const value = record(input);
-  insist(value.version === 1);
+  insist(value.version === 2);
   const window = record(value.window);
   const start = safeInteger(window.start_ms, Number.MAX_SAFE_INTEGER);
   const end = safeInteger(window.end_ms, Number.MAX_SAFE_INTEGER);
@@ -145,22 +153,52 @@ export function parseReplayReport(input: unknown): ReplayReportV1 {
   const consumer = text(value.consumer_sha256, 64);
   insist(/^[0-9a-f]{64}$/.test(consumer));
   const scanned = safeInteger(value.scanned, 10_000);
-  const selected = safeInteger(value.selected, MAX_RESULTS);
+  const replayable = safeInteger(value.replayable, 10_000);
+  const replayed = safeInteger(value.replayed, MAX_RESULTS);
   const skipped = safeInteger(value.skipped_judged, 10_000);
-  insist(selected === results.length);
+  insist(replayed === results.length);
+  insist(replayed <= replayable && replayable <= scanned);
   insist(
     counts.reproduced + counts.not_reproduced + counts.unavailable +
         counts.expired +
         counts.unsupported === results.length,
   );
+  const nonReplayableInput = record(value.non_replayable);
+  const nonReplayable: Record<string, number> = {};
+  let nonReplayableTotal = 0;
+  for (const [name, countInput] of Object.entries(nonReplayableInput)) {
+    insist(CLASS.test(name));
+    const count = safeInteger(countInput, 10_000);
+    nonReplayable[name] = count;
+    nonReplayableTotal += count;
+  }
+  insist(nonReplayableTotal + replayable === scanned);
+  insist(
+    Array.isArray(value.non_replayable_sample) &&
+      value.non_replayable_sample.length <= 12,
+  );
+  const sample: NonReplayableSampleV1[] = [];
+  const sampleSeen = new Set<string>();
+  for (const item of value.non_replayable_sample) {
+    const row = record(item);
+    const captureId = text(row.capture_id, 128);
+    const name = text(row.class, 64);
+    insist(CAPTURE_ID.test(captureId) && !sampleSeen.has(captureId));
+    insist(CLASS.test(name) && (nonReplayable[name] ?? 0) > 0);
+    sampleSeen.add(captureId);
+    sample.push({ capture_id: captureId, class: name });
+  }
   return {
-    version: 1,
+    version: 2,
     window: { start_ms: start, end_ms: end },
     key_status: replayKey,
     scanned,
-    selected,
+    replayable,
+    replayed,
     skipped_judged: skipped,
     counts,
+    non_replayable: nonReplayable,
+    non_replayable_sample: sample,
     results,
     consumer_sha256: consumer,
   };
@@ -171,15 +209,25 @@ export function replaySectionLines(report: ReplayReportV1): string[] {
   const ids = report.results.map((result) =>
     `${result.capture_id} (${result.verdict}/${result.class})`
   ).join(", ");
+  const nonReplayable =
+    Object.entries(report.non_replayable).sort((left, right) =>
+      left[0].localeCompare(right[0])
+    ).map(([name, count]) => `${name} ${count}`).join("; ") || "none";
+  const sample =
+    report.non_replayable_sample.map((item) =>
+      `${item.capture_id} (${item.class})`
+    ).join(", ") || "none";
   return [
     "## Replay",
     `Window: ${new Date(report.window.start_ms).toISOString()} to ${
       new Date(report.window.end_ms).toISOString()
     }`,
     `Replay key: ${report.key_status}`,
-    `Captures scanned: ${report.scanned}; selected: ${report.selected}; skipped already judged: ${report.skipped_judged}`,
-    `reproduced: ${report.counts.reproduced}; not_reproduced: ${report.counts.not_reproduced}; unavailable: ${report.counts.unavailable}; expired: ${report.counts.expired}; unsupported: ${report.counts.unsupported}`,
-    `Capture ids: ${ids.length === 0 ? "none" : ids}`,
+    `Captures scanned: ${report.scanned}; replayable: ${report.replayable}; replayed: ${report.replayed}; skipped judged: ${report.skipped_judged}`,
+    `Verdicts: reproduced ${report.counts.reproduced}; not_reproduced ${report.counts.not_reproduced}; unavailable ${report.counts.unavailable}; expired ${report.counts.expired}; unsupported ${report.counts.unsupported}`,
+    `Non-replayable: ${nonReplayable}`,
+    `Non-replayable sample: ${sample}`,
+    `Replayed capture ids: ${ids.length === 0 ? "none" : ids}`,
   ];
 }
 

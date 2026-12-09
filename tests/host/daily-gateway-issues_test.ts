@@ -182,11 +182,12 @@ function replayReport(results: ReplayResultFixture[]) {
   const count = (verdict: ReplayResultFixture["verdict"]) =>
     results.filter((result) => result.verdict === verdict).length;
   return {
-    version: 1,
+    version: 2,
     window: { start_ms: START, end_ms: START + WINDOW_MS },
     key_status: "ready",
-    scanned: 4,
-    selected: results.length,
+    scanned: results.length,
+    replayable: results.length,
+    replayed: results.length,
     skipped_judged: 0,
     counts: {
       reproduced: count("reproduced"),
@@ -195,6 +196,8 @@ function replayReport(results: ReplayResultFixture[]) {
       expired: count("expired"),
       unsupported: count("unsupported"),
     },
+    non_replayable: {},
+    non_replayable_sample: [],
     results,
     consumer_sha256: "c".repeat(64),
   };
@@ -586,11 +589,12 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
   scan.dispositions.gateway_fault_unconfirmed = 20;
   scan.dispositions.upstream_provider = 0;
   const replay = {
-    version: 1,
+    version: 2,
     window: { start_ms: START, end_ms: START + WINDOW_MS },
     key_status: "ready",
     scanned: 4,
-    selected: 1,
+    replayable: 2,
+    replayed: 1,
     skipped_judged: 0,
     counts: {
       reproduced: 1,
@@ -599,6 +603,11 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
       expired: 0,
       unsupported: 0,
     },
+    non_replayable: { capture_incomplete: 2 },
+    non_replayable_sample: [{
+      capture_id: "capture-2",
+      class: "capture_incomplete",
+    }],
     results: [{
       capture_id: "capture-1",
       verdict: "reproduced",
@@ -623,6 +632,9 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
   assert.equal(gh.opened.length, 2);
   assert.match(gh.opened[0].body, /## Replay/);
   assert.match(gh.opened[0].body, /Replay key: ready/);
+  assert.match(gh.opened[0].body, /replayable: 2; replayed: 1/);
+  assert.match(gh.opened[0].body, /capture_incomplete 2/);
+  assert.match(gh.opened[0].body, /capture-2 \(capture_incomplete\)/);
   assert.match(gh.opened[0].body, /capture-1 \(reproduced\/premature_eof\)/);
   assert.match(
     gh.opened[1].body,
