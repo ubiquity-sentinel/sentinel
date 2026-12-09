@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { isLocalRepairIssue } from "../../src/repair/issue-admission.ts";
 import { publishDailyGatewayIssues } from "../../ops/daily-gateway-issues.ts";
 import {
+  InvalidReplayReport,
+  parseReplayReport,
+} from "../../ops/daily-gateway-replay-report.ts";
+import {
   collectDailyGatewayHandoff,
   DAILY_GATEWAY_COUNT_KEYS,
 } from "../../ops/daily-gateway-scan.ts";
@@ -158,6 +162,41 @@ function fake(options: {
           [...opened],
       );
     },
+  };
+}
+
+type ReplayResultFixture = {
+  capture_id: string;
+  verdict:
+    | "reproduced"
+    | "not_reproduced"
+    | "unavailable"
+    | "expired"
+    | "unsupported";
+  class: string;
+  release_sha: string;
+  route: string;
+};
+
+function replayReport(results: ReplayResultFixture[]) {
+  const count = (verdict: ReplayResultFixture["verdict"]) =>
+    results.filter((result) => result.verdict === verdict).length;
+  return {
+    version: 1,
+    window: { start_ms: START, end_ms: START + WINDOW_MS },
+    key_status: "ready",
+    scanned: 4,
+    selected: results.length,
+    skipped_judged: 0,
+    counts: {
+      reproduced: count("reproduced"),
+      not_reproduced: count("not_reproduced"),
+      unavailable: count("unavailable"),
+      expired: count("expired"),
+      unsupported: count("unsupported"),
+    },
+    results,
+    consumer_sha256: "c".repeat(64),
   };
 }
 
@@ -603,4 +642,89 @@ Deno.test("publisher adds the replay section and one repair issue per reproduced
     existing: 0,
     deferred: 0,
   });
+});
+
+Deno.test("publisher accepts an unavailable replay result whose release is unknown", async () => {
+  const gh = fake();
+  const scan = report();
+  scan.findings = [];
+  scan.counts.gateway_5xx = 0;
+  scan.counts.unexpected_upstream_stream_end = 0;
+  scan.dispositions.repair_candidate = 0;
+  scan.dispositions.gateway_fault_unconfirmed = 20;
+  scan.dispositions.upstream_provider = 0;
+  const result = await publishDailyGatewayIssues(
+    scan,
+    ACTIONS,
+    gh.request,
+    replayReport([{
+      capture_id: "capture-1",
+      verdict: "unavailable",
+      class: "decrypt_failed",
+      release_sha: "",
+      route: "",
+    }]),
+  );
+  assert.deepEqual(result, {
+    status: "published",
+    created: [880],
+    existing: 0,
+    deferred: 0,
+  });
+  assert.equal(gh.opened.length, 1);
+  assert.match(gh.opened[0].body, /Replay key: ready/);
+  assert.match(gh.opened[0].body, /capture-1 \(unavailable\/decrypt_failed\)/);
+  assert(!gh.opened[0].body.includes("undefined"));
+});
+
+Deno.test("replay report accepts an unknown release only without a judged verdict", () => {
+  for (
+    const accepted of [
+      { verdict: "unavailable", class: "decrypt_failed" },
+      { verdict: "expired", class: "source_expired" },
+      { verdict: "unsupported", class: "request_body_not_json" },
+    ] as const
+  ) {
+    const parsed = parseReplayReport(replayReport([{
+      capture_id: "capture-1",
+      route: "",
+      release_sha: "",
+      ...accepted,
+    }]));
+    assert.equal(parsed.results[0].release_sha, "");
+  }
+  for (
+    const rejected of [
+      { verdict: "reproduced", class: "premature_eof", release_sha: "" },
+      { verdict: "not_reproduced", class: "clean", release_sha: "" },
+      {
+        verdict: "unavailable",
+        class: "decrypt_failed",
+        release_sha: "A".repeat(40),
+      },
+      {
+        verdict: "unavailable",
+        class: "decrypt_failed",
+        release_sha: "a".repeat(39),
+      },
+    ] as const
+  ) {
+    assert.throws(
+      () =>
+        parseReplayReport(replayReport([{
+          capture_id: "capture-1",
+          route: "",
+          ...rejected,
+        }])),
+      InvalidReplayReport,
+    );
+  }
+  const judged = parseReplayReport(replayReport([{
+    capture_id: "capture-1",
+    verdict: "reproduced",
+    class: "premature_eof",
+    release_sha: RELEASE,
+    route: "/v1/responses",
+  }]));
+  assert.equal(judged.results[0].release_sha, RELEASE);
 });

@@ -86,6 +86,24 @@ function keyStatus(value: unknown): ReplayKeyStatus {
   return value;
 }
 
+/**
+ * A judged result names the release it replayed; an expired, unavailable or
+ * unsupported capture may have no release yet (the scanner emits "" before
+ * decryption). Any other value must still be one bounded lowercase sha.
+ */
+function releaseSha(value: unknown, outcome: ReplayVerdict): string {
+  insist(typeof value === "string" && value.length <= 40);
+  if (value === "") {
+    insist(
+      outcome === "unavailable" || outcome === "expired" ||
+        outcome === "unsupported",
+    );
+    return "";
+  }
+  insist(SHA.test(value));
+  return value;
+}
+
 export function parseReplayReport(input: unknown): ReplayReportV1 {
   const value = record(input);
   insist(value.version === 1);
@@ -110,14 +128,14 @@ export function parseReplayReport(input: unknown): ReplayReportV1 {
     const captureId = text(result.capture_id, 128);
     insist(CAPTURE_ID.test(captureId) && !seen.has(captureId));
     seen.add(captureId);
-    const release = text(result.release_sha, 40);
-    insist(release === "" || SHA.test(release));
+    const outcome = verdict(result.verdict);
+    const release = releaseSha(result.release_sha, outcome);
     const route = typeof result.route === "string" && ROUTE.test(result.route)
       ? result.route
       : "";
     results.push({
       capture_id: captureId,
-      verdict: verdict(result.verdict),
+      verdict: outcome,
       class: text(result.class, 64),
       release_sha: release,
       route,
