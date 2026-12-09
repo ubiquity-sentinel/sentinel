@@ -2,11 +2,11 @@
  * Daily captured-payload replay for the ai.ubq.fi gateway.
  *
  * Enumerates the producer's retained encrypted captures for the same trailing
- * 48-hour window as the metadata sweep, decrypts at most twenty newest captures
- * (one per incident group), materializes each as a private temporary fixture,
- * and runs the gateway's fixed C++ replay consumer. The consumer replays the
- * recorded upstream through the real recorded transport and the real Responses
- * SSE parser.
+ * 48-hour window as the metadata sweep, decrypts and classifies every capture
+ * in process, then ranks complete replayable captures newest-first (one per
+ * incident group) and sends at most twenty to the gateway's fixed C++ consumer.
+ * The consumer replays the recorded upstream through the real recorded
+ * transport and the real Responses SSE parser.
  *
  * Output is bounded to counts, capture ids and closed verdict/class literals.
  * Request bodies, upstream chunks, ciphertext, keys and consumer error text
@@ -14,12 +14,12 @@
  * files exist only under the runner temporary directory and are deleted after
  * each capture.
  */
-import {
-  type ArtifactStoreLimitsV1,
-  LocalArtifactStore,
-} from "../src/adapters/gateway/store.ts";
+import type { StoredArtifactV1 } from "../src/adapters/gateway/store.ts";
 import { sha256Hex } from "../src/adapters/gateway/decrypt-crypto.ts";
-import { decryptRetainedGatewayCapture } from "../src/adapters/gateway/decrypt.ts";
+import {
+  decryptRetainedGatewayCapture,
+  type RetainedGatewayCaptureV1,
+} from "../src/adapters/gateway/decrypt.ts";
 import {
   ObserveConfigurationError,
   parseObserveReplayKey,
@@ -45,8 +45,9 @@ const ENUMERATION_TIMEOUT_MS = 300_000;
 const CONSUMER_TIMEOUT_MS = 60_000;
 const CONSUMER_STDOUT_MAX_BYTES = 16 * 1024;
 const CONSUMER_STDERR_MAX_BYTES = 4 * 1024;
-const STATE_VERSION = 1;
 const STATE_FILE = "state.json";
+const MAX_STATE_ENTRIES = 2_048;
+const NON_REPLAYABLE_SAMPLE_LIMIT = 12;
 const CONSUMER_UNAVAILABLE = "consumer_source_unavailable";
 const CURSOR = /^[A-Za-z0-9_-]+={0,2}$/;
 const CAPTURE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -56,6 +57,25 @@ const AUTH_HEADER_NAMES = new Set([
   "cf-access-client-id",
   "cf-access-client-secret",
   "user-agent",
+]);
+const PERMANENT_NON_REPLAYABLE = new Set([
+  "capture_incomplete",
+  "upstream_trace_empty",
+  "upstream_trace_truncated",
+  "request_body_oversized",
+  "request_body_not_utf8",
+  "request_body_not_json",
+  "unsupported",
+  "expired",
+]);
+const TRANSIENT_UNAVAILABLE_CLASSES = new Set([
+  "consumer_source_unavailable",
+  "decrypt_failed",
+  "consumer_failed",
+  "consumer_stderr",
+  "consumer_unavailable",
+  "consumer_spawn",
+  "consumer_spawn_denied",
 ]);
 
 export type ReplayVerdict =
@@ -75,14 +95,22 @@ export interface ReplayResultV1 {
   route: string;
 }
 
+export interface NonReplayableSampleV1 {
+  capture_id: string;
+  class: string;
+}
+
 export interface ReplayReportV1 {
-  version: 1;
+  version: 2;
   window: { start_ms: number; end_ms: number };
   key_status: ReplayKeyStatus;
   scanned: number;
-  selected: number;
+  replayable: number;
+  replayed: number;
   skipped_judged: number;
   counts: Record<ReplayVerdict, number>;
+  non_replayable: Record<string, number>;
+  non_replayable_sample: NonReplayableSampleV1[];
   results: ReplayResultV1[];
   consumer_sha256: string;
 }
@@ -99,39 +127,74 @@ type ReplayCandidate = {
   >;
 };
 
-interface StoredStateV1 {
-  version: 1;
-  verdicts: Record<
-    string,
-    { verdict: ReplayVerdict; class: string; at_ms: number }
-  >;
+interface StoredStateEntryV2 {
+  class: string;
+  expires_at_ms: number;
 }
 
-export function selectReplayCaptures<T extends ReplayCandidate>(
+export interface StoredStateV2 {
+  version: 2;
+  entries: Record<string, StoredStateEntryV2>;
+}
+
+interface ReplayableCapture extends CaptureRecord {
+  value: RetainedGatewayCaptureV1;
+}
+
+export function rankReplayCandidates<T extends ReplayCandidate>(
   captures: readonly T[],
-  judged: ReadonlySet<string>,
-  limit: number,
-): { selected: T[]; skippedJudged: number } {
-  const selected: T[] = [];
+): T[] {
+  const sorted = [...captures].sort((left, right) =>
+    right.manifest.capturedAt - left.manifest.capturedAt ||
+    left.manifest.captureId.localeCompare(right.manifest.captureId)
+  );
   const seenGroups = new Set<string>();
-  let skippedJudged = 0;
-  for (const capture of captures) {
-    if (selected.length >= limit) break;
+  const ranked: T[] = [];
+  for (const capture of sorted) {
     const group = capture.manifest.caseGroupDigest;
     if (seenGroups.has(group)) continue;
     seenGroups.add(group);
-    if (judged.has(capture.manifest.captureId)) {
-      skippedJudged++;
-      continue;
-    }
-    selected.push(capture);
+    ranked.push(capture);
   }
-  return { selected, skippedJudged };
+  return ranked;
 }
 
-export function shouldCacheReplayVerdict(verdict: ReplayVerdict): boolean {
+export function selectReplayCandidates<T extends ReplayCandidate>(
+  captures: readonly T[],
+  limit: number,
+): T[] {
+  return rankReplayCandidates(captures).slice(0, limit);
+}
+
+export function shouldCacheNonReplayableClass(value: string): boolean {
+  return PERMANENT_NON_REPLAYABLE.has(value);
+}
+
+export function shouldCacheConsumerVerdict(
+  verdict: ReplayVerdict,
+  value: string,
+): boolean {
   return verdict === "not_reproduced" || verdict === "unsupported" ||
-    verdict === "expired";
+    verdict === "expired" ||
+    (verdict === "unavailable" && !TRANSIENT_UNAVAILABLE_CLASSES.has(value));
+}
+
+export function isCachedNonReplayableClass(value: string): boolean {
+  return value !== "not_reproduced" && value !== "reproduced";
+}
+
+export function pruneStateEntries(
+  entries: Readonly<Record<string, StoredStateEntryV2>>,
+  nowMs: number,
+  maximum = MAX_STATE_ENTRIES,
+): Record<string, StoredStateEntryV2> {
+  const live = Object.entries(entries).filter(([, entry]) =>
+    entry.expires_at_ms > nowMs
+  ).sort((left, right) =>
+    right[1].expires_at_ms - left[1].expires_at_ms ||
+    left[0].localeCompare(right[0])
+  ).slice(0, maximum);
+  return Object.fromEntries(live);
 }
 
 export function replayKeyState(
@@ -253,13 +316,17 @@ function statePath(stateDir: string): string {
   return stateDir + "/" + STATE_FILE;
 }
 
-async function readState(stateDir: string): Promise<StoredStateV1> {
+async function readState(
+  stateDir: string,
+  nowMs: number,
+): Promise<StoredStateV2> {
+  const empty = (): StoredStateV2 => ({ version: 2, entries: {} });
   let raw: string;
   try {
     raw = await Deno.readTextFile(statePath(stateDir));
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) {
-      return { version: STATE_VERSION, verdicts: {} };
+      return empty();
     }
     if (isPermissionFailure(error)) {
       throw new ReplayFailure("permission_denied_read");
@@ -268,27 +335,36 @@ async function readState(stateDir: string): Promise<StoredStateV1> {
   }
   try {
     const parsed = record(JSON.parse(raw));
-    insist(parsed.version === STATE_VERSION, "state_version");
-    const verdicts: StoredStateV1["verdicts"] = {};
-    for (const [id, value] of Object.entries(record(parsed.verdicts))) {
-      insist(CAPTURE_ID.test(id), "state_capture_id");
-      const entry = record(value);
-      const verdict = text(entry.verdict, 32) as ReplayVerdict;
-      insist(
-        verdict === "reproduced" || verdict === "not_reproduced" ||
-          verdict === "unsupported" || verdict === "expired",
-        "state_verdict",
-      );
-      verdicts[id] = {
-        verdict,
-        class: text(entry.class, 64),
-        at_ms: integer(entry.at_ms, Number.MAX_SAFE_INTEGER),
-      };
+    const entries: Record<string, StoredStateEntryV2> = {};
+    if (parsed.version === 2) {
+      for (const [id, value] of Object.entries(record(parsed.entries))) {
+        insist(CAPTURE_ID.test(id), "state_capture_id");
+        const entry = record(value);
+        entries[id] = {
+          class: text(entry.class, 64),
+          expires_at_ms: integer(entry.expires_at_ms, Number.MAX_SAFE_INTEGER),
+        };
+      }
+    } else if (parsed.version === 1) {
+      for (const [id, value] of Object.entries(record(parsed.verdicts))) {
+        insist(CAPTURE_ID.test(id), "state_capture_id");
+        const entry = record(value);
+        entries[id] = {
+          class: text(entry.class, 64),
+          expires_at_ms: integer(entry.at_ms, Number.MAX_SAFE_INTEGER) +
+            7 * 24 * 60 * 60 * 1000,
+        };
+      }
+    } else {
+      throw new ReplayFailure("state_version");
     }
-    return { version: STATE_VERSION, verdicts };
+    return {
+      version: 2,
+      entries: pruneStateEntries(entries, nowMs),
+    };
   } catch (error) {
     if (error instanceof ReplayFailure || error instanceof SyntaxError) {
-      return { version: STATE_VERSION, verdicts: {} };
+      return empty();
     }
     throw error;
   }
@@ -296,7 +372,7 @@ async function readState(stateDir: string): Promise<StoredStateV1> {
 
 async function writeState(
   stateDir: string,
-  state: StoredStateV1,
+  state: StoredStateV2,
 ): Promise<void> {
   try {
     await Deno.mkdir(stateDir, { recursive: true });
@@ -502,29 +578,95 @@ async function runConsumer(
   }
 }
 
-async function replayCapture(
+async function decryptCapture(
+  capture: CaptureRecord,
+  keyBytes: Uint8Array<ArrayBuffer>,
+  nowMs: number,
+): Promise<RetainedGatewayCaptureV1 | null> {
+  try {
+    const ciphertext = concatReplayChunks(capture.capture);
+    const digest = await sha256Hex(ciphertext);
+    const incidentId = "provider-00000000-0000-4000-8000-" +
+      (await sha256Hex(new TextEncoder().encode(capture.manifest.captureId)))
+        .slice(0, 12);
+    const artifact: StoredArtifactV1 = {
+      ref: "artifact://sentinel/" + incidentId + "/" +
+        capture.manifest.captureId,
+      digest: digest as StoredArtifactV1["digest"],
+      sizeBytes: ciphertext.byteLength,
+      expiresAt: nowMs + 24 * 60 * 60 * 1000,
+      retainedAt: nowMs,
+      sourceExpiresAt: capture.manifest.expiresAt,
+      sourceCapturedAt: capture.manifest.capturedAt,
+      incidentId,
+      captureId: capture.manifest.captureId,
+      fingerprint: capture.manifest.fingerprint,
+      caseGroupDigest: capture.manifest.caseGroupDigest,
+      contentType: "application/octet-stream",
+      ciphertext,
+      manifest: capture.manifest,
+    };
+    const decrypted = await decryptRetainedGatewayCapture(artifact, keyBytes);
+    return decrypted.ok ? decrypted.value : null;
+  } catch {
+    return null;
+  }
+}
+
+type CaptureClassification =
+  | { replayable: true; value: RetainedGatewayCaptureV1 }
+  | { replayable: false; class: string };
+
+function classifyDecryptedCapture(
+  capture: CaptureRecord,
+  value: RetainedGatewayCaptureV1,
+  nowMs: number,
+): CaptureClassification {
+  if (capture.manifest.expiresAt <= nowMs) {
+    return { replayable: false, class: "expired" };
+  }
+  if (value.metadata.capture_status !== "ready") {
+    return { replayable: false, class: "capture_incomplete" };
+  }
+  if (value.upstream.attempts.length === 0) {
+    return { replayable: false, class: "upstream_trace_empty" };
+  }
+  if (
+    value.upstream.attempts_truncated || value.upstream.bytes_truncated ||
+    value.upstream.chunks_truncated
+  ) {
+    return { replayable: false, class: "upstream_trace_truncated" };
+  }
+  if (value.body.byteLength > MAX_FIXTURE_BODY_BYTES) {
+    return { replayable: false, class: "request_body_oversized" };
+  }
+  let body: string;
+  try {
+    body = new TextDecoder("utf-8", { fatal: true }).decode(value.body);
+  } catch {
+    return { replayable: false, class: "request_body_not_utf8" };
+  }
+  try {
+    JSON.parse(body);
+  } catch {
+    return { replayable: false, class: "request_body_not_json" };
+  }
+  return { replayable: true, value };
+}
+
+async function replayClassifiedCapture(
   consumer: string | null,
   tempRoot: string,
-  keyBytes: Uint8Array<ArrayBuffer> | null,
-  capture: CaptureRecord,
-  nowMs: number,
+  capture: ReplayableCapture,
 ): Promise<
   { verdict: ReplayVerdict; class: string; releaseSha: string; route: string }
 > {
-  const manifest = capture.manifest;
-  const releaseSha = "";
-  const route = "";
-  if (manifest.expiresAt <= nowMs) {
-    return { verdict: "expired", class: "source_expired", releaseSha, route };
-  }
-  if (keyBytes === null) {
-    return {
-      verdict: "unavailable",
-      class: "decrypt_failed",
-      releaseSha,
-      route,
-    };
-  }
+  const value = capture.value;
+  const releaseSha = SHA.test(value.gitSha) ? value.gitSha : "";
+  const route = value.endpoint === "/v1/responses" ||
+      value.endpoint === "/v1/chat/completions"
+    ? value.endpoint
+    : "";
   if (consumer === null) {
     return {
       verdict: "unavailable",
@@ -533,7 +675,7 @@ async function replayCapture(
       route,
     };
   }
-  const fixture = fixtureRoot(tempRoot, manifest.captureId);
+  const fixture = fixtureRoot(tempRoot, capture.manifest.captureId);
   try {
     await Deno.mkdir(fixture, { recursive: true, mode: 0o700 });
   } catch (error) {
@@ -542,110 +684,8 @@ async function replayCapture(
     }
     throw new ReplayFailure("runner_temp_write");
   }
-  const storeRoot = fixture + "/artifact";
-  const limits: ArtifactStoreLimitsV1 = {
-    totalMaxBytes: 128 * 1024 * 1024,
-    artifactMaxBytes: 64 * 1024 * 1024,
-    retentionMaxAgeMs: 24 * 60 * 60 * 1000,
-  };
   try {
-    const store = new LocalArtifactStore({ root: storeRoot, limits });
-    insist((await store.open()).ok, "artifact_store_unavailable");
-    const ciphertext = concatReplayChunks(capture.capture);
-    const digest = await sha256Hex(ciphertext);
-    const incidentId = "provider-00000000-0000-4000-8000-" +
-      (await sha256Hex(new TextEncoder().encode(manifest.captureId))).slice(
-        0,
-        12,
-      );
-    const ref = "artifact://sentinel/" + incidentId + "/" + manifest.captureId;
-    const put = await store.put({
-      ref,
-      digest,
-      ciphertext,
-      incidentId,
-      captureId: manifest.captureId,
-      fingerprint: manifest.fingerprint,
-      caseGroupDigest: manifest.caseGroupDigest,
-      sourceCapturedAt: manifest.capturedAt,
-      sourceExpiresAt: manifest.expiresAt,
-      contentType: "application/octet-stream",
-      manifest,
-    }, nowMs);
-    insist(put.ok, "artifact_store_rejected");
-    const got = await store.get(ref, nowMs);
-    insist(got.ok && got.value !== null, "artifact_store_missing");
-    const decrypted = await decryptRetainedGatewayCapture(got.value, keyBytes);
-    if (!decrypted.ok) {
-      return {
-        verdict: "unavailable",
-        class: "decrypt_failed",
-        releaseSha,
-        route,
-      };
-    }
-    const value = decrypted.value;
-    const release = SHA.test(value.gitSha) ? value.gitSha : "";
-    const endpoint = value.endpoint === "/v1/responses" ||
-        value.endpoint === "/v1/chat/completions"
-      ? value.endpoint
-      : "";
-    if (value.metadata.capture_status !== "ready") {
-      return {
-        verdict: "unavailable",
-        class: "capture_incomplete",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
-    if (value.upstream.attempts.length === 0) {
-      return {
-        verdict: "unavailable",
-        class: "upstream_trace_empty",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
-    if (
-      value.upstream.attempts_truncated || value.upstream.bytes_truncated ||
-      value.upstream.chunks_truncated
-    ) {
-      return {
-        verdict: "unavailable",
-        class: "upstream_trace_truncated",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
-    if (value.body.byteLength > MAX_FIXTURE_BODY_BYTES) {
-      return {
-        verdict: "unsupported",
-        class: "request_body_oversized",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
-    let body: string;
-    try {
-      body = new TextDecoder("utf-8", { fatal: true }).decode(value.body);
-    } catch {
-      return {
-        verdict: "unsupported",
-        class: "request_body_not_utf8",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
-    try {
-      JSON.parse(body);
-    } catch {
-      return {
-        verdict: "unsupported",
-        class: "request_body_not_json",
-        releaseSha: release,
-        route: endpoint,
-      };
-    }
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(value.body);
     const request = {
       endpoint: value.endpoint,
       method: value.method,
@@ -672,12 +712,79 @@ async function replayCapture(
     return {
       verdict: observed.verdict,
       class: observed.class,
-      releaseSha: release,
-      route: endpoint,
+      releaseSha,
+      route,
     };
   } finally {
     await removeTree(fixture);
   }
+}
+
+function addCount(counts: Record<string, number>, value: string): void {
+  counts[value] = (counts[value] ?? 0) + 1;
+}
+
+async function classifyCaptures(
+  captures: readonly CaptureRecord[],
+  state: StoredStateV2,
+  keyBytes: Uint8Array<ArrayBuffer> | null,
+  nowMs: number,
+): Promise<{
+  replayable: ReplayableCapture[];
+  nonReplayable: Record<string, number>;
+  sample: NonReplayableSampleV1[];
+  skippedJudged: number;
+}> {
+  const replayable: ReplayableCapture[] = [];
+  const nonReplayable: Record<string, number> = {};
+  const sample: NonReplayableSampleV1[] = [];
+  let skippedJudged = 0;
+  const addNonReplayable = (captureId: string, value: string) => {
+    addCount(nonReplayable, value);
+    if (sample.length < NON_REPLAYABLE_SAMPLE_LIMIT) {
+      sample.push({ capture_id: captureId, class: value });
+    }
+  };
+  for (const capture of captures) {
+    const entry = state.entries[capture.manifest.captureId];
+    if (entry !== undefined) {
+      skippedJudged += 1;
+      if (isCachedNonReplayableClass(entry.class)) {
+        addNonReplayable(capture.manifest.captureId, entry.class);
+      }
+      continue;
+    }
+    if (capture.manifest.expiresAt <= nowMs) {
+      addNonReplayable(capture.manifest.captureId, "expired");
+      continue;
+    }
+    if (keyBytes === null) {
+      addNonReplayable(capture.manifest.captureId, "decrypt_failed");
+      continue;
+    }
+    const value = await decryptCapture(capture, keyBytes, nowMs);
+    if (value === null) {
+      addNonReplayable(capture.manifest.captureId, "decrypt_failed");
+      continue;
+    }
+    const classification = classifyDecryptedCapture(capture, value, nowMs);
+    if (classification.replayable) {
+      replayable.push({
+        manifest: capture.manifest,
+        capture: capture.capture,
+        value: classification.value,
+      });
+      continue;
+    }
+    addNonReplayable(capture.manifest.captureId, classification.class);
+    if (shouldCacheNonReplayableClass(classification.class)) {
+      state.entries[capture.manifest.captureId] = {
+        class: classification.class,
+        expires_at_ms: capture.manifest.expiresAt,
+      };
+    }
+  }
+  return { replayable, nonReplayable, sample, skippedJudged };
 }
 
 async function main(): Promise<void> {
@@ -728,16 +835,21 @@ async function main(): Promise<void> {
     Number.MAX_SAFE_INTEGER,
   );
   const window = { start_ms: nowMs - WINDOW_MS, end_ms: nowMs };
-  const state = await readState(stateDir);
+  const state = await readState(stateDir, nowMs);
   const { captures, pages } = await enumerateCaptures(baseUrl, auth, window);
-  captures.sort((left, right) =>
-    right.manifest.capturedAt - left.manifest.capturedAt
+  const unique = [
+    ...new Map(
+      captures.map((capture) => [capture.manifest.captureId, capture] as const),
+    ).values(),
+  ];
+  unique.sort((left, right) =>
+    right.manifest.capturedAt - left.manifest.capturedAt ||
+    left.manifest.captureId.localeCompare(right.manifest.captureId)
   );
-  const { selected, skippedJudged } = selectReplayCaptures(
-    captures,
-    new Set(Object.keys(state.verdicts)),
-    limit,
-  );
+  const classified = await classifyCaptures(unique, state, key.bytes, nowMs);
+  const ranked = rankReplayCandidates(classified.replayable);
+  const selected = ranked.slice(0, limit);
+  const replayable = ranked.length;
   const tempRoot = (env("RUNNER_TEMP") ?? "/tmp") +
     "/sentinel-gateway-replay-" +
     String(nowMs) + "-" + String(Deno.pid);
@@ -759,12 +871,10 @@ async function main(): Promise<void> {
   const results: ReplayResultV1[] = [];
   try {
     for (const capture of selected) {
-      const observed = await replayCapture(
+      const observed = await replayClassifiedCapture(
         consumer,
         tempRoot,
-        key.bytes,
         capture,
-        nowMs,
       );
       counts[observed.verdict]++;
       results.push({
@@ -774,31 +884,49 @@ async function main(): Promise<void> {
         release_sha: observed.releaseSha,
         route: observed.route,
       });
-      if (shouldCacheReplayVerdict(observed.verdict)) {
-        state.verdicts[capture.manifest.captureId] = {
-          verdict: observed.verdict,
-          class: observed.class,
-          at_ms: nowMs,
+      if (shouldCacheConsumerVerdict(observed.verdict, observed.class)) {
+        const cacheClass = observed.verdict === "not_reproduced"
+          ? "not_reproduced"
+          : observed.verdict === "unsupported" || observed.verdict === "expired"
+          ? observed.verdict
+          : observed.class;
+        state.entries[capture.manifest.captureId] = {
+          class: cacheClass,
+          expires_at_ms: capture.manifest.expiresAt,
         };
       }
     }
   } finally {
     await removeTree(tempRoot);
   }
+  state.entries = pruneStateEntries(state.entries, nowMs);
   await writeState(stateDir, state);
   const report: ReplayReportV1 = {
-    version: 1,
+    version: 2,
     window,
     key_status: key.status,
-    scanned: captures.length,
-    selected: selected.length,
-    skipped_judged: skippedJudged,
+    scanned: unique.length,
+    replayable,
+    replayed: selected.length,
+    skipped_judged: classified.skippedJudged,
     counts,
+    non_replayable: classified.nonReplayable,
+    non_replayable_sample: classified.sample,
     results,
     consumer_sha256: consumerDigest,
   };
   const json = JSON.stringify(report);
   insist(json.length <= 32 * 1024, "replay_report_oversized");
+  const nonReplayableText = Object.entries(classified.nonReplayable)
+    .sort((left, right) => left[0].localeCompare(right[0]))
+    .map(([name, count]) => `${name} ${count}`)
+    .join("; ") || "none";
+  const sampleText = classified.sample
+    .map((item) => `${item.capture_id} (${item.class})`)
+    .join(", ") || "none";
+  const replayedText = results
+    .map((result) => `${result.capture_id} (${result.verdict}/${result.class})`)
+    .join(", ") || "none";
   const summary = [
     "## Captured gateway payload replay",
     "",
@@ -806,15 +934,11 @@ async function main(): Promise<void> {
       new Date(window.end_ms).toISOString()
     }`,
     `Replay key: ${key.status}`,
-    `Captures scanned: ${captures.length} in ${pages} pages; selected ${selected.length}; skipped judged ${skippedJudged}`,
-    `reproduced: ${counts.reproduced}; not_reproduced: ${counts.not_reproduced}; unavailable: ${counts.unavailable}; expired: ${counts.expired}; unsupported: ${counts.unsupported}`,
-    "",
-    "Capture ids: " +
-    (results.length === 0
-      ? "none"
-      : results.map((result) =>
-        `${result.capture_id} (${result.verdict}/${result.class})`
-      ).join(", ")),
+    `Captures scanned: ${unique.length} in ${pages} pages; replayable: ${replayable}; replayed: ${selected.length}; skipped judged: ${classified.skippedJudged}`,
+    `Verdicts: reproduced ${counts.reproduced}; not_reproduced ${counts.not_reproduced}; unavailable ${counts.unavailable}; expired ${counts.expired}; unsupported ${counts.unsupported}`,
+    `Non-replayable: ${nonReplayableText}`,
+    `Non-replayable sample: ${sampleText}`,
+    `Replayed: ${replayedText}`,
     "",
   ].join("\n");
   const outputPath = env("GITHUB_OUTPUT");
@@ -823,7 +947,7 @@ async function main(): Promise<void> {
     if (outputPath) {
       await Deno.writeTextFile(
         outputPath,
-        `replay_json=${json}\nreproduced=${counts.reproduced}\nselected=${selected.length}\n`,
+        `replay_json=${json}\nreproduced=${counts.reproduced}\nscanned=${unique.length}\nreplayed=${selected.length}\n`,
         { append: true },
       );
     }

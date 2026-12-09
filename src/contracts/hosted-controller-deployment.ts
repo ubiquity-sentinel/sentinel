@@ -776,7 +776,7 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       if: GATEWAY_MONITOR_ADMISSION +
         " && needs.collect.result == 'success' && needs.collect.outputs.findings_json != '' && " +
         "(needs.collect.outputs.qualifies == 'true' || (needs.replay.result == 'success' && " +
-        "needs.replay.outputs.selected != '0'))",
+        "needs.replay.outputs.scanned != '0'))",
     },
   },
   "gateway-source-verify.yml": {
