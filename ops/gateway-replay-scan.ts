@@ -183,6 +183,10 @@ export function isCachedNonReplayableClass(value: string): boolean {
   return value !== "not_reproduced" && value !== "reproduced";
 }
 
+export function isCachedReplayableClass(value: string): boolean {
+  return value === "not_reproduced";
+}
+
 export function pruneStateEntries(
   entries: Readonly<Record<string, StoredStateEntryV2>>,
   nowMs: number,
@@ -734,11 +738,13 @@ async function classifyCaptures(
   nonReplayable: Record<string, number>;
   sample: NonReplayableSampleV1[];
   skippedJudged: number;
+  cachedReplayable: number;
 }> {
   const replayable: ReplayableCapture[] = [];
   const nonReplayable: Record<string, number> = {};
   const sample: NonReplayableSampleV1[] = [];
   let skippedJudged = 0;
+  let cachedReplayable = 0;
   const addNonReplayable = (captureId: string, value: string) => {
     addCount(nonReplayable, value);
     if (sample.length < NON_REPLAYABLE_SAMPLE_LIMIT) {
@@ -751,6 +757,8 @@ async function classifyCaptures(
       skippedJudged += 1;
       if (isCachedNonReplayableClass(entry.class)) {
         addNonReplayable(capture.manifest.captureId, entry.class);
+      } else if (isCachedReplayableClass(entry.class)) {
+        cachedReplayable += 1;
       }
       continue;
     }
@@ -784,7 +792,13 @@ async function classifyCaptures(
       };
     }
   }
-  return { replayable, nonReplayable, sample, skippedJudged };
+  return {
+    replayable,
+    nonReplayable,
+    sample,
+    skippedJudged,
+    cachedReplayable,
+  };
 }
 
 async function main(): Promise<void> {
@@ -849,7 +863,7 @@ async function main(): Promise<void> {
   const classified = await classifyCaptures(unique, state, key.bytes, nowMs);
   const ranked = rankReplayCandidates(classified.replayable);
   const selected = ranked.slice(0, limit);
-  const replayable = ranked.length;
+  const replayable = ranked.length + classified.cachedReplayable;
   const tempRoot = (env("RUNNER_TEMP") ?? "/tmp") +
     "/sentinel-gateway-replay-" +
     String(nowMs) + "-" + String(Deno.pid);

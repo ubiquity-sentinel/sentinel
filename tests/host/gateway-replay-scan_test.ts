@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   isCachedNonReplayableClass,
+  isCachedReplayableClass,
   pruneStateEntries,
   rankReplayCandidates,
   replayKeyState,
@@ -64,6 +65,11 @@ Deno.test("only permanent non-replayable classes are cached", () => {
   );
   assert.equal(isCachedNonReplayableClass("not_reproduced"), false);
   assert.equal(isCachedNonReplayableClass("reproduced"), false);
+  assert.equal(isCachedReplayableClass("not_reproduced"), true);
+  assert.equal(
+    isCachedReplayableClass("recorded_transport_unavailable"),
+    false,
+  );
 });
 
 Deno.test("consumer terminal verdicts cache except reproduced and transient failures", () => {
