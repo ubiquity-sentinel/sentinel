@@ -185,7 +185,7 @@ function replayReport(results: ReplayResultFixture[]) {
     version: 2,
     window: { start_ms: START, end_ms: START + WINDOW_MS },
     key_status: "ready",
-    scanned: 4,
+    scanned: results.length,
     replayable: results.length,
     replayed: results.length,
     skipped_judged: 0,

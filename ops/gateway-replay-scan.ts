@@ -47,10 +47,12 @@ const CONSUMER_STDOUT_MAX_BYTES = 16 * 1024;
 const CONSUMER_STDERR_MAX_BYTES = 4 * 1024;
 const STATE_FILE = "state.json";
 const MAX_STATE_ENTRIES = 2_048;
+export const MAX_STATE_BYTES = 1024 * 1024;
 const NON_REPLAYABLE_SAMPLE_LIMIT = 12;
 const CONSUMER_UNAVAILABLE = "consumer_source_unavailable";
 const CURSOR = /^[A-Za-z0-9_-]+={0,2}$/;
 const CAPTURE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const CLASS = /^[a-z0-9_]{1,64}$/;
 const SHA = /^[0-9a-f]{40}$/;
 const AUTH_HEADER_NAMES = new Set([
   "authorization",
@@ -65,17 +67,10 @@ const PERMANENT_NON_REPLAYABLE = new Set([
   "request_body_oversized",
   "request_body_not_utf8",
   "request_body_not_json",
-  "unsupported",
-  "expired",
 ]);
-const TRANSIENT_UNAVAILABLE_CLASSES = new Set([
-  "consumer_source_unavailable",
-  "decrypt_failed",
-  "consumer_failed",
-  "consumer_stderr",
-  "consumer_unavailable",
-  "consumer_spawn",
-  "consumer_spawn_denied",
+const CACHE_CLASSES = new Set([
+  ...PERMANENT_NON_REPLAYABLE,
+  "not_reproduced",
 ]);
 
 export type ReplayVerdict =
@@ -170,17 +165,12 @@ export function shouldCacheNonReplayableClass(value: string): boolean {
   return PERMANENT_NON_REPLAYABLE.has(value);
 }
 
-export function shouldCacheConsumerVerdict(
-  verdict: ReplayVerdict,
-  value: string,
-): boolean {
-  return verdict === "not_reproduced" || verdict === "unsupported" ||
-    verdict === "expired" ||
-    (verdict === "unavailable" && !TRANSIENT_UNAVAILABLE_CLASSES.has(value));
+export function shouldCacheConsumerVerdict(verdict: ReplayVerdict): boolean {
+  return verdict === "not_reproduced";
 }
 
 export function isCachedNonReplayableClass(value: string): boolean {
-  return value !== "not_reproduced" && value !== "reproduced";
+  return PERMANENT_NON_REPLAYABLE.has(value);
 }
 
 export function isCachedReplayableClass(value: string): boolean {
@@ -320,23 +310,9 @@ function statePath(stateDir: string): string {
   return stateDir + "/" + STATE_FILE;
 }
 
-async function readState(
-  stateDir: string,
-  nowMs: number,
-): Promise<StoredStateV2> {
+export function parseStoredState(raw: string, nowMs: number): StoredStateV2 {
   const empty = (): StoredStateV2 => ({ version: 2, entries: {} });
-  let raw: string;
-  try {
-    raw = await Deno.readTextFile(statePath(stateDir));
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) {
-      return empty();
-    }
-    if (isPermissionFailure(error)) {
-      throw new ReplayFailure("permission_denied_read");
-    }
-    throw new ReplayFailure("state_dir_read");
-  }
+  if (raw.length > MAX_STATE_BYTES) return empty();
   try {
     const parsed = record(JSON.parse(raw));
     const entries: Record<string, StoredStateEntryV2> = {};
@@ -344,20 +320,22 @@ async function readState(
       for (const [id, value] of Object.entries(record(parsed.entries))) {
         insist(CAPTURE_ID.test(id), "state_capture_id");
         const entry = record(value);
-        entries[id] = {
-          class: text(entry.class, 64),
-          expires_at_ms: integer(entry.expires_at_ms, Number.MAX_SAFE_INTEGER),
-        };
+        const className = text(entry.class, 64);
+        const expiresAt = integer(
+          entry.expires_at_ms,
+          Number.MAX_SAFE_INTEGER,
+        );
+        if (!CACHE_CLASSES.has(className)) continue;
+        entries[id] = { class: className, expires_at_ms: expiresAt };
       }
     } else if (parsed.version === 1) {
       for (const [id, value] of Object.entries(record(parsed.verdicts))) {
         insist(CAPTURE_ID.test(id), "state_capture_id");
         const entry = record(value);
-        entries[id] = {
-          class: text(entry.class, 64),
-          expires_at_ms: integer(entry.at_ms, Number.MAX_SAFE_INTEGER) +
-            7 * 24 * 60 * 60 * 1000,
-        };
+        if (text(entry.verdict, 32) !== "not_reproduced") continue;
+        const expiresAt = integer(entry.at_ms, Number.MAX_SAFE_INTEGER) +
+          7 * 24 * 60 * 60 * 1000;
+        entries[id] = { class: "not_reproduced", expires_at_ms: expiresAt };
       }
     } else {
       throw new ReplayFailure("state_version");
@@ -372,6 +350,25 @@ async function readState(
     }
     throw error;
   }
+}
+
+async function readState(
+  stateDir: string,
+  nowMs: number,
+): Promise<StoredStateV2> {
+  let raw: string;
+  try {
+    raw = await Deno.readTextFile(statePath(stateDir));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      return { version: 2, entries: {} };
+    }
+    if (isPermissionFailure(error)) {
+      throw new ReplayFailure("permission_denied_read");
+    }
+    throw new ReplayFailure("state_dir_read");
+  }
+  return parseStoredState(raw, nowMs);
 }
 
 async function writeState(
@@ -565,6 +562,7 @@ async function runConsumer(
     insist(parsed.version === 1, "consumer_version");
     const verdict = text(parsed.verdict, 32) as ReplayVerdict;
     const classification = text(parsed.class, 64);
+    insist(CLASS.test(classification), "consumer_class");
     insist(
       verdict === "reproduced" || verdict === "not_reproduced" ||
         verdict === "unavailable" ||
@@ -863,7 +861,8 @@ async function main(): Promise<void> {
   const classified = await classifyCaptures(unique, state, key.bytes, nowMs);
   const ranked = rankReplayCandidates(classified.replayable);
   const selected = ranked.slice(0, limit);
-  const replayable = ranked.length + classified.cachedReplayable;
+  const replayable = classified.replayable.length +
+    classified.cachedReplayable;
   const tempRoot = (env("RUNNER_TEMP") ?? "/tmp") +
     "/sentinel-gateway-replay-" +
     String(nowMs) + "-" + String(Deno.pid);
@@ -898,14 +897,9 @@ async function main(): Promise<void> {
         release_sha: observed.releaseSha,
         route: observed.route,
       });
-      if (shouldCacheConsumerVerdict(observed.verdict, observed.class)) {
-        const cacheClass = observed.verdict === "not_reproduced"
-          ? "not_reproduced"
-          : observed.verdict === "unsupported" || observed.verdict === "expired"
-          ? observed.verdict
-          : observed.class;
+      if (shouldCacheConsumerVerdict(observed.verdict)) {
         state.entries[capture.manifest.captureId] = {
-          class: cacheClass,
+          class: "not_reproduced",
           expires_at_ms: capture.manifest.expiresAt,
         };
       }

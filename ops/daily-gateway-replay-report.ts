@@ -172,7 +172,7 @@ export function parseReplayReport(input: unknown): ReplayReportV1 {
     nonReplayable[name] = count;
     nonReplayableTotal += count;
   }
-  insist(nonReplayableTotal + replayable <= scanned);
+  insist(nonReplayableTotal + replayable === scanned);
   insist(
     Array.isArray(value.non_replayable_sample) &&
       value.non_replayable_sample.length <= 12,

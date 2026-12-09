@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import {
   isCachedNonReplayableClass,
   isCachedReplayableClass,
+  MAX_STATE_BYTES,
+  parseStoredState,
   pruneStateEntries,
   rankReplayCandidates,
   replayKeyState,
@@ -40,15 +42,15 @@ Deno.test("replay candidates rank newest first and keep one capture per incident
   );
 });
 
-Deno.test("only permanent non-replayable classes are cached", () => {
+Deno.test("only immutable non-replayable classes are cached", () => {
   for (
     const value of [
       "capture_incomplete",
       "upstream_trace_empty",
       "upstream_trace_truncated",
+      "request_body_oversized",
+      "request_body_not_utf8",
       "request_body_not_json",
-      "unsupported",
-      "expired",
     ]
   ) assert.equal(shouldCacheNonReplayableClass(value), true, value);
   for (
@@ -57,11 +59,13 @@ Deno.test("only permanent non-replayable classes are cached", () => {
       "consumer_source_unavailable",
       "consumer_failed",
       "consumer_spawn_denied",
+      "unsupported",
+      "expired",
     ]
   ) assert.equal(shouldCacheNonReplayableClass(value), false, value);
   assert.equal(
     isCachedNonReplayableClass("recorded_transport_unavailable"),
-    true,
+    false,
   );
   assert.equal(isCachedNonReplayableClass("not_reproduced"), false);
   assert.equal(isCachedNonReplayableClass("reproduced"), false);
@@ -72,39 +76,74 @@ Deno.test("only permanent non-replayable classes are cached", () => {
   );
 });
 
-Deno.test("consumer terminal verdicts cache except reproduced and transient failures", () => {
-  assert.equal(shouldCacheConsumerVerdict("not_reproduced", "completed"), true);
-  assert.equal(
-    shouldCacheConsumerVerdict(
-      "unsupported",
-      "provider_projection_unsupported",
-    ),
-    true,
-  );
-  assert.equal(shouldCacheConsumerVerdict("expired", "source_expired"), true);
-  assert.equal(
-    shouldCacheConsumerVerdict(
+Deno.test("only non-reproduced consumer verdicts are cached", () => {
+  assert.equal(shouldCacheConsumerVerdict("not_reproduced"), true);
+  for (
+    const verdict of [
+      "reproduced",
       "unavailable",
-      "recorded_transport_unavailable",
+      "expired",
+      "unsupported",
+    ] as const
+  ) assert.equal(shouldCacheConsumerVerdict(verdict), false, verdict);
+});
+
+Deno.test("stored state drops unknown classes and malformed files", () => {
+  const now = 1_000;
+  const parsed = parseStoredState(
+    JSON.stringify({
+      version: 2,
+      entries: {
+        keep: { class: "not_reproduced", expires_at_ms: now + 10 },
+        permanent: { class: "capture_incomplete", expires_at_ms: now + 10 },
+        injection: { class: "payload\nSECRET", expires_at_ms: now + 10 },
+        limitation: {
+          class: "recorded_transport_unavailable",
+          expires_at_ms: now + 10,
+        },
+        expired: { class: "capture_incomplete", expires_at_ms: now },
+      },
+    }),
+    now,
+  );
+  assert.deepEqual(Object.keys(parsed.entries).sort(), ["keep", "permanent"]);
+  assert.deepEqual(parseStoredState("{not json", now), {
+    version: 2,
+    entries: {},
+  });
+  assert.deepEqual(
+    parseStoredState(
+      '{"version":2,"entries":{}}' + " ".repeat(MAX_STATE_BYTES),
+      now,
     ),
-    true,
+    { version: 2, entries: {} },
   );
-  assert.equal(
-    shouldCacheConsumerVerdict("reproduced", "premature_eof"),
-    false,
+});
+
+Deno.test("v1 state migrates only judged not-reproduced captures", () => {
+  const now = 1_000;
+  const parsed = parseStoredState(
+    JSON.stringify({
+      version: 1,
+      verdicts: {
+        judged: { verdict: "not_reproduced", class: "completed", at_ms: now },
+        unsupported: {
+          verdict: "unsupported",
+          class: "provider_projection_unsupported",
+          at_ms: now,
+        },
+        reproduced: {
+          verdict: "reproduced",
+          class: "premature_eof",
+          at_ms: now,
+        },
+      },
+    }),
+    now,
   );
-  assert.equal(
-    shouldCacheConsumerVerdict("unavailable", "consumer_failed"),
-    false,
-  );
-  assert.equal(
-    shouldCacheConsumerVerdict("unavailable", "consumer_spawn_denied"),
-    false,
-  );
-  assert.equal(
-    shouldCacheConsumerVerdict("unavailable", "decrypt_failed"),
-    false,
-  );
+  assert.deepEqual(parsed.entries, {
+    judged: { class: "not_reproduced", expires_at_ms: now + 604_800_000 },
+  });
 });
 
 Deno.test("state cache prunes expired ids and applies a bounded size", () => {
@@ -181,6 +220,28 @@ Deno.test("replay report refuses inconsistent aggregate bounds", () => {
         unsupported: 0,
       },
       non_replayable: { capture_incomplete: 1 },
+      non_replayable_sample: [],
+      results: [],
+      consumer_sha256: "c".repeat(64),
+    })
+  );
+  assert.throws(() =>
+    parseReplayReport({
+      version: 2,
+      window: { start_ms: 100, end_ms: 200 },
+      key_status: "ready",
+      scanned: 3,
+      replayable: 2,
+      replayed: 0,
+      skipped_judged: 0,
+      counts: {
+        reproduced: 0,
+        not_reproduced: 0,
+        unavailable: 0,
+        expired: 0,
+        unsupported: 0,
+      },
+      non_replayable: {},
       non_replayable_sample: [],
       results: [],
       consumer_sha256: "c".repeat(64),
