@@ -35,10 +35,13 @@ import {
 } from "./client-live-inputs.ts";
 import { createDeadline } from "./http.ts";
 
+/** Two chunks per repository keep the four-repository pass at eight reads. */
+const LIVE_INPUTS_CHUNK_CONCURRENCY = 2;
+
 export class GitHubApiClient extends GitHubClientCiEvidence {
   /**
    * Batched live inputs of this repository's live work records (issue #326):
-   * one read-only GraphQL request per bounded chunk, through the same
+   * bounded concurrent read-only GraphQL chunks, through the same
    * authenticated gate, deadline, cooldown and typed error mapping as every
    * other GraphQL read. Exhaustive: one failed chunk fails the whole read
    * (never a partial or empty success). A transient gateway response gets
@@ -60,23 +63,42 @@ export class GitHubApiClient extends GitHubClientCiEvidence {
       return portError("invalid", "live inputs request is invalid");
     }
     const parts: LiveInputsV1[] = [];
-    for (const chunk of chunks) {
-      const raw = await this.readLiveInputsChunk(chunk);
-      if (raw.status === "error") {
-        return portError(raw.error.kind, raw.error.detail, raw.error.rateLimit);
-      }
-      if (raw.status === "lost") {
-        return portError("unavailable", "GitHub API request failed");
-      }
-      if (raw.response.status !== 200) {
-        return portError(...this.mapError(raw.response));
-      }
-      const parsed = parseWire(
-        raw.response,
-        (value) => parseLiveInputsChunk(value, chunk),
+    for (let start = 0; start < chunks.length;) {
+      // Probe first: an outage must still fail after one chunk, not fan out
+      // over the hot tier. Once it answers, overlap independent chunk reads.
+      const width = start === 0 ? 1 : LIVE_INPUTS_CHUNK_CONCURRENCY;
+      const reads = await Promise.allSettled(
+        chunks.slice(start, start + width).map(
+          async (chunk): Promise<PortResultV1<LiveInputsV1>> => {
+            const raw = await this.readLiveInputsChunk(chunk);
+            if (raw.status === "error") {
+              return portError(
+                raw.error.kind,
+                raw.error.detail,
+                raw.error.rateLimit,
+              );
+            }
+            if (raw.status === "lost") {
+              return portError("unavailable", "GitHub API request failed");
+            }
+            if (raw.response.status !== 200) {
+              return portError(...this.mapError(raw.response));
+            }
+            return parseWire(
+              raw.response,
+              (value) => parseLiveInputsChunk(value, chunk),
+            );
+          },
+        ),
       );
-      if (!parsed.ok) return parsed;
-      parts.push(parsed.value);
+      // Drain the whole wave even on an error or throw before returning to
+      // the caller's REST fallback. Never return a partial batch as success.
+      for (const read of reads) {
+        if (read.status === "rejected") throw read.reason;
+        if (!read.value.ok) return read.value;
+        parts.push(read.value.value);
+      }
+      start += width;
     }
     return portOk(mergeLiveInputs(parts));
   }
