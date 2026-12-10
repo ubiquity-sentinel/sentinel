@@ -76,11 +76,16 @@ function matrixPlaceholder(
   return { literals };
 }
 
-/** Whether `name` has the placeholder's literal segments in order. */
+/**
+ * Whether `name` has the placeholder's literal segments in order. A name made
+ * only of expressions has no literal family to match; it covers nothing even
+ * though every empty prefix and suffix would otherwise match.
+ */
 function matchesPlaceholder(
   name: string,
   placeholder: MatrixPlaceholderV1,
 ): boolean {
+  if (!placeholder.literals.some((literal) => literal.length > 0)) return false;
   const [first, ...rest] = placeholder.literals;
   if (!name.startsWith(first)) return false;
   let offset = first.length;

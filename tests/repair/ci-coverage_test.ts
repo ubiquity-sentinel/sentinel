@@ -101,6 +101,18 @@ Deno.test("CI coverage: a skipped matrix placeholder covers the base suite's con
   assert.deepEqual(missingExpectedChecks(head, base), []);
 });
 
+Deno.test("CI coverage: a skipped placeholder with no literal segment covers no unrelated jobs", () => {
+  const base = [
+    suiteCheck("lint", BASE, 20, T0),
+    suiteCheck("build", BASE, 20, T0),
+  ];
+  const head = [
+    suiteCheck("lint", HEAD, 10, T0),
+    skippedMatrixPlaceholder("${{ matrix.target }}"),
+  ];
+  assert.deepEqual(missingExpectedChecks(head, base), ["build"]);
+});
+
 Deno.test("CI coverage: a skipped placeholder with a different prefix or suffix covers nothing", () => {
   const base = [
     suiteCheck("Discover robustness targets", BASE, 20, T0),
