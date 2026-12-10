@@ -276,11 +276,14 @@ Deno.test("private gating: the paced cycle and the weekly sync run on the privat
   const order = [
     /for status in queued in_progress; do/,
     /supervisor\.yml\/runs\?status=\$status&per_page=1/,
+    /budget="\$\{SENTINEL_PRIVATE_ACTIONS_BUDGET_USD:-12\}"/,
+    /days=\$\(date -u -d "\$month \+1 month -1 day" \+%d/,
+    /allowance=\$\(awk -v budget="\$budget"/,
     /\nrequire_idle_supervisor\nlauncher=/,
     /check_name=test-local&filter=latest/,
     /used=\$\(bash ops\/private-actions-minutes.sh "\$month" 2>&1\)/,
-    /if \[ "\$used" -ge "\$allowance" \]; then/,
-    /\nrequire_idle_supervisor\necho "\$budget decision=dispatch"/,
+    /if awk -v used="\$used" -v allowance="\$allowance"/,
+    /\nrequire_idle_supervisor\necho "\$budget_line decision=dispatch"/,
     /gh workflow run supervisor\.yml --repo "\$GH_REPO" --ref sentinel-supervisor/,
   ].map((pattern) => run.search(pattern));
   assert.ok(order.every((at) => at >= 0), JSON.stringify(order));

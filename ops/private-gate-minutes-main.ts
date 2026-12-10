@@ -11,8 +11,8 @@ import { privateGateRead } from "../src/github/private-gate-read.ts";
 import { mintPrivateGateAppTokenV1 } from "../src/host/private-gate-token.ts";
 import { readPrivateGateMonthMinutes } from "./private-gate-minutes.ts";
 
-export const PRIVATE_GATE_MONTH_MINUTES_PARTIAL =
-  "gate monthly Actions minutes estimate is partial";
+export const PRIVATE_GATE_MONTH_SPEND_PARTIAL =
+  "gate monthly Actions spend estimate is partial";
 
 export interface EnrolledGateMinutes {
   minutes: number;

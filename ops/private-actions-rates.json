@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "defaultBudgetUsd": "12",
+  "runnerUsdPerMinute": {
+    "linux-x64": "0.006",
+    "linux-arm64": "0.005",
+    "linux-arm64-26": "0.005",
+    "macos-arm64": "0.062"
+  },
+  "gateWeightedMinuteUsd": "0.0062"
+}

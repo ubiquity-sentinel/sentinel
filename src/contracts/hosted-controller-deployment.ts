@@ -798,17 +798,18 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       profileSwitch: "privateCadence",
       if: PRIVATE,
       repositoryFields: {
-        "steps[Start a supervisor cycle within the accrued allowance].env.GH_REPO":
+        "steps[Start a supervisor cycle within the accrued dollar budget].env.GH_REPO":
           REPOSITORY,
-        "steps[Start a supervisor cycle within the accrued allowance].run": [
-          'active=$(gh api "repos/$GH_REPO/actions/workflows/supervisor.yml/runs?status=$status&per_page=1" ' +
-          '--jq .total_count 2>/dev/null) || none "$status supervisor runs are unreadable"',
-          'ci=$(gh api "repos/$GH_REPO/commits/$launcher/check-runs?check_name=test-local&filter=latest&per_page=100" ' +
-          '--jq \'[.check_runs[] | select(.app.slug == "github-actions")] | if length > 0 and all(.status == ' +
-          '"completed" and .conclusion == "success") then "green" else "not_green" end\' 2>/dev/null) || none ' +
-          '"the launcher\'s checks are unreadable"',
-          'gh workflow run supervisor.yml --repo "$GH_REPO" --ref sentinel-supervisor',
-        ],
+        "steps[Start a supervisor cycle within the accrued dollar budget].run":
+          [
+            'active=$(gh api "repos/$GH_REPO/actions/workflows/supervisor.yml/runs?status=$status&per_page=1" ' +
+            '--jq .total_count 2>/dev/null) || none "$status supervisor runs are unreadable"',
+            'ci=$(gh api "repos/$GH_REPO/commits/$launcher/check-runs?check_name=test-local&filter=latest&per_page=100" ' +
+            '--jq \'[.check_runs[] | select(.app.slug == "github-actions")] | if length > 0 and all(.status == ' +
+            '"completed" and .conclusion == "success") then "green" else "not_green" end\' 2>/dev/null) || none ' +
+            '"the launcher\'s checks are unreadable"',
+            'gh workflow run supervisor.yml --repo "$GH_REPO" --ref sentinel-supervisor',
+          ],
       },
     },
   },

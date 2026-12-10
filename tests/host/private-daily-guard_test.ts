@@ -1,6 +1,7 @@
 /**
- * Execute the private workflow's pacing step with fake gh, git and date on
- * PATH. The real shell must dispatch only after complete, usable reads.
+ * Execute the private workflow's pacing step with fake gh, git, date and
+ * deno on PATH. The real shell must dispatch only after complete, usable
+ * dollar reads.
  */
 import assert from "node:assert/strict";
 import { parse } from "@std/yaml";
@@ -20,36 +21,31 @@ async function guardScript(): Promise<string> {
   return String(step.run);
 }
 
-// Return the projected API values, including partial stdout and a diagnostic
-// when a later page fails. The active-run URLs have no age or ref filter.
 const FAKE_GH = `#!/bin/bash
 if [ "$1" = workflow ]; then
   printf '%s\\n' "$*" >> "$LOG"
   exit 0
 fi
-shift
+if [ "$1" = api ]; then shift; fi
 if [ "$1" = --paginate ]; then shift; fi
-case "$1" in
-  *"supervisor.yml/runs?status=queued&per_page=1")
-    answer="$QUEUED"
-    if [ -f "$LOG.billed" ]; then answer="$QUEUED_AFTER_BILLING"; fi
+if [ "$1" = --slurp ]; then shift; fi
+case "$*" in
+  *"settings/billing/usage"*)
+    if [[ "$BILLING" = fail ]]; then exit 1; fi
+    printf '%s\\n' "[{\\"usageItems\\":[{\\"product\\":\\"actions\\",\\"sku\\":\\"Actions Linux\\",\\"grossAmount\\":\\"$SPEND\\"}]}]"
     ;;
-  *"supervisor.yml/runs?status=in_progress&per_page=1") answer="$IN_PROGRESS";;
+  *"supervisor.yml/runs?status=queued&per_page=1"*)
+    if [ -f "$LOG.checked" ]; then answer="$QUEUED_AFTER_BILLING"; else : > "$LOG.checked"; answer="$QUEUED"; fi
+    ;;
+  *"supervisor.yml/runs?status=in_progress&per_page=1"*) answer="$IN_PROGRESS";;
   *"/check-runs?"*) answer="$CI";;
-  *"supervisor.yml/runs?created=%3E%3D$MONTH&per_page=100") answer="$SUPERVISOR_IDS";;
-  *"ci.yml/runs?created=%3E%3D$MONTH&per_page=100") answer="$CI_IDS";;
-  *"agent-jobs.yml/runs?created=%3E%3D$MONTH&per_page=100") answer="$AGENT_IDS";;
-  *"agent-jobs-cleanup.yml/runs?created=%3E%3D$MONTH&per_page=100") answer="$CLEANUP_IDS";;
-  *"/actions/runs/31/jobs?"*)
-    printf '%s\n' "$AGENT_JOBS" | jq -r "$3"
-    exit "$?"
-    ;;
+  *"supervisor.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$SUPERVISOR_IDS";;
+  *"ci.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$CI_IDS";;
+  *"agent-jobs.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$AGENT_IDS";;
+  *"agent-jobs-cleanup.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$CLEANUP_IDS";;
+  *"private-daily.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$DAILY_IDS";;
+  *"private-sync.yml/runs?created=%3E%3D$MONTH&per_page=100"*) answer="$SYNC_IDS";;
   *"/actions/runs/"*"/jobs?"*) answer="$JOBS";;
-  *"private-daily.yml/runs?created=%3E%3D$MONTH&per_page=1") answer="$DAILY_COUNT";;
-  *"private-sync.yml/runs?created=%3E%3D$MONTH&per_page=1")
-    answer="$SYNC_COUNT"
-    : > "$LOG.billed"
-    ;;
   *) echo "unexpected gh $*" >&2; exit 2;;
 esac
 case "$answer" in
@@ -60,24 +56,39 @@ printf '%s\\n' "$answer"
 `;
 
 const FAKE_DATE = `#!/bin/bash
-[ "$*" = "-u +%F" ] || exit 2
-[ "$TODAY" != fail ] || exit 1
-printf '%s\\n' "$TODAY"
+if [ "$1" = "-u" ] && [ "$2" = "+%F" ]; then
+  [ "$TODAY" != fail ] || exit 1
+  printf '%s\\n' "$TODAY"
+  exit 0
+fi
+if [ "$1" = "-u" ] && [ "$2" = "-d" ] && [ "$4" = "+%d" ]; then
+  case "$3" in
+    2026-10-01*) printf '31\\n';;
+    2026-11-01*) printf '30\\n';;
+    2026-12-01*) printf '31\\n';;
+    *) exit 2;;
+  esac
+  exit 0
+fi
+exit 2
 `;
 
 const OK = {
   TODAY: "2026-11-02",
+  BUDGET: "12",
+  SPEND: "0.030000",
+  BILLING: "ok",
   QUEUED: "0",
   QUEUED_AFTER_BILLING: "0",
   IN_PROGRESS: "0",
   CI: "green",
-  SUPERVISOR_IDS: "11\n12",
-  CI_IDS: "21",
+  SUPERVISOR_IDS: "",
+  CI_IDS: "",
   AGENT_IDS: "",
   CLEANUP_IDS: "",
-  JOBS: "30\n5",
-  DAILY_COUNT: "3",
-  SYNC_COUNT: "3",
+  DAILY_IDS: "",
+  SYNC_IDS: "",
+  JOBS: "",
 };
 
 async function run(scenario: Record<string, string>) {
@@ -109,6 +120,7 @@ async function run(scenario: Record<string, string>) {
         PATH: `${bin}:/usr/bin:/bin`,
         GH_TOKEN: "synthetic",
         GH_REPO: "ubiquity-sentinel-private/sentinel",
+        SENTINEL_PRIVATE_ACTIONS_BUDGET_USD: scenario.BUDGET ?? OK.BUDGET,
         LOG: log,
         MONTH: `${today.slice(0, 7)}-01`,
         ...OK,
@@ -155,6 +167,11 @@ Deno.test("private daily guard: any failed or malformed read ends green with one
       ["date unreadable", { TODAY: "fail" }, "the UTC date is unreadable"],
       ["day malformed", { TODAY: "2026-11-00" }, "the UTC date is unreadable"],
       [
+        "budget malformed",
+        { BUDGET: "twelve" },
+        "the monthly Actions budget is unreadable",
+      ],
+      [
         "queued runs unreadable",
         { QUEUED: "fail" },
         "queued supervisor runs are unreadable",
@@ -182,39 +199,34 @@ Deno.test("private daily guard: any failed or malformed read ends green with one
         } has no green test-local yet (running, red or absent)`,
       ],
       [
-        "later runs page failed",
-        { CI_IDS: "partial" },
-        "this month's ci.yml runs are unreadable",
+        "spend malformed",
+        { SPEND: "1e999" },
+        "unreadable month-to-date Actions spend",
       ],
       [
-        "run ID malformed",
-        { SUPERVISOR_IDS: "11\nx" },
-        "unreadable supervisor.yml run id",
-      ],
-      [
-        "later jobs page failed",
-        { JOBS: "partial" },
-        "the jobs of run 11 are unreadable",
-      ],
-      [
-        "on-demand usage is unavailable",
-        { AGENT_IDS: "partial" },
-        "this month's agent-jobs.yml runs are unreadable",
+        "billing and first run page fail",
+        { BILLING: "fail", SUPERVISOR_IDS: "fail" },
+        "this month's supervisor.yml runs are unreadable",
       ],
       [
         "job minutes malformed",
-        { JOBS: "30\nNaN" },
-        "unreadable job minutes of run 11",
+        { BILLING: "fail", SUPERVISOR_IDS: "11", JOBS: "NaN\tlinux-x64" },
+        "job minutes of run 11 are unreadable",
       ],
       [
-        "daily count unreadable",
-        { DAILY_COUNT: "fail" },
-        "this month's private-daily.yml runs are unreadable",
+        "runner rate malformed",
+        { BILLING: "fail", SUPERVISOR_IDS: "11", JOBS: "1\tunknown" },
+        "the runner rate is unreadable",
       ],
       [
-        "sync count malformed",
-        { SYNC_COUNT: "x" },
-        "unreadable private-sync.yml run count",
+        "daily run id malformed",
+        { BILLING: "fail", DAILY_IDS: "x" },
+        "unreadable private-daily.yml run id",
+      ],
+      [
+        "sync run id malformed",
+        { BILLING: "fail", SYNC_IDS: "x" },
+        "unreadable private-sync.yml run id",
       ],
     ] as const
   ) {
@@ -227,73 +239,64 @@ Deno.test("private daily guard: any failed or malformed read ends green with one
   }
 });
 
-Deno.test("private daily guard counts on-demand jobs with their runner multipliers", async () => {
-  const job = (
-    runner: string,
-    duration: string | null,
-    conclusion: string | null = "success",
-  ) => ({
-    started_at: "2026-11-01T01:00:00Z",
-    completed_at: duration,
-    labels: [runner],
-    conclusion,
-  });
-  const result = await run({
-    AGENT_IDS: "31",
-    AGENT_JOBS: JSON.stringify({
-      jobs: [
-        job("macos-15", "2026-11-01T01:00:31Z"),
-        job("ubuntu-24.04-arm", "2026-11-01T01:01:01Z"),
-        job("ubuntu-latest", "2026-11-01T01:00:03Z"),
-        job("unknown", "2026-11-01T01:03:00Z", "skipped"),
-        job("macos-15", null, null),
-      ],
-    }),
-  });
-  assert.equal(result.code, 0, result.out);
-  assert.deepEqual(result.dispatches, []);
-  assert.equal(
-    result.out,
-    "no cycle: month-to-date billed minutes (estimate): used=124 allowance=120 decision=hold\n",
-  );
-});
-
-Deno.test("private daily guard: bills the same inputs and paces dispatch within the monthly cap", async (t) => {
-  // Default usage: 3 runs x (30 + 5) job minutes + 3 daily + 3 sync.
+Deno.test("private daily guard: prices the same dollar inputs and pro-rates the monthly budget", async (t) => {
   for (
     const [name, scenario, used, allowance, decision] of [
-      ["day one holds this usage", { TODAY: "2026-11-01" }, 111, 60, "hold"],
-      ["unused allowance carries into day two", {}, 111, 120, "dispatch"],
-      ["one minute under day two", { DAILY_COUNT: "11" }, 119, 120, "dispatch"],
       [
-        "own runs bring usage to allowance",
-        { DAILY_COUNT: "12" },
-        120,
-        120,
+        "day one holds this usage",
+        { TODAY: "2026-11-01", SPEND: "0.500000" },
+        "0.500000",
+        "0.400000",
         "hold",
       ],
-      ["one minute over day two", { DAILY_COUNT: "13" }, 121, 120, "hold"],
-      ["zero-padded UTC day", { TODAY: "2026-11-08" }, 111, 480, "dispatch"],
       [
-        "day 31 one minute below the cap",
-        { TODAY: "2026-12-31", JOBS: "598", DAILY_COUNT: "2" },
-        1799,
-        1800,
+        "unused allowance carries into day two",
+        { SPEND: "0.500000" },
+        "0.500000",
+        "0.800000",
+        "dispatch",
+      ],
+      [
+        "one micro-dollar under day two",
+        { SPEND: "0.799999" },
+        "0.799999",
+        "0.800000",
+        "dispatch",
+      ],
+      [
+        "own usage reaches the allowance",
+        { SPEND: "0.800000" },
+        "0.800000",
+        "0.800000",
+        "hold",
+      ],
+      [
+        "day 31 one micro-dollar below the cap",
+        { TODAY: "2026-12-31", SPEND: "11.999999" },
+        "11.999999",
+        "12.000000",
         "dispatch",
       ],
       [
         "day 31 at the cap",
-        { TODAY: "2026-12-31", JOBS: "598" },
-        1800,
-        1800,
+        { TODAY: "2026-12-31", SPEND: "12.000000" },
+        "12.000000",
+        "12.000000",
         "hold",
       ],
       [
-        "day 31 above the cap and below its daily allowance",
-        { TODAY: "2026-12-31", JOBS: "600" },
-        1806,
-        1800,
+        "zero-padded UTC day",
+        { TODAY: "2026-11-08", SPEND: "3.200000" },
+        "3.200000",
+        "3.200000",
         "hold",
+      ],
+      [
+        "custom budget",
+        { BUDGET: "300", SPEND: "10.000000" },
+        "10.000000",
+        "20.000000",
+        "dispatch",
       ],
     ] as const
   ) {
@@ -312,22 +315,41 @@ Deno.test("private daily guard: bills the same inputs and paces dispatch within 
       const prefix = decision === "hold" ? "no cycle: " : "";
       assert.equal(
         result.out,
-        `${prefix}month-to-date billed minutes (estimate): used=${used} allowance=${allowance} decision=${decision}\n`,
+        `${prefix}month-to-date Actions spend: used=\$${used} budget=\$${
+          scenario.BUDGET ?? "12"
+        } allowance=\$${allowance} decision=${decision}\n`,
       );
     });
   }
 });
 
-Deno.test("private daily guard holds when enrolled usage is partial and reports the subtotal", async () => {
+Deno.test("private daily guard falls back to the one table and bills each runner", async () => {
+  const result = await run({
+    BILLING: "fail",
+    SUPERVISOR_IDS: "11",
+    JOBS: "1\tmacos-arm64\n1\tlinux-arm64\n1\tlinux-x64",
+  });
+  assert.equal(result.code, 0, result.out);
+  assert.deepEqual(result.dispatches, [
+    "workflow run supervisor.yml --repo ubiquity-sentinel-private/sentinel --ref sentinel-supervisor",
+  ]);
+  assert.equal(
+    result.out,
+    "month-to-date Actions spend: used=$0.073000 budget=$12 allowance=$0.800000 decision=dispatch\n",
+  );
+});
+
+Deno.test("private daily guard holds when enrolled spend is partial and reports the subtotal", async () => {
   const held = await run({
     SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
     GATE_ESTIMATE: "9 complete",
+    SPEND: "0.750000",
   });
   assert.equal(held.code, 0);
   assert.deepEqual(held.dispatches, []);
   assert.equal(
     held.out,
-    "no cycle: month-to-date billed minutes (estimate): used=120 allowance=120 decision=hold\n",
+    "no cycle: month-to-date Actions spend: used=$0.805800 budget=$12 allowance=$0.800000 decision=hold\n",
   );
   const partial = await run({
     SENTINEL_PRIVATE_GATE_ENROLLMENT: "fixture enrollment",
@@ -337,7 +359,7 @@ Deno.test("private daily guard holds when enrolled usage is partial and reports 
   assert.deepEqual(partial.dispatches, []);
   assert.equal(
     partial.out,
-    "no cycle: gate monthly Actions minutes estimate is partial (measured subtotal=117)\n",
+    "no cycle: gate monthly Actions spend estimate is partial (measured subtotal=0.067200)\n",
   );
 });
 
