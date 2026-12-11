@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
+import {
+  CurrentMatrixScan,
+  type MatrixReleaseSnapshot,
+} from "../../ops/hosted-autonomy-current-scan.ts";
 import { GitMaintenanceIndex } from "../../src/state/maintenance-index.ts";
 import { DenoGitRunner } from "../../src/state/mod.ts";
+import type { GitSha } from "../../src/contracts/brands.ts";
+import { HOSTED_RUNTIME_ID } from "../../src/contracts/hosted-supervisor.ts";
 import {
+  type CurrentMatrixIndexPortV1,
+  type CurrentMatrixIndexV1,
   MAINTENANCE_INDEX_PATH,
   MAINTENANCE_INDEX_REF,
 } from "../../src/contracts/maintenance-index.ts";
@@ -18,7 +26,9 @@ import {
   ARCHIVE,
   blocked,
   captured,
+  execution,
   FIRST_RUN,
+  GENERATION,
   proof,
   walkRig,
   working,
@@ -175,6 +185,156 @@ Deno.test("current matrix cached producer reads preserve the in-flight recovery 
     assert(
       after.ok && after.value.head === saved.value.head,
       "a budget deferral must retain the authenticated cursor",
+    );
+  } finally {
+    await rig.cleanup();
+  }
+});
+
+Deno.test("current matrix cached producer read-ahead is bounded and keeps the serial result order", async () => {
+  const count = 8;
+  const head = (sequence: number) =>
+    sequence.toString(16).padStart(40, "0") as GitSha;
+  const rows = new Map<string, MatrixReleaseSnapshot>();
+  for (let sequence = 1; sequence <= count; sequence++) {
+    const saved = sequence === 1 ? null : {
+      outcome: "healthy" as const,
+      execution: execution(FIRST_RUN + sequence),
+      observedAt: T0,
+    };
+    rows.set(head(sequence), {
+      status: "found" as const,
+      head: head(sequence),
+      ref: "refs/heads/sentinel-state/release",
+      snapshot: {
+        version: "v1",
+        kind: "release_state_snapshot",
+        stateHead: sequence === 1 ? null : head(sequence - 1),
+        sequence,
+        updatedAt: T0 + sequence,
+        hostedRuntimes: [{
+          id: HOSTED_RUNTIME_ID,
+          generation: GENERATION,
+          execution: null,
+          lastExecutionProof: saved,
+        }],
+      },
+    } as unknown as MatrixReleaseSnapshot);
+  }
+  const current = rows.get(head(count))!;
+  let stored: CurrentMatrixIndexV1 | null = null;
+  let storedHead: GitSha | null = null;
+  const port: CurrentMatrixIndexPortV1 = {
+    read: () => Promise.resolve(portOk({ head: storedHead, index: stored })),
+    write: (input) => {
+      stored = structuredClone(input.index);
+      storedHead = head(count);
+      return Promise.resolve(
+        portOk({ status: "applied" as const, head: storedHead }),
+      );
+    },
+  };
+  let active = 0;
+  let maxActive = 0;
+  const readParent = async (commit: GitSha) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const row = rows.get(commit);
+    active--;
+    return row === undefined
+      ? portError("invalid", "missing historical row")
+      : portOk(row);
+  };
+  const fault = (message: string) => new Error(message);
+  const collect = async (readAhead: number) => {
+    const scan = await CurrentMatrixScan.open({
+      port,
+      current,
+      readParent,
+      fault,
+    });
+    assert(scan !== null);
+    active = 0;
+    maxActive = 0;
+    const seen: number[] = [];
+    for await (const row of scan.walk(() => true, readAhead)) {
+      seen.push(row.snapshot.sequence);
+    }
+    return { seen, maxActive };
+  };
+  const build = await CurrentMatrixScan.open({
+    port,
+    current,
+    readParent,
+    fault,
+  });
+  assert(build !== null);
+  for await (const _row of build.walk(() => true)) {
+    // The first pass records the verified range and producer locations.
+  }
+  await build.save();
+  assert(stored !== null);
+  const serial = await collect(1);
+  const readAhead = await collect(4);
+  // The cached walk yields producers newest first, exactly as the serial
+  // traversal did; only the independent read-only history reads overlap.
+  const expected = Array.from(
+    { length: count - 1 },
+    (_, index) => count - index,
+  );
+  assert.deepEqual(serial.seen, expected);
+  assert.deepEqual(readAhead.seen, expected);
+  assert.equal(serial.maxActive, 1);
+  assert(readAhead.maxActive > 1);
+  assert(readAhead.maxActive <= 4);
+});
+
+Deno.test("current matrix ordinary traversal reads cached producers with bounded read-ahead in order", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const rig = await walkRig({
+    producers: 12,
+    index,
+    rows: [working("in-flight")],
+    settlesNothing: () => true,
+    wrapState: (state) => {
+      const open = state
+        .openReleaseHistory as StateReadView["openReleaseHistory"];
+      assert(open);
+      state.openReleaseHistory = async (input: Parameters<typeof open>[0]) => {
+        const opened = await open(input);
+        if (!opened.ok) return opened;
+        const view = opened.value;
+        return portOk<ReleaseHistoryViewV1>({
+          ...view,
+          readAt: async (head) => {
+            active++;
+            maxActive = Math.max(maxActive, active);
+            try {
+              return await view.readAt(head);
+            } finally {
+              active--;
+            }
+          },
+        });
+      };
+    },
+  });
+  try {
+    const warm = await captured(rig.walk);
+    assert.equal(warm.error, null, String(warm.error));
+    const before = rig.calls.recovered.length;
+    active = 0;
+    maxActive = 0;
+    const resumed = await captured(rig.walk);
+    assert.equal(resumed.error, null, String(resumed.error));
+    assert(maxActive > 1, `expected overlapping reads, saw ${maxActive}`);
+    assert(maxActive <= 4, `read-ahead is bounded, saw ${maxActive}`);
+    // Every producer pass still consumes the newest-first traversal order.
+    assert.deepEqual(
+      rig.calls.recovered.slice(before),
+      Array.from({ length: 12 }, (_, index) => FIRST_RUN + 11 - index),
     );
   } finally {
     await rig.cleanup();

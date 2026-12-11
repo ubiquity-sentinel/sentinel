@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import type { WorkItemId } from "../../src/contracts/brands.ts";
 import type { WorkRecordV1 } from "../../src/contracts/work-record.ts";
 import {
+  RETIRED_PULLS_PER_PASS,
   retiredPullMarker,
   runHostedRetiredPullPass,
 } from "../../ops/hosted-autonomy-retired-pulls.ts";
@@ -446,4 +447,264 @@ Deno.test("retired pull: the GitHub close keeps the branch and proves closed unm
   reply = null;
   assert.equal(await reads.closePull(PR), false);
   assert.equal(await reads.closePull(0), false);
+});
+
+function retiredThroughputRecords(count: number): WorkRecordV1[] {
+  return Array.from(
+    { length: count },
+    (_, index) => {
+      const id = `issue-retired-throughput-${index}`;
+      return retiredRecord({
+        id,
+        source: { kind: "issue", id: String(100 + index), revision: HEAD },
+        related: { incidentId: null, issueNumber: 100 + index },
+        target: {
+          base: BASE,
+          branch: `sentinel/repair/${id}`,
+          checkpoint: null,
+          head: HEAD,
+          pr: 1_000 + index,
+        },
+      });
+    },
+  );
+}
+
+Deno.test("retired pulls throughput: overlap branch listings but keep closure effects serial and ordered", async () => {
+  const records = retiredThroughputRecords(RETIRED_PULLS_PER_PASS + 2);
+  const state = new MemoryState();
+  await state.writeRepair(repairSnapshot(records, []), null);
+  const writes = state.repairWrites;
+  let now = T0 + 10_000;
+  let waves = 0;
+  let active = 0;
+  let peak = 0;
+  const listed: number[] = [];
+  const effects: string[] = [];
+  const closed = new Set<number>();
+  let pending: (() => void)[] = [];
+  let effectActive = false;
+  const effect = async (tag: string) => {
+    assert.equal(active, 0, "all advisory listing reads drain before effects");
+    assert.equal(effectActive, false, "effects never overlap");
+    effectActive = true;
+    effects.push(tag);
+    await Promise.resolve();
+    effectActive = false;
+  };
+  const surface = {
+    listPullsByHeadRef: (branch: string) => {
+      const index = records.findIndex((record) =>
+        record.target.branch === branch
+      );
+      assert.notEqual(index, -1);
+      listed.push(index);
+      active++;
+      peak = Math.max(peak, active);
+      return new Promise<readonly HostedAutonomyHeadPullV1[]>((resolve) => {
+        pending.push(() => {
+          active--;
+          resolve([ownPull({ number: 1_000 + index, headRef: branch })]);
+        });
+        if (pending.length !== 1) return;
+        setTimeout(() => {
+          const wave = pending;
+          pending = [];
+          waves++;
+          now += 1_000;
+          // Completion order must not choose mutation or state order.
+          for (const finish of wave.reverse()) finish();
+        }, 0);
+      });
+    },
+    readIssueClosingCommit: async (number: number) => {
+      await effect(`issue:${number}`);
+      return { open: false, closingCommit: CLOSING };
+    },
+    closePull: async (number: number) => {
+      assert.equal(
+        effects.at(-1),
+        `issue:${number - 900}`,
+        "the source issue is rechecked immediately before closing",
+      );
+      await effect(`close:${number}`);
+      closed.add(number);
+      return true;
+    },
+    commentIssue: async (number: number) => {
+      assert.ok(closed.has(number));
+      await effect(`comment:${number}`);
+      return true;
+    },
+  } as unknown as HostedAutonomyGitHubV1;
+  const deps = {
+    state,
+    clock: { now: () => now },
+    githubFor: () => surface,
+  } as unknown as HostedAutonomyDepsV1;
+  const result = await runHostedRetiredPullPass(deps);
+  assert.equal(
+    waves,
+    3,
+    "ten listings need three four-read waves, not ten serial round trips",
+  );
+  assert.equal(peak, 4, "read-only listing concurrency is bounded");
+  assert.deepEqual(listed, Array.from({ length: 10 }, (_, index) => index));
+  assert.deepEqual(
+    effects,
+    records.slice(0, 10).flatMap((record) => [
+      `issue:${record.related.issueNumber}`,
+      `close:${record.target.pr}`,
+      `comment:${record.target.pr}`,
+    ]),
+  );
+  assert.equal(state.repairWrites, writes + 1, "one expected-head state write");
+  assert.ok(result.includes("retired-pull:recorded=10"), result.join());
+  assert.equal(
+    state.repair!.work.filter((record) =>
+      record.retiredPullClosure?.outcome === "closed"
+    ).length,
+    10,
+  );
+  assert.equal(now - (T0 + 10_000), 3_000);
+  assert.deepEqual(
+    state.repair!.reservations,
+    [],
+    "no admission or accounting effects",
+  );
+});
+
+Deno.test("retired pulls throughput: failed listings remain unavailable while other records settle", async () => {
+  const records = retiredThroughputRecords(6);
+  const state = new MemoryState();
+  await state.writeRepair(repairSnapshot(records, []), null);
+  const closed: number[] = [];
+  const surface = {
+    listPullsByHeadRef: async (branch: string) => {
+      const index = records.findIndex((record) =>
+        record.target.branch === branch
+      );
+      await Promise.resolve();
+      if (index === 0) throw new Error("listing unavailable");
+      if (index === 1) return null;
+      return [ownPull({ number: 1_000 + index, headRef: branch })];
+    },
+    readIssueOpen: () => Promise.resolve(false),
+    closePull: (number: number) => {
+      closed.push(number);
+      return Promise.resolve(true);
+    },
+    commentIssue: () => Promise.resolve(true),
+  } as unknown as HostedAutonomyGitHubV1;
+  const deps = {
+    state,
+    clock: { now: () => T0 + 10_000 },
+    githubFor: () => surface,
+  } as unknown as HostedAutonomyDepsV1;
+  const actions = await runHostedRetiredPullPass(deps);
+  assert.deepEqual(closed, [1002, 1003, 1004, 1005]);
+  for (const index of [0, 1]) {
+    assert.ok(
+      actions.includes(
+        `retired-pull:${records[index].id}:pr=${
+          1000 + index
+        }:listing_unreadable`,
+      ),
+    );
+    assert.equal(state.repair!.work[index].retiredPullClosure, undefined);
+  }
+  assert.ok(actions.includes("retired-pull:recorded=4"));
+  assert.ok(actions.includes("retired-pull:backoff=2"));
+  assert.equal(state.repairWrites, 2);
+});
+
+Deno.test("retired pulls throughput: a passed deadline drains in-flight listings without starting more work", async () => {
+  const records = retiredThroughputRecords(6);
+  const state = new MemoryState();
+  await state.writeRepair(repairSnapshot(records, []), null);
+  let now = T0 + 10_000;
+  const deadline = now + 1_000;
+  let reads = 0;
+  let effects = 0;
+  const finishes: (() => void)[] = [];
+  const surface = {
+    listPullsByHeadRef: () => {
+      reads++;
+      return new Promise<readonly HostedAutonomyHeadPullV1[]>((resolve) => {
+        finishes.push(() => resolve([]));
+        if (finishes.length === 4) {
+          now = deadline;
+          for (const finish of finishes) finish();
+        }
+      });
+    },
+    readIssueOpen: () => {
+      effects++;
+      return Promise.resolve(false);
+    },
+    closePull: () => {
+      effects++;
+      return Promise.resolve(true);
+    },
+    commentIssue: () => {
+      effects++;
+      return Promise.resolve(true);
+    },
+  } as unknown as HostedAutonomyGitHubV1;
+  const deps = {
+    state,
+    clock: { now: () => now },
+    githubFor: () => surface,
+  } as unknown as HostedAutonomyDepsV1;
+  assert.deepEqual(await runHostedRetiredPullPass(deps, deadline), [
+    "retired-pull:deadline",
+  ]);
+  assert.equal(reads, 4);
+  assert.equal(effects, 0);
+  assert.equal(
+    state.repairWrites,
+    1,
+    "discarded observations do not stamp or write",
+  );
+});
+
+Deno.test("retired pulls throughput: shared branches are re-read after a close instead of commented twice", async () => {
+  const first = retiredRecord();
+  const second = retiredRecord({ id: "another-retired-record" });
+  const state = new MemoryState();
+  await state.writeRepair(repairSnapshot([first, second], []), null);
+  let reads = 0;
+  let closes = 0;
+  let comments = 0;
+  const surface = {
+    listPullsByHeadRef: () => {
+      reads++;
+      return Promise.resolve([
+        ownPull({ state: closes === 0 ? "open" : "closed" }),
+      ]);
+    },
+    readIssueOpen: () => Promise.resolve(false),
+    closePull: () => {
+      closes++;
+      return Promise.resolve(true);
+    },
+    commentIssue: () => {
+      comments++;
+      return Promise.resolve(true);
+    },
+  } as unknown as HostedAutonomyGitHubV1;
+  const deps = {
+    state,
+    clock: { now: () => T0 + 10_000 },
+    githubFor: () => surface,
+  } as unknown as HostedAutonomyDepsV1;
+  const actions = await runHostedRetiredPullPass(deps);
+  assert.ok(actions.includes("retired-pull:recorded=2"), actions.join());
+  assert.equal(reads, 2);
+  assert.equal(closes, 1);
+  assert.equal(comments, 1);
+  assert.deepEqual(
+    state.repair!.work.map((record) => record.retiredPullClosure?.outcome),
+    ["closed", "closed_elsewhere"],
+  );
 });

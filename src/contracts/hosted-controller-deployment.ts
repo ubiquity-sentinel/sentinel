@@ -765,12 +765,18 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
       profileSwitch: "gatewayMonitor",
       if: GATEWAY_MONITOR_ADMISSION,
     },
+    replay: {
+      admission: "public-only",
+      profileSwitch: "gatewayMonitor",
+      if: GATEWAY_MONITOR_ADMISSION + " && needs.collect.result == 'success'",
+    },
     publish: {
       admission: "public-only",
       profileSwitch: "gatewayMonitor",
       if: GATEWAY_MONITOR_ADMISSION +
-        " && needs.collect.result == 'success' && " +
-        "needs.collect.outputs.qualifies == 'true' && needs.collect.outputs.findings_json != ''",
+        " && needs.collect.result == 'success' && needs.collect.outputs.findings_json != '' && " +
+        "(needs.collect.outputs.qualifies == 'true' || (needs.replay.result == 'success' && " +
+        "needs.replay.outputs.scanned != '0'))",
     },
   },
   "gateway-source-verify.yml": {
@@ -936,6 +942,8 @@ export const HOSTED_CONTROLLER_WORKFLOW_TABLE: Readonly<
         ...PRIVATE_GATE_MINT_INPUTS,
         "steps[private-gate-token].if": "${{ " + PRIVATE_GATE_CONFIGURED +
           " && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
+        "steps[Publish unresolved gateway incidents].if":
+          "${{ github.repository == 'ubiquity-sentinel/sentinel' && needs.prepare.outputs.executionPurpose == 'ordinary' }}",
         "steps[Run selected Sentinel runtime].env.SENTINEL_PRIVATE_GATE_ENROLLMENT":
           PRIVATE_GATE_ENROLLMENT_OR_PRESENCE_INPUT,
       },

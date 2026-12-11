@@ -67,7 +67,16 @@ export interface TargetTimingCountsV1 {
   finishMs: number;
 }
 
+const INTAKE_FAILURES = [
+  "prepare_failed",
+  "state_error",
+  "source_error",
+  "step_exception",
+] as const;
+export type MatrixIntakeFailureV1 = typeof INTAKE_FAILURES[number];
+
 export interface TargetTimingLineV1 extends TargetTimingCountsV1 {
+  intakeFailure?: MatrixIntakeFailureV1;
   kind: typeof TARGET_TIMING_KIND;
   repository: string;
 }
@@ -83,6 +92,8 @@ const TARGET_KEYS = [
   "progressMs",
   "repository",
 ].join();
+const TARGET_KEYS_WITH_FAILURE = [...TARGET_KEYS.split(","), "intakeFailure"]
+  .sort().join();
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
 
 function keysOf(value: unknown): string | null {
@@ -117,9 +128,12 @@ export function parseHostPhaseLine(value: unknown): HostPhaseLineV1 | null {
 export function parseTargetTimingLine(
   value: unknown,
 ): TargetTimingLineV1 | null {
-  if (keysOf(value) !== TARGET_KEYS) return null;
+  const keys = keysOf(value);
+  if (keys !== TARGET_KEYS && keys !== TARGET_KEYS_WITH_FAILURE) return null;
   const line = value as Record<string, unknown>;
   if (
+    (keys === TARGET_KEYS_WITH_FAILURE &&
+      !(INTAKE_FAILURES as readonly unknown[]).includes(line.intakeFailure)) ||
     line.kind !== TARGET_TIMING_KIND ||
     typeof line.repository !== "string" || !REPOSITORY.test(line.repository) ||
     !bounded(line.prepareMs, MAX_TIMING_MS) ||
@@ -138,6 +152,9 @@ export function parseTargetTimingLine(
     cycleMs: line.cycleMs,
     advances: line.advances,
     finishMs: line.finishMs,
+    ...(keys === TARGET_KEYS_WITH_FAILURE
+      ? { intakeFailure: line.intakeFailure as MatrixIntakeFailureV1 }
+      : {}),
   };
 }
 
@@ -172,7 +189,7 @@ export function logHostPhase(
 /** Print one target timing line; never throws. */
 export function logTargetTiming(
   repository: string,
-  counts: TargetTimingCountsV1,
+  counts: TargetTimingCountsV1 & Pick<TargetTimingLineV1, "intakeFailure">,
   log: (line: string) => void = (line) => console.log(line),
 ): void {
   try {
@@ -185,6 +202,9 @@ export function logTargetTiming(
       cycleMs: timingMs(counts.cycleMs),
       advances: Math.min(counts.advances, MAX_TIMING_ADVANCES),
       finishMs: timingMs(counts.finishMs),
+      ...(counts.intakeFailure === undefined
+        ? {}
+        : { intakeFailure: counts.intakeFailure }),
     });
     if (line !== null) log(JSON.stringify(line));
   } catch {

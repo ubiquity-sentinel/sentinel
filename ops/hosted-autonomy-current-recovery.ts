@@ -68,6 +68,16 @@ const BLOCKER_WALK_RESERVE_MS = 30_000;
  */
 const BLOCKER_WALK_INFLIGHT_RESERVE_MS = CURRENT_MATRIX_WALK_BUDGET_MS / 2;
 
+/**
+ * The ordinary walk has no reserve: its only bound is the deadline checked
+ * between yielded producers. Reading the verified producer prefix serially
+ * re-paid about 125 ms for every cached producer on every run, so 2,489
+ * producers consumed the whole budget before older history was reached. A
+ * bounded window keeps those independent read-only history reads concurrent
+ * while producer validation, effects and yields stay serial and newest-first.
+ */
+const ORDINARY_PRODUCER_READ_AHEAD = 4;
+
 /** Reservations owned by the fixed historical passes, never by this walk. */
 export function dedicatedMatrixReservations(
   deps: HostedAutonomyDepsV1,
@@ -200,21 +210,26 @@ export async function recoverHostedCurrentMatrix(
   // One complete release fetch serves the whole walk; when the bounded view
   // is unavailable the walk keeps its exact per-step history reads. Either
   // reader's result passes the same head, sequence and cycle refusals below.
-  const history: { view: ReleaseHistoryViewV1 | null | undefined } = {
-    view: undefined,
-  };
+  const history: {
+    view: ReleaseHistoryViewV1 | null | undefined;
+    opening: Promise<ReleaseHistoryViewV1 | null> | null;
+  } = { view: undefined, opening: null };
   const readParent = async (commit: GitSha) => {
     progress.sourceChecks++;
     if (history.view === undefined) {
-      history.view = null;
-      try {
-        const opened = await deps.state.openReleaseHistory?.({
-          expectedHead: current.head,
-        });
-        if (opened?.ok) history.view = opened.value;
-      } catch {
-        history.view = null;
-      }
+      // Read-ahead may start several history reads together; they must share
+      // the one complete fetch instead of racing the lazy open.
+      history.opening ??= (async () => {
+        try {
+          const opened = await deps.state.openReleaseHistory?.({
+            expectedHead: current.head,
+          });
+          return opened?.ok ? opened.value : null;
+        } catch {
+          return null;
+        }
+      })();
+      history.view = await history.opening;
     }
     return history.view !== null
       ? await history.view.readAt(commit)
@@ -268,6 +283,7 @@ export async function recoverHostedCurrentMatrix(
       execution: HostedExecutionIntentV1,
     ) => Promise<boolean>,
     step: () => boolean,
+    readAhead: number | (() => number) = 1,
   ): Promise<boolean> => {
     if (!indexOpened) {
       indexOpened = true;
@@ -283,7 +299,8 @@ export async function recoverHostedCurrentMatrix(
     const snapshots = new Set<string>();
     const proofs = new Map<string, string>();
     for await (
-      const producer of discovery.value?.walk(step) ?? fullHistory(step)
+      const producer of discovery.value?.walk(step, readAhead) ??
+        fullHistory(step)
     ) {
       if (deps.clock.now() >= deadlineAt) {
         throw new Error(CURRENT_MATRIX_HISTORY_DEADLINE_MESSAGE);
@@ -465,49 +482,58 @@ export async function recoverHostedCurrentMatrix(
       // producer was just tried: the walk below would only repeat those passes.
       if (!inFlight) return null;
     }
-    ordinaryWalkExhausted = await traverse(async (producer, execution) => {
-      // A producer no pending record can bind to costs no custody, target or
-      // artifact read: nothing could be recovered from it.
-      if (!producerWanted(pending, execution, excluded, requestIds)) {
-        return false;
-      }
-      const requests = pending.flatMap((row) => {
-        const id = requestIds.get(row.id);
-        return id && !excluded.has(id) ? [id] : [];
-      });
-      const membership = await discovery.value?.planMembership(
-        producer,
-        requests,
-      );
-      if (membership === "matching" || membership === "disjoint") {
-        progress.membershipHits++;
-      }
-      if (membership === "disjoint") {
-        progress.membershipSkips++;
-        return false;
-      }
-      const produced = await recover(producer, "all");
-      // An unresolved newer producer stops older-history recovery: an older
-      // wave must never settle a reservation whose newer producer outcome is
-      // still unavailable.
-      if (produced.deferred) {
-        report("deferred_producer");
-        return true;
-      }
-      if (produced.result?.status === "applied") {
-        walked.result = produced.result;
-        return true;
-      }
-      const lost = produced.unrecoverable;
-      if (lost) {
-        for (const id of lost.reservations) excluded.add(id);
-        unrecoverable(execution, lost);
-      }
-      ordinaryRequestsCovered = pending.every((row) =>
-        requestIds.has(row.id) && covered.has(requestIds.get(row.id)!)
-      );
-      return ordinaryRequestsCovered;
-    }, () => true);
+    ordinaryWalkExhausted = await traverse(
+      async (producer, execution) => {
+        // A producer no pending record can bind to costs no custody, target or
+        // artifact read: nothing could be recovered from it.
+        if (!producerWanted(pending, execution, excluded, requestIds)) {
+          return false;
+        }
+        const requests = pending.flatMap((row) => {
+          const id = requestIds.get(row.id);
+          return id && !excluded.has(id) ? [id] : [];
+        });
+        const membership = await discovery.value?.planMembership(
+          producer,
+          requests,
+        );
+        if (membership === "matching" || membership === "disjoint") {
+          progress.membershipHits++;
+        }
+        if (membership === "disjoint") {
+          progress.membershipSkips++;
+          return false;
+        }
+        const produced = await recover(producer, "all");
+        // An unresolved newer producer stops older-history recovery: an older
+        // wave must never settle a reservation whose newer producer outcome is
+        // still unavailable.
+        if (produced.deferred) {
+          report("deferred_producer");
+          return true;
+        }
+        if (produced.result?.status === "applied") {
+          walked.result = produced.result;
+          return true;
+        }
+        const lost = produced.unrecoverable;
+        if (lost) {
+          for (const id of lost.reservations) excluded.add(id);
+          unrecoverable(execution, lost);
+        }
+        ordinaryRequestsCovered = pending.every((row) =>
+          requestIds.has(row.id) && covered.has(requestIds.get(row.id)!)
+        );
+        return ordinaryRequestsCovered;
+      },
+      () => true,
+      // Fallback history reads each perform their own complete fetch, so they
+      // keep the serial walk until the one shared view is proven available.
+      () =>
+        history.view === null || history.view === undefined
+          ? 1
+          : ORDINARY_PRODUCER_READ_AHEAD,
+    );
     return walked.result;
   };
   const finishScan = beginMaintenanceProgress("current_matrix_scan");

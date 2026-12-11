@@ -11,8 +11,14 @@ import {
   type ChildRuntimeSummaryV1,
   emitRunSummary,
   type RunJobSummaryV1,
+  runSummaryMarkdown,
 } from "../../src/host/run-summary.ts";
-import { detectWedgesV0 } from "../../src/host/run-summary-wedges.ts";
+import {
+  detectWedgesV0,
+  WEDGE_RECORD_LIMIT,
+  WEDGE_SAMPLE_LIMIT,
+  WEDGE_STALLED_THRESHOLD,
+} from "../../src/host/run-summary-wedges.ts";
 import { ATTEMPT_DETAIL_NO_CHANGE } from "../../src/repair/attempt-policy.ts";
 import { BASE_REVIEW_HOLD_MS } from "../../src/repair/base-satisfaction-marker.ts";
 import { seededSnapshot } from "../repair/loop-rig.ts";
@@ -125,6 +131,51 @@ Deno.test("wedge report: each v0 class names only the records that cannot progre
   assert.equal(report.classes.stalled.count, 1);
   assert.ok(report.classes.stalled.samples[0].endsWith("a-stalled"));
   assert.equal(report.total, 4);
+});
+
+function stalledWork(count: number, firstIssue = 1000): WorkRecordV1[] {
+  return Array.from({ length: count }, (_, index) => {
+    const issue = firstIssue + index;
+    const id = `issue-ubiquity-ai.ubq.fi-${issue}`;
+    return workRecord(id, {
+      related: { incidentId: null, issueNumber: issue },
+      counters: {
+        attempts: 1,
+        retries: 0,
+        reviewRounds: 0,
+        stalled: WEDGE_STALLED_THRESHOLD,
+      },
+    });
+  });
+}
+
+Deno.test("wedge report: all stalled ids are listed beyond the five samples", () => {
+  const report = detectWedgesV0(seededSnapshot(stalledWork(12)), NOW);
+  const stalled = report.classes.stalled;
+  assert.equal(stalled.count, 12);
+  assert.equal(stalled.samples.length, WEDGE_SAMPLE_LIMIT);
+  assert.equal(stalled.records.length, 12);
+  assert.equal(stalled.truncated, 0);
+  assert.deepEqual(stalled.samples, stalled.records.slice(0, 5));
+  assert.equal(stalled.records[0], "issue-ubiquity-ai.ubq.fi-1000");
+  assert.equal(stalled.records[11], "issue-ubiquity-ai.ubq.fi-1011");
+  const markdown = runSummaryMarkdown(
+    aggregateRunSummary({ runId: 4, runAttempt: 1 }, [healthyJob()], report),
+  );
+  assert.ok(markdown.includes("| stalled | 12 |"));
+  assert.ok(markdown.includes("issue-ubiquity-ai.ubq.fi-1011"));
+});
+
+Deno.test("wedge report: the complete stalled list is bounded and reports truncation", () => {
+  const total = WEDGE_RECORD_LIMIT + 7;
+  const report = detectWedgesV0(seededSnapshot(stalledWork(total)), NOW);
+  const stalled = report.classes.stalled;
+  assert.equal(stalled.count, total);
+  assert.equal(stalled.samples.length, WEDGE_SAMPLE_LIMIT);
+  assert.equal(stalled.records.length, WEDGE_RECORD_LIMIT);
+  assert.equal(stalled.truncated, 7);
+  assert.equal(stalled.records.at(-1), "issue-ubiquity-ai.ubq.fi-1199");
+  assert.ok(!stalled.records.includes("issue-ubiquity-ai.ubq.fi-1206"));
 });
 
 Deno.test("wedge report: a lone holder, an expired wait and an empty snapshot are no wedge", () => {

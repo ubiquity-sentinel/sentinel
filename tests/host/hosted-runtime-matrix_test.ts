@@ -221,6 +221,77 @@ Deno.test("hosted matrix launcher: rejection receipts distinguish collapsed fail
   }
 });
 
+Deno.test("hosted matrix CLI: missing carrier prints a bounded child error", async () => {
+  const rig = await makeRig();
+  try {
+    await seedRelease(rig);
+    const privateText = "fixture private issue text";
+    for (
+      const [heading, errorClass, message] of [
+        [
+          "Error: matrix intake authoritative state failed",
+          "Error",
+          "matrix intake authoritative state failed",
+        ],
+        [
+          "RecordParseError: contract validation failed at " + privateText,
+          "RecordParseError",
+          "contract validation failed",
+        ],
+        [
+          "TypeError: " + privateText.repeat(1024),
+          "TypeError",
+          "child exception message withheld",
+        ],
+      ]
+    ) {
+      const stderr = [
+        "error: Uncaught (in promise) " + heading,
+        "    at file:///private/matrix-planner.ts:42:7",
+        "    at file:///private/" + privateText + ":1:2",
+      ].join("\n");
+      rig.process.child = exited("", 1, {
+        stderr: new TextEncoder().encode(stderr),
+      });
+      const result = await launch(rig, {
+        env: {
+          ...rig.env,
+          GITHUB_JOB: "matrix_plan",
+          GITHUB_OUTPUT: "/tmp/native-output",
+        },
+      });
+      assert.equal(result.status, "unavailable");
+      assert.equal(result.terminal, null);
+      assert.equal(result.matrixCarrier, undefined);
+      const printed: string[] = [];
+      const log = console.log;
+      const error = console.error;
+      try {
+        console.log = console.error = (line: string) => printed.push(line);
+        assert.equal(emitHostedRuntimeCliResult(result), 1);
+      } finally {
+        console.log = log;
+        console.error = error;
+      }
+      const receipt = printed.find((line) =>
+        line.includes('"kind":"hosted_runtime_missing_carrier"')
+      );
+      assert.ok(receipt, "no missing-carrier diagnostic printed");
+      const diagnostic = JSON.parse(receipt);
+      assert.equal(diagnostic.errorClass, errorClass);
+      assert.equal(diagnostic.message, message);
+      if (errorClass === "Error") {
+        assert.deepEqual(diagnostic.frames, ["matrix-planner.ts:42:7"]);
+      }
+      assert.ok(receipt.length < 1024);
+      assert.ok(!printed.join("").includes(privateText));
+      assert.ok(!printed.join("").includes("/private/"));
+    }
+  } finally {
+    await rig.cleanup();
+  }
+});
+
 Deno.test("hosted matrix CLI: unavailable result emits rejection receipt before generic failure detail", () => {
   const receipt = {
     version: "v1" as const,

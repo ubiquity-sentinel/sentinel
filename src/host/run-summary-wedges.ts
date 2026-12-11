@@ -28,8 +28,11 @@ import { releaseRequestMatchesDelivery } from "../repair/loop-records.ts";
 /** No-progress executions from which a live row is reported as stalled. */
 export const WEDGE_STALLED_THRESHOLD = 24;
 
-/** Record ids listed per class at most. */
+/** Record ids listed per class as detailed examples. */
 export const WEDGE_SAMPLE_LIMIT = 5;
+
+/** Complete record ids retained per class; the rest are counted. */
+export const WEDGE_RECORD_LIMIT = 200;
 
 export type WedgeClassV0 =
   | "holder_not_runnable"
@@ -42,11 +45,22 @@ export const WEDGE_CLASSES: readonly WedgeClassV0[] = [
   "stalled",
 ];
 
+export interface WedgeClassReportV0 {
+  /** Members in this class. */
+  count: number;
+  /** At most `WEDGE_SAMPLE_LIMIT` member ids, for a concise example. */
+  samples: string[];
+  /** Every member id up to `WEDGE_RECORD_LIMIT`, sorted. */
+  records: string[];
+  /** Members omitted from `records` by `WEDGE_RECORD_LIMIT`. */
+  truncated: number;
+}
+
 export interface WedgeReportV0 {
   version: "v0";
   /** Distinct records in at least one class. */
   total: number;
-  classes: Record<WedgeClassV0, { count: number; samples: string[] }>;
+  classes: Record<WedgeClassV0, WedgeClassReportV0>;
 }
 
 type WedgeSnapshot = Pick<
@@ -120,9 +134,13 @@ export function detectWedgesV0(
   const distinct = new Set(WEDGE_CLASSES.flatMap((name) => members[name]));
   const classes = {} as WedgeReportV0["classes"];
   for (const name of WEDGE_CLASSES) {
+    const sorted = [...members[name]].sort();
+    const records = sorted.slice(0, WEDGE_RECORD_LIMIT);
     classes[name] = {
-      count: members[name].length,
-      samples: [...members[name]].sort().slice(0, WEDGE_SAMPLE_LIMIT),
+      count: sorted.length,
+      samples: sorted.slice(0, WEDGE_SAMPLE_LIMIT),
+      records,
+      truncated: sorted.length - records.length,
     };
   }
   return { version: "v0", total: distinct.size, classes };

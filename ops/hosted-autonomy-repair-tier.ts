@@ -70,6 +70,7 @@ export async function runHostedRepairTierStep(
       tierRepair: (input) => tiers.store.tierRepair(input),
       readRepairTiered: () => tiers.store.readRepairTiered(),
     },
+    configuredRepositories: tiers.configuredRepositories,
     listOpenIssueNumbers: (repository) =>
       tiers.listOpenIssueNumbers(repository),
     // #325: the release path from the positively read release ref.

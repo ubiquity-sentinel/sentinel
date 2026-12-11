@@ -7,7 +7,7 @@ import type {
   MatrixCellGrantV1,
   MatrixCellResultV1,
 } from "../contracts/matrix.ts";
-import { createRunBounds, prepareMatrixIntakeV1 } from "../repair/loop.ts";
+import { createRunBounds } from "../repair/loop.ts";
 import {
   childRunDeadlineV1,
   runActionsRepairHost,
@@ -81,6 +81,7 @@ export async function runActionsMatrixHost(
         );
         // Only source intake and fresh branch assignment precede the manifest.
         // The serialized aggregate retains unrelated lifecycle reconciliation.
+        const recordStepFailures = new Set<string>();
         const cycles = await runActionsTargetCycles({
           ...input,
           deadline,
@@ -88,15 +89,9 @@ export async function runActionsMatrixHost(
           externalImplementations: true,
           // #335: the planner's intake writes waits too (`HOSTED_RECORD_WAIT_CAUSES`).
           recordWaitCauses: HOSTED_RECORD_WAIT_CAUSES,
-          runCycle: async (deps, options) => {
-            const outcome = await prepareMatrixIntakeV1(deps, {
-              ...options,
-              runStartedAt: host.execution.createdAt,
-            });
-            if (outcome.status === "state_error") {
-              throw new Error("matrix intake authoritative state failed");
-            }
-            return outcome;
+          matrixIntake: {
+            startedAt: host.execution.createdAt,
+            recordStepFailures,
           },
         });
         const configs = input.configs.filter((config) =>
@@ -106,6 +101,18 @@ export async function runActionsMatrixHost(
         );
         const first = configs[0];
         if (first === undefined) {
+          // Every intake can fail without a usable source read. Settle the
+          // existing unavailable empty plan instead of crashing the native job.
+          // Deadline-skipped targets and authoritative state faults stay fatal.
+          if (
+            cycles.failed.length > 0 &&
+            cycles.failed.length === input.configs.length
+          ) {
+            return {
+              ...cycles,
+              outcome: { status: "idle", detail: STATIC_TARGETS_DEFERRED },
+            };
+          }
           throw new Error("matrix planner addressed no configured target");
         }
         const pooled = { ...input, configs };
@@ -121,6 +128,7 @@ export async function runActionsMatrixHost(
             deadline,
             runStartedAt: host.execution.createdAt,
             plannedAt: input.clock.now(),
+            recordStepFailures,
             modelStartsEnabled: input.modelStartsEnabled,
             githubForRepository: (repository) =>
               pooled.composeGithub(configured(pooled, repository)),
@@ -150,6 +158,7 @@ export async function runActionsMatrixHost(
         // It is an optimization: any failure plans no repository cell.
         phaseStarted = performance.now();
         await publishRepairFanoutOrNone({
+          excludeRecords: recordStepFailures,
           issueReviewFirst: input.issueReviewFirst,
           keepWithTrustedRepair: input.keepWithTrustedRepair,
           state: input.state,
@@ -268,8 +277,7 @@ export async function runActionsMatrixHost(
       };
     },
   });
-  // A custody hold, or every committed target read unavailable (the host
-  // deferred before any target work), leaves the planner with no cycle.
+  // A custody hold or unavailable target reads/intakes leave no planned wave.
   const emptyPlanCause = result !== null || job !== "matrix_plan" ||
       hosted.outcome.status !== "idle"
     ? null
@@ -279,7 +287,7 @@ export async function runActionsMatrixHost(
     ? "targets_unavailable" as const
     : null;
   if (emptyPlanCause !== null) {
-    // The actual host verified this execution and started no ordinary cycle.
+    // The host verified this execution; no work received a grant.
     // An empty manifest records zero grants; it claims no successful queue
     // or target read.
     const execution = hosted.execution;

@@ -170,6 +170,33 @@ Deno.test("follow readback mismatch fails closed", async () => {
   assert.equal(result.journal.reason, "readback_mismatch");
   assert.equal(result.exitCode, 1);
   assert.equal(result.safeToDispatch, false);
+  assert.equal(api.pauses.length, 5);
+  assert.ok(api.pauses.every((pause) => pause === 5_000));
+});
+
+Deno.test("follow waits out an eventually consistent launcher readback", async () => {
+  const api = new FollowFake();
+  let staleReads = 0;
+  api.intercept = (request, url) => {
+    if (
+      request.method === "GET" && api.mutations > 0 && staleReads < 2 &&
+      url.pathname.endsWith("/git/ref/heads/sentinel-supervisor")
+    ) {
+      staleReads++;
+      return response({
+        ref: "refs/heads/sentinel-supervisor",
+        object: { type: "commit", sha: L },
+      });
+    }
+    return undefined;
+  };
+  const result = await api.follow();
+  assert.equal(result.journal.decision, "advanced");
+  assert.equal(result.journal.reason, "ci_green_descendant");
+  assert.equal(result.launcherSha, OLDER);
+  assert.equal(result.safeToDispatch, true);
+  assert.equal(staleReads, 2);
+  assert.deepEqual(api.pauses.slice(-2), [5_000, 5_000]);
 });
 
 Deno.test("follow never retries an ambiguous ref mutation", async () => {

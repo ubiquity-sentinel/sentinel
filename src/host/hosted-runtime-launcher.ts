@@ -61,6 +61,7 @@ import {
 import {
   createHostedDiagnosticStream,
   earlyChildFailureDiagnostic,
+  missingCarrierDiagnostic,
   scanChildDiagnostics,
   scanChildMergeEvents,
 } from "./hosted-runtime-diagnostics.ts";
@@ -269,16 +270,19 @@ async function launchHostedRuntime(
   if (!isNonNegativeSafeInteger(finishedAt) || finishedAt < startedAt) {
     return unavailableResult();
   }
-  if (identity.job === "repair_cell") {
-    return resolveRepairCellLauncherResult(run, execution, stdin);
-  }
-  if (identity.job === "matrix_plan" || identity.job === "matrix_cell") {
-    const matrix = resolveMatrixLauncherResult(
-      run,
-      execution,
-      identity.job,
-      stdin,
-    );
+  if (
+    identity.job === "matrix_plan" || identity.job === "matrix_cell" ||
+    identity.job === "repair_cell"
+  ) {
+    const matrix = identity.job === "repair_cell"
+      ? resolveRepairCellLauncherResult(run, execution, stdin)
+      : resolveMatrixLauncherResult(run, execution, identity.job, stdin);
+    const rejection = matrix.launcherRejection;
+    if (
+      rejection?.condition === "carrier_count" && rejection.carrierCount === 0
+    ) {
+      matrix.missingCarrier = missingCarrierDiagnostic(run.stderr);
+    }
     // The planner's advisory step and timing lines reach its job log too.
     return identity.job === "matrix_plan"
       ? attachStepLines(attachPlanDiagnostic(matrix, run, execution), run)

@@ -262,8 +262,97 @@ export class CurrentMatrixScan {
       : "matching";
   }
 
-  /** Yields strict source snapshots; only previously verified nonproducers skip. */
-  async *walk(step: () => boolean): AsyncGenerator<MatrixReleaseSnapshot> {
+  /**
+   * Reads a producer prefix with a bounded read-ahead window. `step` is still
+   * called immediately before every read, results are awaited and validated
+   * in the existing newest-first order, and a closed walk drains its own
+   * read-only reads so the shared history view is never removed underneath
+   * them.
+   */
+  private async *readProducers(
+    producers: readonly MatrixProducerLocationV1[],
+    row: MatrixReleaseSnapshot,
+    step: () => boolean,
+    readAhead: number | (() => number),
+  ): AsyncGenerator<MatrixReleaseSnapshot> {
+    const width = () => {
+      const requested = typeof readAhead === "function"
+        ? readAhead()
+        : readAhead;
+      return Number.isSafeInteger(requested) && requested > 1 ? requested : 1;
+    };
+    const pending: {
+      producer: MatrixProducerLocationV1;
+      read: Promise<
+        | { ok: true; source: MatrixReleaseSnapshot }
+        | { ok: false; error: unknown }
+      >;
+    }[] = [];
+    let next = 0;
+    let stopped = false;
+    const start = (producer: MatrixProducerLocationV1) => {
+      const read = producer.head === row.head
+        ? Promise.resolve(row)
+        : this.read(producer);
+      pending.push({
+        producer,
+        read: read.then(
+          (source) => ({ ok: true as const, source }),
+          (error) => ({ ok: false as const, error }),
+        ),
+      });
+    };
+    try {
+      while (true) {
+        while (
+          !stopped && pending.length < width() && next < producers.length
+        ) {
+          // Reused discovery keeps the same reserve as an uncached walk,
+          // before each read, including reads that may fail or be unavailable.
+          if (!step()) {
+            stopped = true;
+            break;
+          }
+          start(producers[next++]);
+        }
+        if (pending.length === 0) return;
+        const current = pending.shift()!;
+        const read = await current.read;
+        if (!read.ok) throw read.error;
+        const source = read.source;
+        const actual = await location(source);
+        const recorded = {
+          head: current.producer.head,
+          sequence: current.producer.sequence,
+          execution: current.producer.execution,
+          proofFingerprint: current.producer.proofFingerprint,
+        };
+        if (
+          actual === null ||
+          canonicalStringify(actual) !== canonicalStringify(recorded)
+        ) {
+          throw this.fault("current matrix producer ancestry changed");
+        }
+        yield source;
+      }
+    } finally {
+      // A consumer stop or integrity refusal can leave speculative read-only
+      // reads in flight; settle them before the caller closes the shared view.
+      await Promise.allSettled(pending.map((entry) => entry.read));
+    }
+  }
+
+  /**
+   * Yields strict source snapshots; only previously verified nonproducers skip.
+   * `readAhead` bounds concurrent history reads only; each result is still
+   * validated and yielded in producer order. The parked traversal keeps the
+   * default of one so its step callback reserves the ordinary walk's budget
+   * immediately before every read it starts.
+   */
+  async *walk(
+    step: () => boolean,
+    readAhead: number | (() => number) = 1,
+  ): AsyncGenerator<MatrixReleaseSnapshot> {
     let row = this.current;
     const seen = new Set<string>();
     while (true) {
@@ -279,28 +368,7 @@ export class CurrentMatrixScan {
           p.sequence > (range.next?.sequence ?? 0)
         )
           .sort((a, b) => b.sequence - a.sequence);
-        for (const producer of producers) {
-          // Reused discovery keeps the same reserve as an uncached walk,
-          // before each read, including reads that may fail or be unavailable.
-          if (!step()) return;
-          const source = producer.head === row.head
-            ? row
-            : await this.read(producer);
-          const actual = await location(source);
-          const recorded = {
-            head: producer.head,
-            sequence: producer.sequence,
-            execution: producer.execution,
-            proofFingerprint: producer.proofFingerprint,
-          };
-          if (
-            actual === null ||
-            canonicalStringify(actual) !== canonicalStringify(recorded)
-          ) {
-            throw this.fault("current matrix producer ancestry changed");
-          }
-          yield source;
-        }
+        yield* this.readProducers(producers, row, step, readAhead);
         if (range.next === null || !step()) return;
         row = await this.read(range.next);
         continue;

@@ -527,15 +527,17 @@ export async function runHostedClosurePass(
     const scope = await scopeFor(record.repository);
     // The same trusted, immediately-preceding source-issue read authorizes the
     // merge evidence this closure will consume, exactly as it did the merge.
+    const task = await readTrustedTask(scope.surface, record);
+    if (releaseAuthorizingReceipt(snapshot, record, task) === null) continue;
+    const prior = foreignMerged.get(key);
+    // Delivery (or the early closure pass) already proved this immutable merge.
+    // Reuse only a locally minted proof that still binds the exact row, receipt,
+    // fresh task and private gate. Gateway roots and adoption stay freshly read.
     if (
-      releaseAuthorizingReceipt(
-        snapshot,
-        record,
-        await readTrustedTask(scope.surface, record),
-      ) === null
-    ) {
-      continue;
-    }
+      !isGatewayVpsRepository(record.repository) && !recovered.has(record.id) &&
+      hostedDeliveryProofMatches(prior, snapshot, record, task) &&
+      hostedPrivateGateLandingProofMatches(scope, record, prior)
+    ) continue;
     const pull = await readPull(scope, pullRequest);
     if (pull === null) continue;
     if (

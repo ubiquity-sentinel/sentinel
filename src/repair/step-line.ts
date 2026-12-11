@@ -18,6 +18,7 @@ import {
   DEPLOYMENT_REFUSAL_KIND,
   parseDeploymentRefusalLineV1,
 } from "../contracts/hosted-controller-deployment.ts";
+import { isWorkItemId } from "../contracts/brands.ts";
 import type { WorkRecordV1 } from "../contracts/work-record.ts";
 import {
   REVIEW_FIRST_DEFERRAL_REASONS,
@@ -104,6 +105,8 @@ export const STEP_LINE_REASONS: readonly string[] = [
   "delivery_line",
   /** Held by another record's validation (`ciRefreshAhead`). */
   "ci_line",
+  "cold_repair_record",
+  "record_step_failed",
   ...REVIEW_FIRST_DEFERRAL_REASONS,
 ];
 
@@ -150,7 +153,12 @@ export function parseStepLine(value: unknown): StepLineV1 | null {
   if (
     (!reasoned && keys !== KEYS) ||
     line.kind !== STEP_LINE_KIND ||
-    typeof line.recordId !== "string" || !RECORD_ID.test(line.recordId) ||
+    typeof line.recordId !== "string" ||
+    (!RECORD_ID.test(line.recordId) &&
+      !(line.outcome === "deferred" &&
+        (line.reason === "record_step_failed" ||
+          line.reason === "cold_repair_record") &&
+        isWorkItemId(line.recordId))) ||
     typeof line.step !== "string" || !STEP_LINE_STEPS.includes(line.step) ||
     !STEP_LINE_OUTCOMES.includes(line.outcome as StepResultV1["kind"]) ||
     (reasoned &&
@@ -183,13 +191,16 @@ export function createStepLog(
   elapsedMs: number,
   /** The step's own detail; only a recognized reason code is printed. */
   detail?: string,
-  reviewFirstReason?: ReviewFirstDeferralReasonV1,
+  reasonCode?:
+    | ReviewFirstDeferralReasonV1
+    | "cold_repair_record"
+    | "record_step_failed",
 ) => void {
   let printed = 0;
-  return (record, outcome, elapsedMs, detail, reviewFirstReason) => {
+  return (record, outcome, elapsedMs, detail, reasonCode) => {
     if (printed >= limit) return;
     try {
-      const reason = reviewFirstReason ?? stepLineReason(detail);
+      const reason = reasonCode ?? stepLineReason(detail);
       const line = parseStepLine({
         kind: STEP_LINE_KIND,
         recordId: record.id,

@@ -65,10 +65,14 @@ import { readRepairSafely } from "./hosted-autonomy-state.ts";
 import type {
   HostedAutonomyDepsV1,
   HostedAutonomyGitHubV1,
+  HostedAutonomyHeadPullV1,
 } from "./hosted-autonomy-types.ts";
 
 /** Retired pull requests one pass settles at most. */
 export const RETIRED_PULLS_PER_PASS = 10;
+
+/** Independent branch listings in flight; issue checks and effects stay serial. */
+const RETIRED_PULL_LISTING_CONCURRENCY = 4;
 
 /** Hidden marker of the one closing comment. */
 export function retiredPullMarker(recordId: string): string {
@@ -105,6 +109,7 @@ async function settleRecord(
   surface: HostedAutonomyGitHubV1,
   record: WorkRecordV1,
   actions: string[],
+  prefetched?: readonly HostedAutonomyHeadPullV1[] | null,
 ): Promise<Outcome | null> {
   const pr = record.target.pr!;
   const branch = record.target.branch!;
@@ -116,7 +121,9 @@ async function settleRecord(
     actions.push(`${tag}:capability_absent`);
     return null;
   }
-  const pulls = await settle(() => surface.listPullsByHeadRef!(branch));
+  const pulls = prefetched === undefined
+    ? await settle(() => surface.listPullsByHeadRef!(branch))
+    : prefetched;
   if (pulls === null) {
     actions.push(`${tag}:listing_unreadable`);
     return null;
@@ -284,6 +291,38 @@ export async function runHostedRetiredPullPass(
       .map((entry) => entry.record)
       .slice(0, RETIRED_PULLS_PER_PASS);
     if (candidates.length === 0) return actions;
+    // Only independent, read-only listings overlap. Drain them before any
+    // issue recheck, close, comment or expected-head write, in candidate order.
+    const listingKey = (record: WorkRecordV1) =>
+      `${record.repository.installationId}/${record.repository.owner}/${record.repository.name}#${record.target.branch}`;
+    const listings = new Map<
+      string,
+      readonly HostedAutonomyHeadPullV1[] | null
+    >();
+    let nextListing = 0;
+    const readListings = async () => {
+      while (nextListing < candidates.length) {
+        const at = deps.clock.now();
+        if (!Number.isSafeInteger(at) || at >= passDeadline) return;
+        const record = candidates[nextListing++];
+        if (record.related.issueNumber === null) continue;
+        const key = listingKey(record);
+        if (listings.has(key)) continue;
+        listings.set(key, null);
+        const pulls = await settle(() =>
+          surfaceOf(record)!.listPullsByHeadRef!(record.target.branch!)
+        );
+        listings.set(key, pulls);
+      }
+    };
+    await Promise.all(
+      Array.from(
+        {
+          length: Math.min(RETIRED_PULL_LISTING_CONCURRENCY, candidates.length),
+        },
+        readListings,
+      ),
+    );
     const outcomes = new Map<string, Outcome>();
     const probes: PullProbeStampV1[] = [];
     const probe = (record: WorkRecordV1) =>
@@ -298,7 +337,17 @@ export async function runHostedRetiredPullPass(
         actions.push("retired-pull:deadline");
         break;
       }
-      const outcome = await settleRecord(surfaceOf(record)!, record, actions);
+      const key = listingKey(record);
+      const pulls = listings.get(key);
+      // A later record sharing the branch needs a fresh listing after this
+      // record's effects, never a stale open pull and a duplicate comment.
+      listings.delete(key);
+      const outcome = await settleRecord(
+        surfaceOf(record)!,
+        record,
+        actions,
+        pulls,
+      );
       if (outcome === null) {
         probe(record);
         continue;

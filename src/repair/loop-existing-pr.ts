@@ -282,6 +282,11 @@ export function releasableExistingPrHold(record: WorkRecordV1): boolean {
     RELEASABLE_EXISTING_PR_HOLD.test(record.blocker.message);
 }
 
+type ExistingPrRecordError = (
+  record: WorkRecordV1,
+  error: unknown,
+) => StepResultV1;
+
 /**
  * Return every releasable discovery park to `work` in one checked state
  * transition, where that record's port has discovery off. Intent, target,
@@ -291,16 +296,25 @@ async function releaseExistingPrHolds(
   deps: RepairCycleDepsV1,
   context: LoopContextV1,
   githubFor?: (record: WorkRecordV1) => RepairCycleDepsV1["github"],
+  onRecordError?: ExistingPrRecordError,
 ): Promise<StepResultV1 | null> {
-  const ids = new Set(
-    context.snapshot.work.filter((record) =>
-      configFor(deps, record.repository) !== null &&
-      !context.reviewFirstDeferredRecords?.has(record.id) &&
-      releasableExistingPrHold(record) &&
-      (githubFor === undefined ? deps.github : githubFor(record))
-          .existingPrTakeover?.coordinationActivated !== true
-    ).map((record) => record.id),
-  );
+  const ids = new Set<string>();
+  for (const record of context.snapshot.work) {
+    if (
+      configFor(deps, record.repository) === null ||
+      context.reviewFirstDeferredRecords?.has(record.id) ||
+      !releasableExistingPrHold(record)
+    ) continue;
+    try {
+      const github = githubFor === undefined ? deps.github : githubFor(record);
+      if (github.existingPrTakeover?.coordinationActivated !== true) {
+        ids.add(record.id);
+      }
+    } catch (error) {
+      if (onRecordError === undefined) throw error;
+      return onRecordError(record, error);
+    }
+  }
   if (ids.size === 0) return null;
   const now = deps.clock.now();
   return await persistTransition(deps, context, (draft) => {
@@ -325,8 +339,14 @@ export async function reconcileExistingPrs(
   attempted: Set<string>,
   refused: Set<string>,
   githubFor?: (record: WorkRecordV1) => RepairCycleDepsV1["github"],
+  onRecordError?: ExistingPrRecordError,
 ): Promise<StepResultV1 | null> {
-  const released = await releaseExistingPrHolds(deps, context, githubFor);
+  const released = await releaseExistingPrHolds(
+    deps,
+    context,
+    githubFor,
+    onRecordError,
+  );
   if (released !== null) return released;
   for (const record of context.snapshot.work) {
     // Retained state can include unavailable targets or an old installation.
@@ -338,11 +358,17 @@ export async function reconcileExistingPrs(
       attempted.has(record.id) ||
       (record.target.pr !== null && !hasTakeoverCustody(record))
     ) continue;
-    const routed = await routeExistingPr(
-      githubFor === undefined ? deps : { ...deps, github: githubFor(record) },
-      context,
-      record,
-    );
+    let routed: ExistingPrRoute;
+    try {
+      routed = await routeExistingPr(
+        githubFor === undefined ? deps : { ...deps, github: githubFor(record) },
+        context,
+        record,
+      );
+    } catch (error) {
+      if (onRecordError === undefined) throw error;
+      return onRecordError(record, error);
+    }
     if (routed.status === "step") {
       if (routed.step.kind !== "progress") {
         attempted.add(record.id);

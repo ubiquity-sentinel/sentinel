@@ -227,6 +227,9 @@ export function emitHostedRuntimeCliResult(
   if (
     result.status === "unavailable" && result.launcherRejection !== undefined
   ) {
+    if (result.missingCarrier !== undefined) {
+      console.log(JSON.stringify(result.missingCarrier));
+    }
     console.log(JSON.stringify(result.launcherRejection));
   }
   printReviewCommandRefusals(result);

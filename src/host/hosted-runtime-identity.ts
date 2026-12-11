@@ -495,6 +495,13 @@ export interface HostedRuntimeLauncherResultV1 {
    * can never change acceptance, mint a terminal or return a carrier.
    */
   launcherRejection?: HostedRuntimeMatrixLauncherRejectionV1;
+  /** Advisory only, for a settled matrix child with no carrier. */
+  missingCarrier?: {
+    kind: "hosted_runtime_missing_carrier";
+    errorClass: string;
+    message: string;
+    frames: string[];
+  };
 }
 
 /**

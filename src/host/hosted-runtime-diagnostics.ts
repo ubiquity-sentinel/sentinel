@@ -211,6 +211,47 @@ function earlyChildFailureFrames(stderr: string): string[] {
   return frames;
 }
 
+// Only exact code-owned literals may pass through. Contract paths, issue
+// bodies and messages from GitHub or a child process can contain private data.
+const MATRIX_ERROR_MESSAGES = new Set([
+  ...EARLY_FAILURE_REASON_BY_LITERAL.map(([text]) => text),
+  "matrix intake authoritative state failed",
+  "matrix planner addressed no configured target",
+  "matrix executable produced no result",
+  "native matrix planner output is unavailable",
+  "matrix cell lacks native selection",
+  "matrix plan belongs to another native execution",
+  "native matrix cell is absent from its plan",
+  "matrix cell runtime identity is stale",
+]);
+
+/** Parse only Deno's uncaught heading and the existing allowlisted frames. */
+export function missingCarrierDiagnostic(
+  bytes: Uint8Array,
+): NonNullable<HostedRuntimeLauncherResultV1["missingCarrier"]> {
+  const stderr = stripVTControlCharacters(
+    new TextDecoder().decode(bytes.subarray(0, MAX_EARLY_FAILURE_STDERR_BYTES)),
+  );
+  const heading =
+    /^error: Uncaught (?:\(in promise\) )?(Error|TypeError|RangeError|SyntaxError|ReferenceError|RecordParseError): ([^\r\n]*)/m
+      .exec(stderr);
+  const errorClass = heading?.[1] ?? "Unknown";
+  let message = "child exited without a result carrier";
+  if (heading !== null) {
+    message = MATRIX_ERROR_MESSAGES.has(heading[2])
+      ? heading[2]
+      : errorClass === "RecordParseError"
+      ? "contract validation failed"
+      : "child exception message withheld";
+  }
+  return {
+    kind: "hosted_runtime_missing_carrier",
+    errorClass,
+    message,
+    frames: earlyChildFailureFrames(stderr),
+  };
+}
+
 /**
  * Sanitized advisory summary for exactly the genuine early-abort path: a
  * settled, untruncated nonzero child exit whose stdout carried no status record

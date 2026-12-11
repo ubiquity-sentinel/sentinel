@@ -43,6 +43,7 @@ import {
 import {
   classifyMatrixPlanRefusalV1,
   type MatrixPlanRefusalV1,
+  RECORD_STEP_FAILED,
 } from "./matrix-plan-refusal.ts";
 import { ciCorrectionRouteOpen } from "../repair/ci-rejection.ts";
 import { preReviewCiFixRouteOpen } from "../repair/ci-first-policy.ts";
@@ -68,6 +69,7 @@ import {
   createDecompositionChildren,
   isDecompositionChildId,
   markBlocked,
+  ReviewFirstTransitionParseError,
 } from "../repair/transitions.ts";
 import {
   persistTransition,
@@ -82,6 +84,8 @@ import {
 import { targetCapabilityRefusesV1 } from "../repair/target-capability.ts";
 
 export interface MatrixPlanOptionsV1 {
+  /** Run-owned row failures shared by intake, grant planning and fan-out. */
+  recordStepFailures?: Set<string>;
   waveId: string;
   run: MatrixRunIdentityV1;
   /** Trusted runtime implementation revision the wave is running. */
@@ -358,6 +362,7 @@ async function parkNoTestEvidenceRecords(
   ciRouteOpen: boolean,
   conflictRouteOpen: boolean,
   preReviewRouteOpen: boolean,
+  onRecordError: (record: WorkRecordV1, error: unknown) => void,
 ): Promise<{ parked: number; stateError: boolean }> {
   const parked: WorkRecordV1[] = [];
   for (const id of ordered) {
@@ -387,14 +392,18 @@ async function parkNoTestEvidenceRecords(
         context.legacyReviewCutoff ?? null,
       )
     ) continue;
-    parked.push(
-      markBlocked(
-        record,
-        "missing_evidence",
-        NO_CI_AND_NO_LOCAL_VERIFY_DETAIL,
-        now,
-      ),
-    );
+    try {
+      parked.push(
+        markBlocked(
+          record,
+          "missing_evidence",
+          NO_CI_AND_NO_LOCAL_VERIFY_DETAIL,
+          now,
+        ),
+      );
+    } catch (error) {
+      onRecordError(record, error);
+    }
   }
   if (parked.length === 0) return { parked: 0, stateError: false };
   const written = await persistTransition(deps, context, (draft) => {
@@ -519,10 +528,10 @@ export async function planMatrixWave(
     MAX_MATRIX_CELLS,
     HOSTED_CONTROLLER_CYCLE_CELLS?.matrix ?? MAX_MATRIX_CELLS,
   );
-  const attemptedIds = new Set<string>();
+  const attemptedIds = new Set(options.recordStepFailures);
   const takeoverAttempted = new Set<string>();
   const publicationAttempted = new Set<string>();
-  const reviewFirstDeferred = new Set<string>();
+  const deferredIds = new Set(attemptedIds);
   const takeoverRefused = new Set<string>();
   const cells: MatrixCellPlanV1[] = [];
   const manifest = (entries: MatrixCellPlanV1[]): MatrixPlanV1 => ({
@@ -534,9 +543,10 @@ export async function planMatrixWave(
     cells: entries,
   });
   let attempted = 0;
-  let deferred = 0;
+  let deferred = attemptedIds.size;
   let notReady = 0;
   const deferredByReason: Record<string, number> = {};
+  if (deferred > 0) deferredByReason[RECORD_STEP_FAILED] = deferred;
   const deferredRecords: MatrixPlanDeferredRecordV1[] = [];
   // Count one deferral under its closed key and name its record (#335).
   const noteDeferred = (
@@ -574,11 +584,27 @@ export async function planMatrixWave(
     if (isolated.kind !== "deferred" || isolated.reason === undefined) {
       return false;
     }
-    reviewFirstDeferred.add(record.id);
+    deferredIds.add(record.id);
     attemptedIds.add(record.id);
     if (selected !== undefined) attemptedIds.add(selected.id);
     noteDeferred(record, isolated.reason);
     return true;
+  };
+  // A throw in a record-bound operation can follow a committed reservation
+  // or custody write. Skip this record on the next fresh state read, leaving
+  // every persisted effect in place and emitting no grant for it.
+  const recordStepFailure = (
+    record: WorkRecordV1,
+    error: unknown,
+  ): StepResultV1 => {
+    if (error instanceof ReviewFirstTransitionParseError) {
+      return reviewFirstTransitionFault(error);
+    }
+    deferredIds.add(record.id);
+    attemptedIds.add(record.id);
+    takeoverRefused.add(record.id);
+    options.recordStepFailures?.add(record.id);
+    return { kind: "deferred", detail: RECORD_STEP_FAILED };
   };
   // Diagnostic: captured from the last planner iteration for zero-cell runs.
   let lastDiagnostic: MatrixPlanDiagnosticV1 | null = null;
@@ -618,7 +644,13 @@ export async function planMatrixWave(
     if (loaded === null) break;
     const context = {
       ...loaded,
-      reviewFirstDeferredRecords: reviewFirstDeferred,
+      reviewFirstDeferredRecords: deferredIds,
+    };
+    const noteRecordFault = (record: WorkRecordV1, error: unknown) => {
+      const outcome = recordStepFailure(record, error);
+      if (!isolateReviewFirstFault(context, outcome, record)) {
+        noteDeferred(record, planDeferredKey(outcome));
+      }
     };
     const now = deps.clock.now();
     if (now >= bounds.modelCutoff || now >= bounds.runDeadline) {
@@ -634,6 +666,7 @@ export async function planMatrixWave(
       options.githubForRepository === undefined
         ? undefined
         : (record) => options.githubForRepository!(record.repository),
+      recordStepFailure,
     ).catch(reviewFirstTransitionFault);
     if (takeover !== null) {
       if (isolateReviewFirstFault(context, takeover)) continue;
@@ -656,7 +689,7 @@ export async function planMatrixWave(
     let publication: StepResultV1 | null = null;
     let publicationRecord: WorkRecordV1 | undefined;
     for (const id of ranked.ordered) {
-      if (publicationAttempted.has(id) || reviewFirstDeferred.has(id)) continue;
+      if (publicationAttempted.has(id) || deferredIds.has(id)) continue;
       const row = context.snapshot.work.find((work) => work.id === id);
       if (
         row?.nextStep !== "work" ||
@@ -664,13 +697,17 @@ export async function planMatrixWave(
       ) continue;
       publicationAttempted.add(id);
       publicationRecord = row;
-      publication = await recoverClosedExistingHead(
-        options.githubForRepository === undefined
-          ? deps
-          : { ...deps, github: options.githubForRepository(row.repository) },
-        context,
-        row,
-      ).catch(reviewFirstTransitionFault);
+      try {
+        publication = await recoverClosedExistingHead(
+          options.githubForRepository === undefined
+            ? deps
+            : { ...deps, github: options.githubForRepository(row.repository) },
+          context,
+          row,
+        );
+      } catch (error) {
+        publication = recordStepFailure(row, error);
+      }
       if (publication !== null) break;
     }
     if (publication !== null) {
@@ -732,6 +769,7 @@ export async function planMatrixWave(
       ciRouteOpen,
       conflictRouteOpen,
       preReviewRouteOpen,
+      noteRecordFault,
     );
     attempted += parkOutcome.parked;
     noTestEvidenceParked += parkOutcome.parked;
@@ -772,141 +810,151 @@ export async function planMatrixWave(
     const config = configForRepository(deps, record.repository);
     if (config === null) continue;
     attempted++;
-    if (
-      noTestEvidence(config, context.snapshot, record) ||
-      !isMatrixImplementationReadyV1(
-        record,
-        context.snapshot,
-        config,
-        now,
-        ciRouteOpen,
-        conflictRouteOpen,
-        preReviewRouteOpen,
-        context.legacyReviewCutoff ?? null,
-      )
-    ) {
-      notReady++;
-      continue;
-    }
-    // Decomposition: a repeatedly-timed-out issue is split into serial
-    // sub-tasks instead of being granted whole again. Skip the parent this
-    // wave; the children enter normal selection on the next wave. This is a
-    // structured strategy change, so it takes precedence over the memory gate.
-    // A pending conflict resolution continues one published candidate and is
-    // never decomposed.
-    if (
-      !isIssueCandidateMode(record) &&
-      pendingConflictResolution(record.intent) === null &&
-      isDecompositionEligible(record, context.snapshot)
-    ) {
-      const decomposed = await persistDecompositionChildren(deps, record, now);
-      if (decomposed) continue;
-      // Persist failed: fall through to a normal grant rather than stalling.
-    }
-    // Durable attempt memory gate: a ready record whose next attempt would be
-    // equivalent to failures already recorded at this base and runtime
-    // revision is skipped for this wave. Nothing is charged or written; the
-    // refusal is counted in the report so the loop breaker is observable.
-    if (
-      attemptEquivalenceRefusalForRecordV1({
-        record,
-        snapshot: context.snapshot,
-        now,
-        runtimeSha: deps.controllerSha,
-      }).refuse
-    ) {
-      memoryRefused++;
-      noteDeferred(record, "memory_refused");
-      continue;
-    }
-    const outcome = await prepareImplementationStart(
-      options.githubForRepository === undefined
-        ? deps
-        : { ...deps, github: options.githubForRepository(record.repository) },
-      context,
-      record,
-      config,
-      async (request) => {
-        const reservationId = await deriveReservationId({
-          repository: record.repository,
-          taskId: record.id,
-          head: request.base,
-          attempt: record.counters.attempts + 1,
-          purpose: record.counters.attempts === 0 ? "implementation" : "retry",
-        });
-        const candidate: MatrixCellPlanV1 = {
-          cellId: await matrixCellIdV1(
-            options.waveId,
-            record.id,
-            reservationId,
-          ),
-          taskId: record.id,
-          repository: record.repository,
-          reservationId,
-          intentKey: implementationIntentKey(reservationId),
-          expectedBase: request.base,
-          runtimeSha: options.runtimeSha,
-          generation: options.generation,
-          requestDigest: await matrixDigestV1(request),
-          request,
-        };
-        // Use exactly the publisher's formatting and UTF-8 byte count BEFORE
-        // any reservation/attempt/intent is saved. Smaller later tasks may fit.
-        return new TextEncoder().encode(
-          JSON.stringify(manifest([...cells, candidate]), null, 2) + "\n",
-        ).length <= MAX_MATRIX_ARTIFACT_BYTES;
-      },
-      // The planner authorizes the existing-published-head continuation: a
-      // custody_ready record with no preserved candidate is corrected on its
-      // exact published head (the admission re-proves that head and its live
-      // CI failure before anything is charged) instead of a fresh start from
-      // the base, which would overwrite the unverified head.
-      { existingHeadContinuation: true },
-    ).catch(reviewFirstTransitionFault);
-    if (outcome.kind !== "prepared") {
-      if (isolateReviewFirstFault(context, outcome, record)) continue;
-      const waitReason = context.snapshot.work.find((entry) =>
-        entry.id === record.id
-      )?.wait?.reason;
-      noteDeferred(record, planDeferredKey(outcome, waitReason));
-      // An ordinary fresh-base refresh, or a retired stale intent, is
-      // progress, not a failed admission. Reconsider that same task against
-      // its persisted current base and null intent.
-      if (outcome.kind === "progress") {
-        const refreshed = await deps.state.readRepair();
-        if (
-          refreshed.ok && refreshed.value.status === "found" &&
-          refreshed.value.snapshot.work.some((entry) =>
-            entry.id === record.id &&
-            (entry.target.base !== record.target.base ||
-              (record.intent !== null && entry.intent === null &&
-                entry.nextStep === "work"))
-          )
-        ) {
-          attemptedIds.delete(record.id);
-        }
+    try {
+      if (
+        noTestEvidence(config, context.snapshot, record) ||
+        !isMatrixImplementationReadyV1(
+          record,
+          context.snapshot,
+          config,
+          now,
+          ciRouteOpen,
+          conflictRouteOpen,
+          preReviewRouteOpen,
+          context.legacyReviewCutoff ?? null,
+        )
+      ) {
+        notReady++;
+        continue;
       }
-      continue;
+      // Decomposition: a repeatedly-timed-out issue is split into serial
+      // sub-tasks instead of being granted whole again. Skip the parent this
+      // wave; the children enter normal selection on the next wave. This is a
+      // structured strategy change, so it takes precedence over the memory gate.
+      // A pending conflict resolution continues one published candidate and is
+      // never decomposed.
+      if (
+        !isIssueCandidateMode(record) &&
+        pendingConflictResolution(record.intent) === null &&
+        isDecompositionEligible(record, context.snapshot)
+      ) {
+        const decomposed = await persistDecompositionChildren(
+          deps,
+          record,
+          now,
+        );
+        if (decomposed) continue;
+        // Persist failed: fall through to a normal grant rather than stalling.
+      }
+      // Durable attempt memory gate: a ready record whose next attempt would be
+      // equivalent to failures already recorded at this base and runtime
+      // revision is skipped for this wave. Nothing is charged or written; the
+      // refusal is counted in the report so the loop breaker is observable.
+      if (
+        attemptEquivalenceRefusalForRecordV1({
+          record,
+          snapshot: context.snapshot,
+          now,
+          runtimeSha: deps.controllerSha,
+        }).refuse
+      ) {
+        memoryRefused++;
+        noteDeferred(record, "memory_refused");
+        continue;
+      }
+      const outcome = await prepareImplementationStart(
+        options.githubForRepository === undefined
+          ? deps
+          : { ...deps, github: options.githubForRepository(record.repository) },
+        context,
+        record,
+        config,
+        async (request) => {
+          const reservationId = await deriveReservationId({
+            repository: record.repository,
+            taskId: record.id,
+            head: request.base,
+            attempt: record.counters.attempts + 1,
+            purpose: record.counters.attempts === 0
+              ? "implementation"
+              : "retry",
+          });
+          const candidate: MatrixCellPlanV1 = {
+            cellId: await matrixCellIdV1(
+              options.waveId,
+              record.id,
+              reservationId,
+            ),
+            taskId: record.id,
+            repository: record.repository,
+            reservationId,
+            intentKey: implementationIntentKey(reservationId),
+            expectedBase: request.base,
+            runtimeSha: options.runtimeSha,
+            generation: options.generation,
+            requestDigest: await matrixDigestV1(request),
+            request,
+          };
+          // Use exactly the publisher's formatting and UTF-8 byte count BEFORE
+          // any reservation/attempt/intent is saved. Smaller later tasks may fit.
+          return new TextEncoder().encode(
+            JSON.stringify(manifest([...cells, candidate]), null, 2) + "\n",
+          ).length <= MAX_MATRIX_ARTIFACT_BYTES;
+        },
+        // The planner authorizes the existing-published-head continuation: a
+        // custody_ready record with no preserved candidate is corrected on its
+        // exact published head (the admission re-proves that head and its live
+        // CI failure before anything is charged) instead of a fresh start from
+        // the base, which would overwrite the unverified head.
+        { existingHeadContinuation: true },
+      );
+      if (outcome.kind !== "prepared") {
+        if (isolateReviewFirstFault(context, outcome, record)) continue;
+        const waitReason = context.snapshot.work.find((entry) =>
+          entry.id === record.id
+        )?.wait?.reason;
+        noteDeferred(record, planDeferredKey(outcome, waitReason));
+        // An ordinary fresh-base refresh, or a retired stale intent, is
+        // progress, not a failed admission. Reconsider that same task against
+        // its persisted current base and null intent.
+        if (outcome.kind === "progress") {
+          const refreshed = await deps.state.readRepair();
+          if (
+            refreshed.ok && refreshed.value.status === "found" &&
+            refreshed.value.snapshot.work.some((entry) =>
+              entry.id === record.id &&
+              (entry.target.base !== record.target.base ||
+                (record.intent !== null && entry.intent === null &&
+                  entry.nextStep === "work"))
+            )
+          ) {
+            attemptedIds.delete(record.id);
+          }
+        }
+        continue;
+      }
+      const request = outcome.request;
+      const cellId = await matrixCellIdV1(
+        options.waveId,
+        record.id,
+        outcome.reservationId,
+      );
+      cells.push({
+        cellId,
+        taskId: record.id,
+        repository: outcome.record.repository,
+        reservationId: outcome.reservationId,
+        intentKey: outcome.record.intent?.key ??
+          implementationIntentKey(outcome.reservationId),
+        expectedBase: request.base,
+        runtimeSha: options.runtimeSha,
+        generation: options.generation,
+        requestDigest: await matrixDigestV1(request),
+        request,
+      });
+    } catch (error) {
+      noteRecordFault(record, error);
     }
-    const request = outcome.request;
-    const cellId = await matrixCellIdV1(
-      options.waveId,
-      record.id,
-      outcome.reservationId,
-    );
-    cells.push({
-      cellId,
-      taskId: record.id,
-      repository: outcome.record.repository,
-      reservationId: outcome.reservationId,
-      intentKey: outcome.record.intent?.key ??
-        implementationIntentKey(outcome.reservationId),
-      expectedBase: request.base,
-      runtimeSha: options.runtimeSha,
-      generation: options.generation,
-      requestDigest: await matrixDigestV1(request),
-      request,
-    });
   }
 
   return {
@@ -947,7 +995,3 @@ export async function planMatrixWave(
     }),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Cell
-// ---------------------------------------------------------------------------

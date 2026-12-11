@@ -25,6 +25,10 @@ import {
 } from "./hosted-runtime-follow-state.ts";
 import { matrixWaveOpen } from "./hosted-runtime-follow-matrix.ts";
 
+/** A successful ref mutation can reach the read replica a few seconds late. */
+const FOLLOW_READBACK_ATTEMPTS = 6;
+const FOLLOW_READBACK_PAUSE_MS = 5_000;
+
 export interface HostedRuntimeFollowJournal {
   observedDevelopmentSha: string | null;
   previousLauncherSha: string | null;
@@ -197,7 +201,18 @@ export async function runHostedRuntimeFollow(
       await api.advance(repository.node_id, launcherSha, candidate);
       launcherSha = candidate;
       safeToDispatch = false;
-      const observed = await api.ref(FOLLOW_LAUNCHER_REF);
+      let observed = launcherSha;
+      for (let attempt = 1; attempt <= FOLLOW_READBACK_ATTEMPTS; attempt++) {
+        observed = await api.ref(FOLLOW_LAUNCHER_REF);
+        if (observed === candidate) break;
+        if (attempt < FOLLOW_READBACK_ATTEMPTS) {
+          await (deps.pause ??
+            ((ms: number) =>
+              new Promise<void>((resolve) => setTimeout(resolve, ms))))(
+              FOLLOW_READBACK_PAUSE_MS,
+            );
+        }
+      }
       if (observed !== candidate) throw new FollowError("readback_mismatch");
       safeToDispatch = true;
       journal.decision = "advanced";
