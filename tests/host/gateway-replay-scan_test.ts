@@ -313,24 +313,33 @@ printf '%s\n' '{"version":1,"verdict":"unavailable","class":"synthetic_consumer"
         status: 200,
         unsupported: true,
       },
-      { name: "streamed other", stream: true, mime: "other", status: 200 },
+      {
+        name: "streamed other",
+        stream: true,
+        mime: "other",
+        status: 200,
+        unsupported: false,
+      },
       {
         name: "non-stream JSON",
         stream: false,
         mime: "application/json",
         status: 200,
+        unsupported: false,
       },
       {
         name: "non-stream SSE",
         stream: false,
         mime: "text/event-stream",
         status: 200,
+        unsupported: false,
       },
       ...[204, 205, 304].map((status) => ({
         name: `bodyless ${status}`,
         stream: false,
         mime: "other",
         status,
+        unsupported: false,
       })),
     ];
     for (const [index, testCase] of cases.entries()) {
