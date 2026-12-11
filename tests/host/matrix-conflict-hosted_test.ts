@@ -31,6 +31,7 @@ import {
   candidatePreservationRef,
 } from "../../src/repair/keys.ts";
 import { createRunBounds } from "../../src/repair/loop.ts";
+import { assertConventionalCommit } from "../repair/commit-message-helpers.ts";
 import { REPO } from "../state/helpers.ts";
 import { assertGen78Parses, gen78Available } from "../state/gen77-contracts.ts";
 import { BRANCH, PR, TASK } from "../repair/conflict-resolution-rig.ts";
@@ -104,6 +105,9 @@ Deno.test("hosted conflict resolution: refresh conflict -> pending -> charged ce
     assert.equal(model.requests.length, 1, "exactly one model session");
     assert.deepEqual(model.conflicted, ["src/app.ts"]);
     const merged = result.bundle!.head;
+    assertConventionalCommit(
+      await ctx.git(["show", "-s", "--format=%B", merged], model.dir),
+    );
     assert.deepEqual(
       result.receipt?.candidate?.changedPaths,
       ["src/app.ts", "src/feature.ts"],

@@ -11,6 +11,7 @@ import {
 import { gitRun, REPO, testGitEnv } from "../state/helpers.ts";
 import { ciExecutablePath } from "../../src/repair/workflow-trust.ts";
 import { ownerLandingTouch } from "../../src/repair/owner-landing.ts";
+import { assertConventionalCommit } from "./commit-message-helpers.ts";
 import { FakeCodexSession } from "./model-port-helpers.ts";
 
 Deno.test("local candidate committer: command refusals remain false and expose only closed branch codes", async () => {
@@ -216,6 +217,18 @@ Deno.test(
       assert.notEqual(head, base);
       const resolved = await new LocalCheckoutResolver(root, base).resolve();
       assert.deepEqual(resolved?.changedPaths, ["src.ts"]);
+      const message = await run(["show", "-s", "--format=%B", head]);
+      assert.ok(message.ok, message.stderr);
+      assertConventionalCommit(message.stdout);
+
+      // Corrections use the same host committer, continuing the saved head.
+      await Deno.writeTextFile(`${root}/src.ts`, "corrected\n");
+      assert.equal(await committer.commit(head), true);
+      const correction = await run(["show", "-s", "--format=%B", "HEAD"]);
+      assert.ok(correction.ok, correction.stderr);
+      assertConventionalCommit(correction.stdout);
+      const parent = await run(["rev-parse", "HEAD^"]);
+      assert.equal(parent.stdout.trim(), head);
     } finally {
       await Deno.remove(root, { recursive: true }).catch(() => {});
     }

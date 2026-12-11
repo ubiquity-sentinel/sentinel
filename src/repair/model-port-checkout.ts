@@ -82,7 +82,7 @@ export class LocalCandidateCommitter implements CandidateCommitterV1 {
 
   constructor(
     private readonly checkoutDir: string,
-    private readonly message = "sentinel: autonomous repair candidate",
+    private readonly message = "fix: apply repair candidate",
   ) {}
 
   async commit(base: GitSha): Promise<boolean> {
@@ -313,7 +313,7 @@ export class LocalMergeCommitter implements CandidateCommitterV1 {
   constructor(
     private readonly checkoutDir: string,
     private readonly planned: PlannedMergeV1,
-    private readonly message = "sentinel: resolve base refresh conflicts",
+    private readonly message = "fix: resolve base refresh conflicts",
   ) {}
 
   async commit(base: GitSha): Promise<boolean> {

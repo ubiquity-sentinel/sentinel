@@ -121,6 +121,7 @@ function verdictFor(
 /** Amend observations directly to simulate an outage, CI transition or base race. */
 interface ReviewFirstOptions {
   verdict?: ReviewFirstVerdict;
+  candidateMessage?: string;
   laterVerdicts?: readonly ReviewFirstVerdict[];
   priorReviewRounds?: number;
   losePreservationAcknowledgement?: boolean;
@@ -225,7 +226,7 @@ export async function reviewFirstRig(
       `${target}/${APP_PATH}`,
       "First candidate title\n",
     );
-    await git("commit", "-qam", "worker candidate");
+    await git("commit", "-qam", options.candidateMessage ?? "worker candidate");
     const head = asGitSha(await git("rev-parse", "HEAD"));
     const tree = asGitSha(await git("rev-parse", "HEAD^{tree}"));
     await Deno.writeTextFile(`${target}/${APP_PATH}`, "Corrected title\n");

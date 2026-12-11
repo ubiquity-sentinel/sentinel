@@ -56,6 +56,7 @@ import {
   portError,
   portOk,
 } from "../contracts/ports.ts";
+import { writeBaseRefreshCommit } from "./base-refresh-commit.ts";
 import { createDeadline } from "./http.ts";
 import { proveCarriedPatchWithGit } from "./git-carried-patch.ts";
 import {
@@ -121,11 +122,13 @@ export interface GitExecutorV1 {
    * `base` is already an ancestor, but the commit is new and deterministic).
    * Conflicts, bounds and invalid output fail closed with bounded static
    * errors and no raw payload. It only writes local Git objects: no checkout,
-   * index or ref change, no hook, no network and no credential.
+   * index or ref change, no hook, no network and no credential. A supplied
+   * preparedHead also permits byte-exact recovery of historical refresh text.
    */
   integrateBase?(
     head: GitSha,
     base: GitSha,
+    preparedHead?: GitSha,
   ): Promise<PortResultV1<GitSha>>;
   /**
    * Optional carried-review patch proof (`git-carried-patch.ts`): each side's
@@ -220,10 +223,6 @@ const STATIC_BASE_REFRESH_OBJECT = "base refresh input commit is unavailable";
 const STATIC_BASE_REFRESH_OUTPUT = "base refresh output is invalid";
 const STATIC_BASE_REFRESH_FAILED = "base refresh failed";
 const STATIC_BASE_REFRESH_BOUND = "base refresh exceeded its bound";
-/** Fixed identity of every deterministic prepared commit (never configured). */
-const BASE_REFRESH_IDENTITY =
-  "Sentinel Base Refresh <sentinel-base-refresh@localhost>";
-const BASE_REFRESH_MESSAGE = "Sentinel deterministic base refresh";
 
 export class DenoGitExecutor implements GitExecutorV1 {
   private readonly gitHome: string;
@@ -340,6 +339,7 @@ export class DenoGitExecutor implements GitExecutorV1 {
   async integrateBase(
     head: GitSha,
     base: GitSha,
+    preparedHead?: GitSha,
   ): Promise<PortResultV1<GitSha>> {
     if (!SHA_RE.test(head) || !SHA_RE.test(base)) {
       return portError("invalid", STATIC_BASE_REFRESH_INPUT);
@@ -374,26 +374,12 @@ export class DenoGitExecutor implements GitExecutorV1 {
     if (!SHA_RE.test(tree)) {
       return portError("invalid", STATIC_BASE_REFRESH_OUTPUT);
     }
-    const commitText = [
-      `tree ${tree}`,
-      `parent ${head}`,
-      `parent ${base}`,
-      `author ${BASE_REFRESH_IDENTITY} 0 +0000`,
-      `committer ${BASE_REFRESH_IDENTITY} 0 +0000`,
-      "",
-      BASE_REFRESH_MESSAGE,
-      "",
-    ].join("\n");
-    const written = await this.runGit(
-      [
-        "hash-object",
-        "-t",
-        "commit",
-        "-w",
-        "--stdin",
-      ],
-      null,
-      commitText,
+    const written = await writeBaseRefreshCommit(
+      tree,
+      head,
+      base,
+      preparedHead,
+      (args, text) => this.runGit(args, null, text),
     );
     if (!written.ok) {
       if (written.timeout === true || written.overflow === true) {
