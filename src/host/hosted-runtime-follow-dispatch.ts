@@ -20,6 +20,15 @@ export type FollowDispatchOutcome =
   | { valid: true; value: number; skipped?: boolean }
   | { valid: false; reason: string };
 
+/**
+ * One dispatch response. `runId` is the provider-authenticated effect.
+ * `mayHaveDispatched` is true only when the transport left the effect
+ * ambiguous; malformed or unexpected successful replies are terminal.
+ */
+export type FollowDispatchAcknowledgement =
+  | { valid: true; value: number; runId?: number }
+  | { valid: false; reason: string; mayHaveDispatched?: boolean };
+
 export interface FollowDispatchDeps {
   http: HttpTransportV1;
   token: string;
@@ -36,7 +45,7 @@ export interface FollowDispatchDeps {
 /** One POST at most, even after lost acknowledgement or delayed visibility. */
 export async function dispatchFollowedSupervisor(
   deps: FollowDispatchDeps,
-  dispatch: () => Promise<FollowDispatchOutcome>,
+  dispatch: () => Promise<FollowDispatchAcknowledgement>,
 ): Promise<FollowDispatchOutcome> {
   const log = deps.log ?? ((line) => console.log(JSON.stringify(line)));
   const api = new HostedRuntimeFollowApi(
@@ -62,7 +71,8 @@ export async function dispatchFollowedSupervisor(
       return { valid: true, value: 0, skipped: true };
     }
     // Time only bounds an observation window; it never chooses a revision or
-    // run. The unique new immutable ID relative to the baseline binds the POST.
+    // run. The provider's response run ID binds the POST. The baseline listing
+    // remains only for an acknowledgement that carries no run identity.
     const query = {
       branch: "sentinel-supervisor",
       event: "workflow_dispatch",
@@ -75,8 +85,39 @@ export async function dispatchFollowedSupervisor(
       throw new FollowError("dispatch_ref_changed");
     }
     const acknowledged = await dispatch();
-    // A failed/ambiguous acknowledgement is never retried. Reconcile its one
-    // possible native effect against the same baseline instead.
+    if (acknowledged.valid && acknowledged.runId !== undefined) {
+      const runId = positive(acknowledged.runId);
+      if (ids.has(runId)) {
+        throw new FollowError("dispatch_identity_replayed");
+      }
+      const run = record(await api.get(`/actions/runs/${runId}`));
+      verifyRun(run, expected, repositoryId);
+      if (positive(run.id) !== runId) {
+        throw new FollowError("dispatch_identity_mismatch");
+      }
+      const runAttempt = positive(run.run_attempt);
+      const native = await verifyRunAttempt(
+        api,
+        runId,
+        runAttempt,
+        expected,
+        repositoryId,
+      );
+      log({
+        event: "follow_dispatch",
+        decision: "verified",
+        launcherSha: expected,
+        runId,
+        runAttempt,
+        githubSha: native.head_sha,
+      });
+      return { valid: true, value: acknowledged.value };
+    }
+    if (!acknowledged.valid && acknowledged.mayHaveDispatched !== true) {
+      throw new FollowError(acknowledged.reason);
+    }
+    // A genuinely ambiguous acknowledgement is never retried. Reconcile its
+    // one possible native effect against the same baseline instead.
     for (let attempt = 0; attempt < 6; attempt++) {
       const after = await api.list(path, "workflow_runs", query);
       const fresh = after.filter((run) => !ids.has(positive(run.id)));
@@ -88,13 +129,13 @@ export async function dispatchFollowedSupervisor(
         verifyRun(run, expected, repositoryId);
         const runId = positive(run.id);
         const runAttempt = positive(run.run_attempt);
-        const native = record(
-          await api.get(`/actions/runs/${runId}/attempts/${runAttempt}`),
+        const native = await verifyRunAttempt(
+          api,
+          runId,
+          runAttempt,
+          expected,
+          repositoryId,
         );
-        verifyRun(native, expected, repositoryId);
-        if (native.id !== runId || native.run_attempt !== runAttempt) {
-          throw new FollowError("dispatch_identity_mismatch");
-        }
         log({
           event: "follow_dispatch",
           decision: "verified",
@@ -122,6 +163,23 @@ export async function dispatchFollowedSupervisor(
   } finally {
     api.dispose();
   }
+}
+
+async function verifyRunAttempt(
+  api: HostedRuntimeFollowApi,
+  runId: number,
+  runAttempt: number,
+  expected: string,
+  repositoryId: number,
+): Promise<Record<string, unknown>> {
+  const native = record(
+    await api.get(`/actions/runs/${runId}/attempts/${runAttempt}`),
+  );
+  verifyRun(native, expected, repositoryId);
+  if (native.id !== runId || native.run_attempt !== runAttempt) {
+    throw new FollowError("dispatch_identity_mismatch");
+  }
+  return native;
 }
 
 function verifyRun(
