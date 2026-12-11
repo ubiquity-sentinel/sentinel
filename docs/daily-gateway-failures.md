@@ -33,6 +33,19 @@ A second job replays retained captures on the same daily cron and manual dispatc
 
 The job scans the same 48-hour window, decrypts and classifies every capture without running the consumer, then ranks complete replayable captures newest-first, one per incident group, and sends at most twenty to the consumer. Non-replayable captures are counted by fixed class with at most twelve sample ids. Immutable non-replayable classes (`capture_incomplete`, `upstream_trace_empty`, `upstream_trace_truncated`, request-body oversized, non-UTF-8 and non-JSON) and non-reproduced terminal verdicts are cached by capture id, class and source expiry. Every `unavailable` or `unsupported` consumer outcome is retried, so a newer consumer, key or provider projection can re-judge the capture; `reproduced` remains reportable until its issue marker exists. The cache is schema-validated on read, unknown or malformed entries are dropped, and the file is size-bounded. The `Replay` section reports scanned, replayable, replayed, verdict counts, non-replayable counts and key status. Reproduced captures create one App-authored repair issue per capture id; a reproduced capture is not proof of a fix target until its recorded failure class and source revision are reviewed.
 
+Before ranking or invoking the consumer, the scanner classifies non-stream
+requests with a body-bearing upstream attempt whose `content_type` is `other` as
+`consumer_mime_unsupported`. This class is reported in the non-replayable counts
+and sample, is not cached, and never reaches the consumer. Streaming is
+determined by the recorded request body's `stream: true`; omitted or false means
+non-stream. Streamed `other`, JSON, SSE, and bodyless 204/205/304 attempts
+remain replayable (subject to the existing completeness checks).
+
+The capture contract, decoder and sanitizer share the producer's aggregate limit
+of 16,384 upstream chunks across all attempts; 16,385 chunks are rejected. The
+provider allowlist includes `venice` and `claude_code`; unknown providers remain
+invalid.
+
 The key must decrypt current producer captures. The report exposes only `Replay key: ready`, `missing` or `invalid`; a wrong key keeps the job green and records each selected capture as `unavailable`/`decrypt_failed`, never as a clean pass. A whole-scan refusal prints one fixed code such as `permission_denied_env`, `permission_denied_net`, `export_http_<status>`, `export_timeout`, `state_dir_read` or `consumer_spawn_denied`, never gateway text. Private decrypted fixtures exist only under the runner temporary directory and are deleted after each capture. The replay job has a 30-minute timeout and a 10-minute script timeout.
 
 Each job uses a standard GitHub-hosted Ubuntu runner; the replay job uses the ARM64 image. The metadata jobs have four-minute timeouts and a two-minute script timeout plus five seconds of termination grace. The replay job is the only heavy job. Standard runners in the public repository are free. The sweep makes no model calls. The two supported failure classes and nine routes allow at most 18 distinct metadata repair issues in one scan, plus at most 20 replay repair issues. Repair issues enter the existing Sentinel repair queue and can consume its normal implementation and review capacity.

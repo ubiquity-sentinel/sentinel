@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import {
   isCachedNonReplayableClass,
   isCachedReplayableClass,
+  main,
   MAX_STATE_BYTES,
   parseStoredState,
   pruneStateEntries,
   rankReplayCandidates,
   replayKeyState,
+  type ReplayReportV1,
   selectReplayCandidates,
   shouldCacheConsumerVerdict,
   shouldCacheNonReplayableClass,
@@ -15,6 +17,21 @@ import {
   parseReplayReport,
   replaySectionLines,
 } from "../../ops/daily-gateway-replay-report.ts";
+
+import {
+  CAPTURED_AT_V2,
+  goldenKey,
+} from "../adapters/gateway/decrypt-fixtures.ts";
+import {
+  baseMetadata,
+  v2Attempt,
+  v2Upstream,
+} from "../adapters/gateway/decrypt-test-helpers.ts";
+import {
+  craftV2Capture,
+  standardBase64,
+} from "../adapters/gateway/decrypt-crypto-helpers.ts";
+import { b64Url } from "../adapters/gateway/helpers.ts";
 
 function capture(
   captureId: string,
@@ -57,6 +74,7 @@ Deno.test("only immutable non-replayable classes are cached", () => {
     const value of [
       "decrypt_failed",
       "consumer_source_unavailable",
+      "consumer_mime_unsupported",
       "consumer_failed",
       "consumer_spawn_denied",
       "unsupported",
@@ -258,4 +276,168 @@ Deno.test("replay key shape is reported without failing the scan", () => {
   const ready = replayKeyState(btoa("k".repeat(32)));
   assert.equal(ready.status, "ready");
   assert.equal(ready.bytes?.length, 32);
+});
+
+Deno.test("replay scanner preflights unsupported MIME without caching or invoking the consumer", async (t) => {
+  const key = goldenKey();
+  const root = await Deno.makeTempDir({
+    prefix: "gateway-replay-mime-",
+    dir: Deno.cwd(),
+  });
+  const consumer = root + "/consumer.sh";
+  const calls = root + "/consumer-calls";
+  const originalFetch = globalThis.fetch;
+  const originalEnv = Deno.env.get;
+  const originalLog = console.log;
+  await Deno.writeTextFile(
+    consumer,
+    `#!/bin/sh
+printf 'called\n' >> '${calls}'
+printf '%s\n' '{"version":1,"verdict":"unavailable","class":"synthetic_consumer"}'
+`,
+  );
+  await Deno.chmod(consumer, 0o700);
+  try {
+    const cases = [
+      {
+        name: "non-stream other",
+        stream: false,
+        mime: "other",
+        status: 200,
+        unsupported: true,
+      },
+      {
+        name: "default non-stream other",
+        stream: undefined,
+        mime: "other",
+        status: 200,
+        unsupported: true,
+      },
+      { name: "streamed other", stream: true, mime: "other", status: 200 },
+      {
+        name: "non-stream JSON",
+        stream: false,
+        mime: "application/json",
+        status: 200,
+      },
+      {
+        name: "non-stream SSE",
+        stream: false,
+        mime: "text/event-stream",
+        status: 200,
+      },
+      ...[204, 205, 304].map((status) => ({
+        name: `bodyless ${status}`,
+        stream: false,
+        mime: "other",
+        status,
+      })),
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      await t.step(testCase.name, async () => {
+        const stateDir = root + "/state-" + index;
+        const body = new TextEncoder().encode(
+          JSON.stringify({ model: "synthetic-model", stream: testCase.stream }),
+        );
+        const crafted = await craftV2Capture(key, {
+          body,
+          metadata: baseMetadata({
+            upstream: v2Upstream({
+              attempts: [v2Attempt({
+                status: testCase.status,
+                content_type: testCase.mime,
+                headers: {
+                  "content-type": testCase.mime === "other"
+                    ? "text/plain"
+                    : testCase.mime,
+                },
+                chunks_base64: testCase.status === 200 ? ["e30="] : [],
+              })],
+            }),
+          }),
+        });
+        const manifest = crafted.manifest;
+        let fetches = 0;
+        globalThis.fetch = () => {
+          fetches++;
+          return Promise.resolve(Response.json({
+            data: [{
+              manifest: {
+                version: 1,
+                capture_id: manifest.captureId,
+                fingerprint: manifest.fingerprint,
+                case_group_digest: manifest.caseGroupDigest,
+                captured_at_ms: manifest.capturedAt,
+                expires_at_ms: manifest.expiresAt,
+                algorithm: manifest.algorithm,
+                compression: manifest.compression,
+                iv: manifest.iv,
+                chunk_count: manifest.chunkCount,
+                ciphertext_bytes: manifest.ciphertextBytes,
+              },
+              chunks: [b64Url(crafted.ciphertext)],
+            }],
+            cursor: null,
+          }));
+        };
+        const environment: Record<string, string> = {
+          SENTINEL_GATEWAY_AUTH_JSON: JSON.stringify({
+            authorization: "Bearer synthetic",
+          }),
+          SENTINEL_REPLAY_KEY_B64: standardBase64(key),
+          GATEWAY_REPLAY_CONSUMER: consumer,
+          GATEWAY_REPLAY_NOW_MS: String(CAPTURED_AT_V2 + 1),
+          GATEWAY_REPLAY_STATE_DIR: stateDir,
+          RUNNER_TEMP: root,
+        };
+        Deno.env.get = (name) => environment[name];
+        let report: ReplayReportV1 | undefined;
+        console.log = (line) => {
+          report = JSON.parse(String(line));
+        };
+        for (let run = 0; run < 2; run++) {
+          await Deno.writeTextFile(calls, "");
+          await main();
+          assert.ok(report);
+          assert.equal(report.scanned, 1);
+          assert.equal(report.skipped_judged, 0);
+          const expectedCount = testCase.unsupported ? 0 : 1;
+          assert.equal(report.replayable, expectedCount);
+          assert.equal(report.replayed, expectedCount);
+          assert.deepEqual(
+            report.non_replayable,
+            testCase.unsupported ? { consumer_mime_unsupported: 1 } : {},
+          );
+          assert.deepEqual(
+            report.non_replayable_sample,
+            testCase.unsupported
+              ? [{
+                capture_id: manifest.captureId,
+                class: "consumer_mime_unsupported",
+              }]
+              : [],
+          );
+          assert.equal(
+            await Deno.readTextFile(calls),
+            testCase.unsupported ? "" : "called\n",
+          );
+          assert.deepEqual(
+            JSON.parse(await Deno.readTextFile(stateDir + "/state.json"))
+              .entries,
+            {},
+          );
+          assert.deepEqual(
+            report.results.map((result) => result.class),
+            testCase.unsupported ? [] : ["synthetic_consumer"],
+          );
+        }
+        assert.equal(fetches, 2);
+      });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    Deno.env.get = originalEnv;
+    console.log = originalLog;
+    await Deno.remove(root, { recursive: true });
+  }
 });

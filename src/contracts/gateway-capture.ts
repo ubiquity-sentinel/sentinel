@@ -3,7 +3,7 @@ export const GATEWAY_CAPTURE_METADATA_VERSION = 3;
 export const GATEWAY_CAPTURE_UPSTREAM_VERSION = 2;
 export const GATEWAY_CAPTURE_MAX_METADATA_BYTES = 8 * 1024 * 1024;
 export const GATEWAY_CAPTURE_MAX_UPSTREAM_BYTES = 4 * 1024 * 1024;
-export const GATEWAY_CAPTURE_MAX_UPSTREAM_CHUNKS = 4096;
+export const GATEWAY_CAPTURE_MAX_UPSTREAM_CHUNKS = 16_384;
 export const GATEWAY_CAPTURE_MAX_DOWNSTREAM_BYTES = 64 * 1024;
 export const GATEWAY_CAPTURE_MAX_TIMING_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -15,6 +15,8 @@ export const GATEWAY_CAPTURE_UPSTREAM_PROVIDERS = [
   "deepseek",
   "lithos",
   "openrouter",
+  "venice",
+  "claude_code",
 ] as const;
 export type GatewayCaptureProviderV2 =
   typeof GATEWAY_CAPTURE_UPSTREAM_PROVIDERS[number];

@@ -1,4 +1,8 @@
 import {
+  GATEWAY_CAPTURE_MAX_UPSTREAM_CHUNKS,
+  GATEWAY_CAPTURE_UPSTREAM_PROVIDERS,
+} from "../../contracts/gateway-capture.ts";
+import {
   isPlainObject,
   PROTOCOL_TYPES,
 } from "./sanitize-protocol-vocabulary.ts";
@@ -26,7 +30,7 @@ const MIN_ATTEMPTS = 1;
 /** Maximum attempts on a recorded upstream trace. */
 const MAX_ATTEMPTS = 8;
 /** Maximum aggregate chunk count across attempts. */
-const MAX_CHUNKS = 4096;
+const MAX_CHUNKS = GATEWAY_CAPTURE_MAX_UPSTREAM_CHUNKS;
 /** Maximum aggregate decoded byte count across attempts. */
 const MAX_BYTES = 4 * 1024 * 1024;
 /** Encoded-length bound of one base64 chunk before it is decoded. */
@@ -302,15 +306,10 @@ function transformAttempt(
   if (path.has(attempt)) failUpstream();
   path.add(attempt);
 
-  const provider = attempt.provider;
-  if (
-    provider !== "chatgpt_codex" && provider !== "surplus" &&
-    provider !== "metered" && provider !== "cerebras" &&
-    provider !== "deepseek" && provider !== "lithos" &&
-    provider !== "openrouter"
-  ) {
-    failUpstream();
-  }
+  const provider = GATEWAY_CAPTURE_UPSTREAM_PROVIDERS.find((value) =>
+    value === attempt.provider
+  );
+  if (provider === undefined) failUpstream();
   const status = attempt.status;
   if (
     status !== null &&

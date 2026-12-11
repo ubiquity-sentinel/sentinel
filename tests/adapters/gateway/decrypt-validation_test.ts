@@ -254,6 +254,8 @@ Deno.test("gateway decrypt: aggregate upstream bounds are enforced (at-max accep
     "8 attempts with truncation flag must be accepted",
   );
 
+  assert.equal(UPSTREAM_MAX_CHUNKS, 16_384);
+
   // At the chunk limit with 1-byte chunks: accepted.
   const chunkLimit = Array.from(
     { length: UPSTREAM_MAX_CHUNKS },
@@ -279,7 +281,7 @@ Deno.test("gateway decrypt: aggregate upstream bounds are enforced (at-max accep
   assert.equal(
     atMaxChunksResult.ok,
     true,
-    "256 chunks must be accepted",
+    "16,384 chunks must be accepted",
   );
 
   // Over the attempt limit: rejected.
@@ -370,4 +372,30 @@ Deno.test("gateway decrypt: aggregate upstream bounds are enforced (at-max accep
     "retained capture plaintext metadata is invalid",
     [overBytes.manifest.fingerprint],
   );
+});
+
+Deno.test("gateway decrypt: gateway providers venice and claude_code parse, unknown providers fail", async () => {
+  const keyBytes = goldenKey();
+  for (const provider of ["venice", "claude_code", "unknown_provider"]) {
+    const { ciphertext, manifest } = await craftV2Capture(keyBytes, {
+      body: v2Body(),
+      metadata: baseMetadata({
+        upstream: v2Upstream({ attempts: [v2Attempt({ provider })] }),
+      }),
+    });
+    const result = await decryptRetainedGatewayCapture(
+      makeArtifact(ciphertext, manifest, await sha256hex(ciphertext)),
+      keyBytes,
+    );
+    if (provider === "unknown_provider") {
+      expectStaticFailure(
+        result,
+        "invalid_plaintext",
+        "retained capture plaintext metadata is invalid",
+      );
+    } else {
+      assert.ok(result.ok, provider);
+      assert.equal(result.value.upstream.attempts[0].provider, provider);
+    }
+  }
 });
