@@ -648,10 +648,20 @@ function classifyDecryptedCapture(
   } catch {
     return { replayable: false, class: "request_body_not_utf8" };
   }
+  let stream: boolean;
   try {
-    JSON.parse(body);
+    stream = JSON.parse(body)?.stream === true;
   } catch {
     return { replayable: false, class: "request_body_not_json" };
+  }
+  if (
+    !stream &&
+    value.upstream.attempts.some((attempt) =>
+      attempt.content_type === "other" && attempt.status !== null &&
+      ![204, 205, 304].includes(attempt.status)
+    )
+  ) {
+    return { replayable: false, class: "consumer_mime_unsupported" };
   }
   return { replayable: true, value };
 }
@@ -799,7 +809,7 @@ async function classifyCaptures(
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const auth = parseAuthHeaders(
     env("SENTINEL_GATEWAY_AUTH_JSON") ?? "",
   );

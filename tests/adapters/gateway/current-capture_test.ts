@@ -268,7 +268,7 @@ Deno.test("authenticated current metadata refuses stale HMAC, wrong request dige
       [
         "unsupported provider",
         (value: typeof metadata) =>
-          value.upstream.attempts[0].provider = "claude_code",
+          value.upstream.attempts[0].provider = "unknown_provider",
         "invalid_plaintext",
       ],
       [

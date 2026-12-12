@@ -1220,3 +1220,49 @@ Deno.test("sanitize: deterministic results and source snapshot before the first 
     "sentinel-test-agent/1.0",
   );
 });
+
+Deno.test("sanitize: exactly 16,384 aggregate chunks are accepted and 16,385 are rejected", async () => {
+  for (const attemptCount of [1, 2]) {
+    const chunksPerAttempt = 16_384 / attemptCount;
+    const attempts = Array.from({ length: attemptCount }, () =>
+      makeAttempt({
+        status: 200,
+        content_type: "application/json",
+        chunks: [
+          ...Array<string>(chunksPerAttempt - 1).fill("IA=="),
+          b64(textBytes(JSON.stringify(CHAT_UPSTREAM))),
+        ],
+        terminal: "eof",
+      }));
+    const capture = makeCapture(textBytes(JSON.stringify(RESPONSES_REQUEST)), {
+      upstream: makeTrace(attempts),
+    });
+    const result = await sanitizeGatewayReplay(capture, POLICY);
+    assert.ok(
+      result.ok,
+      `${attemptCount} attempts at the aggregate chunk limit`,
+    );
+    attempts[0].chunks_base64 = [...attempts[0].chunks_base64, "IA=="];
+    attempts[0].chunk_times_ms = [...attempts[0].chunk_times_ms, 0];
+    await expectUnavailable(
+      makeCapture(capture.body, { upstream: makeTrace(attempts) }),
+    );
+  }
+});
+
+Deno.test("sanitize: gateway providers venice and claude_code preserve their identities", async () => {
+  for (const provider of ["venice", "claude_code"] as const) {
+    const capture = makeCapture(textBytes(JSON.stringify(RESPONSES_REQUEST)), {
+      upstream: makeTrace([makeAttempt({
+        provider,
+        status: 200,
+        content_type: "application/json",
+        chunks: [b64(textBytes(JSON.stringify(CHAT_UPSTREAM)))],
+        terminal: "eof",
+      })]),
+    });
+    const result = await sanitizeGatewayReplay(capture, POLICY);
+    assert.ok(result.ok, provider);
+    assert.equal(result.value.fixture.upstream.attempts[0].provider, provider);
+  }
+});
