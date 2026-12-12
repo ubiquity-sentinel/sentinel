@@ -22,13 +22,18 @@ const plan = () =>
     prompt: "Update README",
   })));
 
-Deno.test("public admission retries metadata and branch reads before dispatch", async () => {
+Deno.test("public admission uses the workflow token on every metadata and branch retry", async () => {
   const calls = new Map<string, number>();
   const delays: number[] = [];
+  const token = "fixture-workflow-token";
   const options = {
+    nativeToken: token,
     read: (url: string, init: RequestInit): Promise<Response> => {
       assert.equal(init.redirect, "error");
-      assert.equal(new Headers(init.headers).has("authorization"), false);
+      assert.equal(
+        new Headers(init.headers).get("authorization"),
+        `Bearer ${token}`,
+      );
       assert.equal(init.method, undefined);
       assert.ok(init.signal);
       const attempt = (calls.get(url) ?? 0) + 1;
@@ -47,6 +52,7 @@ Deno.test("public admission retries metadata and branch reads before dispatch", 
   };
   const pinned = await pinAgentJobsPlan(plan(), 100, options);
   assert.equal(pinned.createdAtMs, 100);
+  assert.ok(!JSON.stringify(pinned).includes(token));
   assert.deepEqual(
     pinned.cells.flatMap(({ jobs }) =>
       jobs.map(({ base, baseSha }) => ({
@@ -122,6 +128,78 @@ for (const [name, failure] of transientReads) {
   });
 }
 
+for (const [name, failure] of transientReads) {
+  Deno.test(`public admission distinguishes exhausted ${name} from a non-public target`, async () => {
+    for (const failBranch of [false, true]) {
+      let failures = 0;
+      const delays: number[] = [];
+      await assert.rejects(
+        pinAgentJobsPlan(plan(), 100, {
+          nativeToken: "fixture-workflow-token",
+          read: (url) => {
+            if (failBranch && !url.includes("/branches/")) {
+              return Promise.resolve(Response.json(metadata));
+            }
+            failures++;
+            return Promise.resolve(failure());
+          },
+          sleep: (ms) => {
+            delays.push(ms);
+            return Promise.resolve();
+          },
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          const path = `/repos/${repository}` +
+            (failBranch ? "/branches/work%2Fmain" : "");
+          assert.ok(
+            error.message.includes(`GET ${path} temporarily unavailable`),
+          );
+          assert.match(
+            error.message,
+            /after 4 attempts: (HTTP [0-9]+|no HTTP response)/,
+          );
+          assert.doesNotMatch(error.message, /not public|fixture-/);
+          return true;
+        },
+      );
+      assert.equal(failures, 4);
+      assert.deepEqual(delays, [500, 1000, 2000]);
+    }
+  });
+}
+
+Deno.test("public admission without a workflow token retains anonymous reads and explicit base pins", async () => {
+  const base = "feature/nested";
+  const urls: string[] = [];
+  const pinned = await pinAgentJobsPlan(
+    planAgentJobs([{
+      id: "explicit",
+      repository,
+      prompt: "Check fixture",
+      base,
+    }]),
+    100,
+    {
+      read: (url, init) => {
+        assert.equal(new Headers(init.headers).has("authorization"), false);
+        urls.push(url);
+        return Promise.resolve(Response.json(
+          url.includes("/branches/")
+            ? { name: base, commit: { sha } }
+            : metadata,
+        ));
+      },
+    },
+  );
+  assert.deepEqual(urls, [
+    `https://api.github.com/repos/${repository}`,
+    `https://api.github.com/repos/${repository}/branches/feature%2Fnested`,
+  ]);
+  assert.equal(pinned.cells[0].jobs[0].base, base);
+  assert.equal(pinned.cells[0].jobs[0].baseSha, sha);
+});
+
 Deno.test("public admission bounds failures, cancels bodies and reports safe HTTP evidence", async () => {
   const warnings: string[] = [];
   const warn = console.warn;
@@ -163,9 +241,16 @@ Deno.test("public admission bounds failures, cancels bodies and reports safe HTT
             return Promise.resolve();
           },
         }),
-        failBranch
-          ? /base is unavailable/
-          : /target is unavailable or not public/,
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          const path = `/repos/${repository}` +
+            (failBranch ? "/branches/work%2Fmain" : "");
+          assert.equal(
+            error.message,
+            `agent jobs GitHub GET ${path} temporarily unavailable after 4 attempts: HTTP 503, retry-after=2, x-ratelimit-remaining=0, x-ratelimit-reset=1800000000; retry the dispatch`,
+          );
+          return true;
+        },
       );
       assert.equal(failures, 4);
       assert.equal(cancellations, 4);
@@ -225,6 +310,7 @@ for (const [name, failure] of definitiveReads) {
     const delays: number[] = [];
     await assert.rejects(
       pinAgentJobsPlan(plan(), 100, {
+        nativeToken: "fixture-workflow-token",
         read: () => {
           reads++;
           return Promise.resolve(
@@ -356,8 +442,19 @@ Deno.test("admission diagnostics never echo response prose, thrown errors or uns
       }));
     };
     await assert.rejects(
-      readPublicAgentJobRepository(repository, read, wait),
-      /target is unavailable or not public/,
+      readPublicAgentJobRepository(repository, read, undefined, wait),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(
+          error.message,
+          /temporarily unavailable after 4 attempts: HTTP 403/,
+        );
+        assert.doesNotMatch(
+          error.message,
+          /fixture-|secondary rate limit|not public/,
+        );
+        return true;
+      },
     );
     assert.equal(calls, 4);
     assert.equal(warnings.length, 4);

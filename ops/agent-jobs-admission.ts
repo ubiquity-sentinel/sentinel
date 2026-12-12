@@ -112,29 +112,35 @@ export async function readAgentJobsGitHubObject(
         const value = response?.headers.get(name);
         return value && /^[0-9]{1,16}$/.test(value) ? [`${name}=${value}`] : [];
       });
+    const path = URL.canParse(url) ? new URL(url).pathname : "<invalid URL>";
+    const evidence = [outcome, ...hints].join(", ");
     console.warn(
-      `agent jobs GitHub ${body ? "POST" : "GET"} ${
-        URL.canParse(url) ? new URL(url).pathname : "<invalid URL>"
-      }: ${
-        [outcome, ...hints].join(", ")
-      }; attempt ${attempt}/${attempts}; transient=${transient}`,
+      `agent jobs GitHub ${
+        body ? "POST" : "GET"
+      } ${path}: ${evidence}; attempt ${attempt}/${attempts}; transient=${transient}`,
     );
-    if (!transient || attempt === attempts) return null;
+    if (!transient || body) return null;
+    if (attempt === attempts) {
+      throw new Error(
+        `agent jobs GitHub GET ${path} temporarily unavailable after ${attempts} attempts: ${evidence}; retry the dispatch`,
+      );
+    }
     await wait(GITHUB_READ_RETRY_MS * 2 ** (attempt - 1));
   }
   return null;
 }
 
-/** Require anonymous GitHub evidence on the exact requested repository. */
+/** Require public metadata on the exact target, even with a workflow token. */
 export async function readPublicAgentJobRepository(
   repository: string,
   read: AgentJobsGitHubRead = fetch,
+  nativeToken?: string,
   wait: (milliseconds: number) => Promise<void> = sleep,
-): Promise<{ defaultBranch: string }> {
+): Promise<{ defaultBranch: string; readToken?: string }> {
   const data = await readAgentJobsGitHubObject(
     agentJobRepositoryUrl(repository),
     read,
-    undefined,
+    nativeToken,
     undefined,
     wait,
   );
@@ -147,7 +153,7 @@ export async function readPublicAgentJobRepository(
     ) ||
     typeof data.default_branch !== "string" || !data.default_branch
   ) throw new Error("agent job target is unavailable or not public");
-  return { defaultBranch: data.default_branch };
+  return { defaultBranch: data.default_branch, readToken: nativeToken };
 }
 
 export type AuthorizePrivateAgentJobRepository = (
@@ -237,6 +243,7 @@ export async function readPrivateAgentJobRepository(
 }
 
 interface AgentJobsPinOptions {
+  nativeToken?: string;
   sleep?: (milliseconds: number) => Promise<void>;
   profile?: HostedControllerProfileV1;
   read?: AgentJobsGitHubRead;
@@ -252,6 +259,7 @@ export async function pinAgentJobsPlan(
   {
     profile = PUBLIC_CONTROLLER_PROFILE,
     read = fetch,
+    nativeToken,
     sleep: wait = sleep,
     authorizePrivateRepository,
     checkPrivateMinutes,
@@ -291,7 +299,7 @@ export async function pinAgentJobsPlan(
           authorizePrivateRepository,
           read,
         )
-        : readPublicAgentJobRepository(job.repository, read, wait);
+        : readPublicAgentJobRepository(job.repository, read, nativeToken, wait);
       repositories.set(repositoryKey, metadata);
     }
     const { defaultBranch, readToken } = await metadata;

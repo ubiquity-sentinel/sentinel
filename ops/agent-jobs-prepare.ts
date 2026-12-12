@@ -113,6 +113,7 @@ async function prepare() {
     );
     const admitted = await pinAgentJobsPlan(packed, started, {
       profile,
+      nativeToken,
       authorizePrivateRepository,
       checkPrivateMinutes: () =>
         requirePrivateAgentJobsMinutes(
@@ -169,7 +170,7 @@ async function prepare() {
             true,
             authorizePrivateRepository,
           )
-          : readPublicAgentJobRepository(repository)
+          : readPublicAgentJobRepository(repository, fetch, nativeToken)
       ),
     );
     plan = { branches };
