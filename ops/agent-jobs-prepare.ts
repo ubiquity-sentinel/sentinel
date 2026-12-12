@@ -109,6 +109,10 @@ async function prepare() {
         maxCells: dispatch?.maxCells || env("AGENT_JOBS_MAX_CELLS") ||
           undefined,
         profile,
+        // requireAgentJobOperatorWrite above verified this dispatch's User
+        // sender against the deployment's current write permission. A push
+        // inbox document has no such live check and stays untrusted.
+        trustedOperator: manual,
       },
     );
     const admitted = await pinAgentJobsPlan(packed, started, {

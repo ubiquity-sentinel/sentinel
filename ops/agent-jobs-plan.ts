@@ -111,7 +111,21 @@ export interface AgentJobsPlanV1 {
   schema: "sentinel.agent-jobs.plan/v1";
   /** First admission time used by the hosted review deadline. */
   createdAtMs?: number;
+  /**
+   * A workflow_dispatch request whose sender was verified as a User with
+   * write access to this deployment. It is set by the planner, never by a
+   * request document, and lets the publisher carry the operator's provenance
+   * through the same CI-executable-path gate as a trusted issue author.
+   */
+  trustedOperator?: boolean;
   cells: AgentJobsCellV1[];
+}
+
+/** Publication provenance of one planned cell: trusted only for a verified operator. */
+export function agentJobPlanTrust(
+  plan: Pick<AgentJobsPlanV1, "trustedOperator">,
+): "trusted" | "unavailable" {
+  return plan.trustedOperator === true ? "trusted" : "unavailable";
 }
 
 function fail(message: string): never {
@@ -267,6 +281,7 @@ export function planAgentJobs(
     agentsPerCell?: unknown;
     maxCells?: unknown;
     profile?: HostedControllerProfileV1;
+    trustedOperator?: boolean;
   } = {},
 ): AgentJobsPlanV1 {
   const body = requestBody(request);
@@ -348,7 +363,11 @@ export function planAgentJobs(
       });
     }
   }
-  return { schema: "sentinel.agent-jobs.plan/v1", cells };
+  return {
+    schema: "sentinel.agent-jobs.plan/v1",
+    ...(overrides.trustedOperator === true ? { trustedOperator: true } : {}),
+    cells,
+  };
 }
 
 /** Merge several request documents (push-triggered inbox files) into one. */

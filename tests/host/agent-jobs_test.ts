@@ -18,6 +18,7 @@ import {
 } from "../../ops/agent-jobs-cell.ts";
 import { gitOk } from "../../ops/agent-jobs-git.ts";
 import {
+  agentJobPlanTrust,
   type AgentJobsPlanV1,
   type AgentJobV1,
   mergeAgentJobRequests,
@@ -138,6 +139,29 @@ Deno.test("agent jobs plan refuses invalid requests", () => {
     maxCells: 2,
   });
   refuse([job("x")], /maxCells/, { maxCells: 257 });
+});
+
+Deno.test("only a verified manual operator plan carries workflow publication trust", () => {
+  assert.equal(agentJobPlanTrust(planAgentJobs([job("x")])), "unavailable");
+  assert.equal(
+    agentJobPlanTrust(planAgentJobs([job("x")], { trustedOperator: true })),
+    "trusted",
+  );
+  assert.throws(
+    () =>
+      planAgentJobs({
+        jobs: [job("x")],
+        trustedOperator: true,
+      }),
+    /unknown request field/,
+  );
+  assert.throws(
+    () =>
+      planAgentJobs([
+        job("x", "ubiquity/a", { trustedOperator: true }),
+      ]),
+    /unknown job field/,
+  );
 });
 
 Deno.test("agent jobs plan persists supported reasoning efforts and defaults to max", () => {
