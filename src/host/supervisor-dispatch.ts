@@ -66,7 +66,10 @@ import {
   type HttpResponseV1,
   type HttpTransportV1,
 } from "../github/http.ts";
-import { dispatchFollowedSupervisor } from "./hosted-runtime-follow-dispatch.ts";
+import {
+  dispatchFollowedSupervisor,
+  type FollowDispatchAcknowledgement,
+} from "./hosted-runtime-follow-dispatch.ts";
 import { supervisorDispatchBackoff } from "./supervisor-dispatch-backoff.ts";
 import {
   defaultListPause,
@@ -298,7 +301,7 @@ export async function runSupervisorDispatch(
     ? await dispatchSupervisor(deps)
     : await dispatchFollowedSupervisor(
       { ...deps, ...deps.follow, observedActiveRunIds },
-      () => dispatchSupervisor(deps),
+      () => dispatchSupervisor(deps, true),
     );
   const didDispatch = dispatched.valid &&
     !("skipped" in dispatched && dispatched.skipped);
@@ -715,10 +718,11 @@ function cancelRefusalReason(status: number): string {
   return `http_${status}`;
 }
 
-/** The existing fixed-ref dispatch, unchanged in identity and credential. */
+/** The fixed-ref dispatch; the follow guard opts into response run details. */
 async function dispatchSupervisor(
   deps: SupervisorDispatchDepsV1,
-): Promise<DecodedV1<number>> {
+  withRunDetails = false,
+): Promise<FollowDispatchAcknowledgement> {
   let response: HttpResponseV1;
   try {
     response = await deps.http(
@@ -726,16 +730,48 @@ async function dispatchSupervisor(
         deps.token,
         "POST",
         apiUrl(DISPATCH_PATH),
-        JSON.stringify({ ref: SUPERVISOR_REF }),
+        JSON.stringify(
+          withRunDetails
+            ? { ref: SUPERVISOR_REF, return_run_details: true }
+            : { ref: SUPERVISOR_REF },
+        ),
       ),
     );
   } catch {
-    return refused("transport_error");
+    return {
+      valid: false,
+      reason: "transport_error",
+      mayHaveDispatched: true,
+    };
+  }
+  if (!withRunDetails) {
+    if (response.status >= 200 && response.status < 300) {
+      return { valid: true, value: response.status };
+    }
+    return { valid: false, reason: `http_${response.status}` };
+  }
+  if (response.status === 200) {
+    let value: unknown;
+    try {
+      value = JSON.parse(response.bodyText) as unknown;
+    } catch {
+      return refused("dispatch_ack_malformed");
+    }
+    const runId = isRecord(value) ? value["workflow_run_id"] : undefined;
+    if (
+      typeof runId !== "number" || !Number.isSafeInteger(runId) || runId <= 0
+    ) {
+      return refused("dispatch_ack_malformed");
+    }
+    return { valid: true, value: response.status, runId };
+  }
+  if (response.status === 204) {
+    return { valid: true, value: response.status };
   }
   if (response.status >= 200 && response.status < 300) {
-    return accepted(response.status);
+    return refused("dispatch_ack_status");
   }
-  return refused(`http_${response.status}`);
+  return { valid: false, reason: `http_${response.status}` };
 }
 
 function decodePage<T>(

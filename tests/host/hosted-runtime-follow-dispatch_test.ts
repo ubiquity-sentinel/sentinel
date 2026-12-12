@@ -231,6 +231,105 @@ Deno.test("follow dispatcher reconciles a lost dispatch acknowledgement without 
   assert.equal(api.dispatches, 1);
 });
 
+Deno.test("follow dispatcher verifies the acknowledged run when the filtered listing is delayed", async () => {
+  const api = new FollowFake();
+  let filteredListings = 0;
+  api.intercept = (_request, url) => {
+    if (
+      url.pathname.endsWith("/actions/workflows/supervisor.yml/runs") &&
+      url.searchParams.get("event") === "workflow_dispatch"
+    ) {
+      filteredListings++;
+      return response({ total_count: 0, workflow_runs: [] });
+    }
+    return undefined;
+  };
+
+  const { result, logs } = await dispatch(api);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.dispatched, true);
+  assert.equal(api.dispatches, 1);
+  assert.ok(filteredListings >= 2);
+  assert.ok(
+    logs.some((line) =>
+      line.decision === "verified" && line.runId === 900 &&
+      line.runAttempt === 1
+    ),
+  );
+});
+
+Deno.test("follow dispatcher fails a malformed detailed acknowledgement even when a matching run is listed", async () => {
+  const api = new FollowFake();
+  api.dispatch = "malformed";
+
+  const { result, logs } = await dispatch(api);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.dispatched, false);
+  assert.equal(api.dispatches, 1);
+  assert.ok(
+    api.supervisorRuns.some((run) => run.id === 900 && run.head_sha === L),
+  );
+  assert.ok(
+    logs.some((line) =>
+      line.decision === "failed" && line.reason === "dispatch_ack_malformed"
+    ),
+  );
+});
+
+Deno.test("follow dispatcher fails an unexpected successful dispatch status", async () => {
+  const api = new FollowFake();
+  api.dispatch = "unexpected_status";
+
+  const { result, logs } = await dispatch(api);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.dispatched, false);
+  assert.equal(api.dispatches, 1);
+  assert.ok(
+    logs.some((line) =>
+      line.decision === "failed" && line.reason === "dispatch_ack_status"
+    ),
+  );
+});
+
+Deno.test("follow dispatcher rejects an acknowledged run already present in the baseline", async () => {
+  const api = new FollowFake();
+  api.supervisorRuns = [supervisorRun(L, 900, {
+    status: "completed",
+    conclusion: "success",
+  })];
+  api.dispatch = "replayed";
+
+  const { result, logs } = await dispatch(api);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.dispatched, false);
+  assert.equal(api.dispatches, 1);
+  assert.ok(
+    logs.some((line) =>
+      line.decision === "failed" && line.reason === "dispatch_identity_replayed"
+    ),
+  );
+});
+
+Deno.test("follow dispatcher rejects mismatched native attempt metadata for the acknowledged run", async () => {
+  const api = new FollowFake();
+  api.intercept = (_request, url) => {
+    if (url.pathname.endsWith("/actions/runs/900/attempts/1")) {
+      return response(supervisorRun(L, 901));
+    }
+    return undefined;
+  };
+
+  const { result, logs } = await dispatch(api);
+  assert.equal(result.exitCode, 1);
+  assert.equal(api.dispatches, 1);
+  assert.ok(
+    logs.some((line) =>
+      line.decision === "failed" &&
+      line.reason === "dispatch_identity_mismatch"
+    ),
+  );
+});
+
 Deno.test("follow dispatcher fails an unobserved dispatch after bounded injected propagation polls", async () => {
   const api = new FollowFake();
   api.dispatch = "invisible";

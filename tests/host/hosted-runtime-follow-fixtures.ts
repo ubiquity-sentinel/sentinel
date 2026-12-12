@@ -293,8 +293,15 @@ export class FollowFake {
   requests: HttpRequestV1[] = [];
   journals: HostedRuntimeFollowJournal[] = [];
   mutation: "normal" | "conflict" | "lost" | "mismatch" = "normal";
-  dispatch: "normal" | "lost" | "invisible" | "wrong_sha" | "ambiguous" =
-    "normal";
+  dispatch:
+    | "normal"
+    | "lost"
+    | "invisible"
+    | "wrong_sha"
+    | "ambiguous"
+    | "malformed"
+    | "unexpected_status"
+    | "replayed" = "normal";
   intercept?: (request: HttpRequestV1, url: URL) => HttpResponseV1 | undefined;
   treeTruncated = false;
   /** Injected retry pauses (ms); each advances the fake clock, never waits. */
@@ -365,17 +372,31 @@ export class FollowFake {
       this.dispatchCalls++;
       assert.deepEqual(JSON.parse(request.body!), {
         ref: "sentinel-supervisor",
+        return_run_details: true,
       });
-      if (this.dispatch !== "invisible") {
+      if (this.dispatch === "ambiguous") {
+        this.supervisorRuns.push(
+          supervisorRun(this.launcher, 900),
+          supervisorRun(this.launcher, 901),
+        );
+      } else if (
+        this.dispatch !== "invisible" && this.dispatch !== "replayed"
+      ) {
         this.supervisorRuns.push(
           supervisorRun(this.dispatch === "wrong_sha" ? D : this.launcher, 900),
         );
-        if (this.dispatch === "ambiguous") {
-          this.supervisorRuns.push(supervisorRun(this.launcher, 901));
-        }
       }
       if (this.dispatch === "lost") throw new Error("lost dispatch response");
-      return response(null, 204);
+      if (this.dispatch === "invisible" || this.dispatch === "ambiguous") {
+        return response(null, 204);
+      }
+      if (this.dispatch === "malformed") {
+        return response({ workflow_run_id: "900" }, 200);
+      }
+      if (this.dispatch === "unexpected_status") {
+        return response({ workflow_run_id: 900 }, 202);
+      }
+      return response({ workflow_run_id: 900 }, 200);
     }
     if (request.method !== "GET") {
       throw new Error(`unexpected fake mutation ${path}`);
