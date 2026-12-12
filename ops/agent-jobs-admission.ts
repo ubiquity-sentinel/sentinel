@@ -7,10 +7,16 @@ import {
   isHostedControllerDeploymentSlugV1,
   PUBLIC_CONTROLLER_PROFILE,
 } from "../src/contracts/hosted-controller-deployment.ts";
+import { transientTargetReadV1 } from "../src/host/target-read-observer.ts";
 import type { AgentJobsPlanV1, AgentJobV1 } from "./agent-jobs-plan.ts";
 
 export const AGENT_JOB_SHA = /^[0-9a-f]{40}$/;
 export const AGENT_JOB_BASE_REF = "refs/heads/sentinel-base";
+
+const GITHUB_READ_ATTEMPTS = 4;
+const GITHUB_READ_RETRY_MS = 500;
+const sleep = (milliseconds: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export type AgentJobsGitHubRead = (
   url: string,
@@ -43,46 +49,94 @@ export function agentJobBaseBundlePath(
   return `bases/${owner}/${name}/${baseSha}.bundle`;
 }
 
+/** Retry only idempotent reads; never replay an ambiguous POST. */
 export async function readAgentJobsGitHubObject(
   url: string,
   read: AgentJobsGitHubRead,
   token?: string,
   body?: Record<string, unknown>,
+  wait: (milliseconds: number) => Promise<void> = sleep,
 ): Promise<Record<string, unknown> | null> {
-  try {
-    const response = await read(url, {
-      redirect: "error",
-      headers: {
-        accept: "application/vnd.github+json",
-        "user-agent": "sentinel-agent-jobs",
-        "x-github-api-version": "2022-11-28",
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok || response.redirected) {
-      await response.body?.cancel();
-      return null;
+  const attempts = body ? 1 : GITHUB_READ_ATTEMPTS;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let response: Response | null = null;
+    try {
+      response = await read(url, {
+        redirect: "error",
+        headers: {
+          accept: "application/vnd.github+json",
+          "user-agent": "sentinel-agent-jobs",
+          "x-github-api-version": "2022-11-28",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      // Network failures and timeouts can clear on a subsequent GET.
     }
-    const data: unknown = await response.json();
-    return typeof data === "object" && data !== null && !Array.isArray(data)
-      ? data as Record<string, unknown>
-      : null;
-  } catch {
-    return null;
+    let transient = response === null;
+    let outcome = response ? `HTTP ${response.status}` : "no HTTP response";
+    if (response?.ok && !response.redirected) {
+      let data: unknown;
+      try {
+        data = await response.json();
+      } catch (error) {
+        // A broken response stream can recover; invalid JSON cannot.
+        transient = !(error instanceof SyntaxError);
+      }
+      if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+        return data as Record<string, unknown>;
+      }
+      outcome += transient
+        ? ", unreadable response body"
+        : ", invalid JSON object";
+    } else if (response && !response.redirected) {
+      const bodyText = response.status === 403
+        ? await response.text().catch(() => "")
+        : "";
+      transient = await transientTargetReadV1({
+        status: response.status,
+        headers: response.headers,
+        bodyText,
+      }, Date.now());
+    }
+    if (response && !response.bodyUsed) {
+      await response.body?.cancel().catch(() => {});
+    }
+    if (response?.redirected) outcome += ", redirected response";
+    // Never log response bodies, credentials, arbitrary headers or thrown errors.
+    const hints = ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"]
+      .flatMap((name) => {
+        const value = response?.headers.get(name);
+        return value && /^[0-9]{1,16}$/.test(value) ? [`${name}=${value}`] : [];
+      });
+    console.warn(
+      `agent jobs GitHub ${body ? "POST" : "GET"} ${
+        URL.canParse(url) ? new URL(url).pathname : "<invalid URL>"
+      }: ${
+        [outcome, ...hints].join(", ")
+      }; attempt ${attempt}/${attempts}; transient=${transient}`,
+    );
+    if (!transient || attempt === attempts) return null;
+    await wait(GITHUB_READ_RETRY_MS * 2 ** (attempt - 1));
   }
+  return null;
 }
 
 /** Require anonymous GitHub evidence on the exact requested repository. */
 export async function readPublicAgentJobRepository(
   repository: string,
   read: AgentJobsGitHubRead = fetch,
+  wait: (milliseconds: number) => Promise<void> = sleep,
 ): Promise<{ defaultBranch: string }> {
   const data = await readAgentJobsGitHubObject(
     agentJobRepositoryUrl(repository),
     read,
+    undefined,
+    undefined,
+    wait,
   );
   if (
     !data ||
@@ -183,6 +237,7 @@ export async function readPrivateAgentJobRepository(
 }
 
 interface AgentJobsPinOptions {
+  sleep?: (milliseconds: number) => Promise<void>;
   profile?: HostedControllerProfileV1;
   read?: AgentJobsGitHubRead;
   authorizePrivateRepository?: AuthorizePrivateAgentJobRepository;
@@ -197,6 +252,7 @@ export async function pinAgentJobsPlan(
   {
     profile = PUBLIC_CONTROLLER_PROFILE,
     read = fetch,
+    sleep: wait = sleep,
     authorizePrivateRepository,
     checkPrivateMinutes,
     stagePrivateBase,
@@ -235,7 +291,7 @@ export async function pinAgentJobsPlan(
           authorizePrivateRepository,
           read,
         )
-        : readPublicAgentJobRepository(job.repository, read);
+        : readPublicAgentJobRepository(job.repository, read, wait);
       repositories.set(repositoryKey, metadata);
     }
     const { defaultBranch, readToken } = await metadata;
@@ -249,6 +305,8 @@ export async function pinAgentJobsPlan(
             encodeURIComponent(base),
           read,
           readToken,
+          undefined,
+          wait,
         );
         const commit = body?.commit as { sha?: unknown } | undefined;
         if (
