@@ -1,7 +1,8 @@
 /**
- * The private deployment needs no repository variable and two repository
- * secrets (owner, 2026-11-23: "no secrets it's too god damn complicated just
- * hard code in the behavior we need"; docs/DECISIONS.md). Every `vars.*` and
+ * The private deployment needs one optional budget variable and two
+ * repository secrets (owner, 2026-11-23: "no secrets it's too god damn
+ * complicated just hard code in the behavior we need"; extended by the
+ * 2026-12-10 dollar budget, docs/DECISIONS.md). Every `vars.*` and
  * `secrets.*` that a job able to run on the private repository reads is
  * listed here with its ABSENT value: what GitHub substitutes when the
  * variable or secret does not exist (an empty string, or the expression's
@@ -57,8 +58,8 @@ const ABSENT_VARIABLES: Readonly<Record<string, string | string[]>> = {
   SENTINEL_AGENT_JOBS_MAX_CELLS: "",
   SENTINEL_AGENT_JOBS_ENVIRONMENT: "sentinel-supervisor",
   SENTINEL_AGENT_JOBS_CODEX_VERSION: "latest",
-  // The default is the current Free plan without paid overage.
-  SENTINEL_PRIVATE_PAID_ACTIONS_OVERAGE: "",
+  // Unset uses the committed $12 GitHub Free credit default.
+  SENTINEL_PRIVATE_ACTIONS_BUDGET_USD: "",
   SENTINEL_PRIVATE_GATE_ENROLLMENT: "",
 };
 
@@ -157,6 +158,8 @@ Deno.test("private zero config: pacing uses the GitHub token and repository iden
   assert.deepEqual(guard?.env, {
     GH_TOKEN: "${{ github.token }}",
     GH_REPO: "${{ github.repository }}",
+    SENTINEL_PRIVATE_ACTIONS_BUDGET_USD:
+      "${{ vars.SENTINEL_PRIVATE_ACTIONS_BUDGET_USD }}",
     SENTINEL_PRIVATE_GATE_ENROLLMENT:
       "${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT }}",
     SENTINEL_SUPERVISOR_APP_PRIVATE_KEY:

@@ -86,10 +86,11 @@ async function promptFor(
 }
 
 Deno.test("unenrolled native correction prompts preserve the full baseline bytes", async (t) => {
-  // SHA-256 of captured thread and turn text for the same requests at b985393abc.
+  // SHA-256 of captured thread and turn text for the same requests after the
+  // 2026-12-10 private Actions rate table became a protected self path.
   const baseline = [
-    "f7638faabc1898e079b602d7ecb178ec003468de9a8033ee282d4682e63cc869",
-    "41fe0f401ef25b4e9bba97f0090b316521645695565eebaf517d191acb78fa0f",
+    "2fd5d96314532c23fe7dd3ef423a275fdfd7f50478516c7640bd81c7d3d6d923",
+    "2fec892e6285325ccc081750f72b08b7986bffe521d5696ae2da1f8833996ae3",
     "5e2f76eefd54cd330c0c74412a9da97810f51d86f2f36f5aa3552ff6a571b109",
   ];
   for (const [index, { repository }] of CONFIGS.entries()) {

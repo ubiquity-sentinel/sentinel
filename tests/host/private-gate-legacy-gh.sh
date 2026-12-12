@@ -9,6 +9,9 @@ else
 fi
 printf '%s\n' "native" >> "$root/minutes-calls"
 case "$*" in
+  *'/settings/billing/usage'*)
+    if [[ -f "$root/hold" ]]; then gross=12.000000; else gross=0.030000; fi
+    printf '%s\n' "[{\"usageItems\":[{\"product\":\"actions\",\"sku\":\"Actions Linux\",\"grossAmount\":\"$gross\"}]}]";;
   *'/actions/workflows/supervisor.yml/runs?status='*) printf '0\n';;
   *'/check-runs?check_name=test-local'*) printf 'green\n';;
   "workflow run supervisor.yml --repo $GH_REPO --ref sentinel-supervisor")

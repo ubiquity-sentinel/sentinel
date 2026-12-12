@@ -25,8 +25,8 @@ import {
 } from "./agent-jobs-intake.ts";
 import { requireInstalledAgentJobsLauncher } from "./agent-jobs-launcher.ts";
 import {
-  readPrivateActionsMinutes,
-  requirePrivateAgentJobsMinutes,
+  readPrivateActionsSpendMicros,
+  requirePrivateAgentJobsBudget,
 } from "./agent-jobs-minutes.ts";
 import { mergeAgentJobRequests, planAgentJobs } from "./agent-jobs-plan.ts";
 import { readEnrolledPrivateGateMinutes } from "./private-gate-minutes-main.ts";
@@ -34,6 +34,13 @@ import { readEnrolledPrivateGateMinutes } from "./private-gate-minutes-main.ts";
 async function prepare() {
   const started = Date.now();
   const env = (name: string) => Deno.env.get(name) ?? "";
+  const optionalEnv = (name: string) => {
+    const permission = Deno.permissions.querySync({
+      name: "env",
+      variable: name,
+    });
+    return permission.state === "granted" ? Deno.env.get(name) : undefined;
+  };
   const [kind] = Deno.args;
   if (kind !== "inbox" && kind !== "cleanup") {
     throw new Error("unknown agent jobs request lane");
@@ -115,11 +122,12 @@ async function prepare() {
       profile,
       authorizePrivateRepository,
       checkPrivateMinutes: () =>
-        requirePrivateAgentJobsMinutes(
+        requirePrivateAgentJobsBudget(
           packed,
-          env("AGENT_JOBS_PRIVATE_PAID_OVERAGE"),
+          optionalEnv("AGENT_JOBS_PRIVATE_ACTIONS_BUDGET_USD") ??
+            optionalEnv("AGENT_JOBS_PRIVATE_PAID_OVERAGE"),
           () =>
-            readPrivateActionsMinutes(
+            readPrivateActionsSpendMicros(
               profile.repository,
               nativeToken,
               started,

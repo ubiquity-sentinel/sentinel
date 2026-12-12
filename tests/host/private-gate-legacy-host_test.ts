@@ -79,6 +79,10 @@ async function revisionFixture(work: string, repository: string) {
     "ops/private-actions-minutes.sh",
     launcher + "/ops/private-actions-minutes.sh",
   );
+  await Deno.copyFile(
+    "ops/private-actions-rates.json",
+    launcher + "/ops/private-actions-rates.json",
+  );
   await Deno.mkdir(launcher + "/src/host", { recursive: true });
   await Deno.copyFile(
     "tests/host/private-gate-legacy-runtime-child.ts",
@@ -330,7 +334,7 @@ for (const { repository, role } of HOSTED_CONTROLLER_PROFILES) {
             assert.equal(absent.err, "");
             assert.match(
               absent.out,
-              /used=9 allowance=\d+ decision=dispatch\nfixture supervisor dispatch\n$/,
+              /used=\$0\.030000 budget=\$12 allowance=\$[0-9.]+ decision=dispatch\nfixture supervisor dispatch\n$/,
             );
           });
         }

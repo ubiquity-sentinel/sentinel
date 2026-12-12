@@ -7397,3 +7397,6 @@ To roll this back, disable the private on-demand workflows, revert the feature t
 ## Replay (2026-12-07)
 
 [Owner exception](daily-gateway-failures.md#captured-payload-replay).
+
+## 2026-12-10: budget
+[d](actions-budget.md)

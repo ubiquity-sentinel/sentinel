@@ -171,7 +171,7 @@ for (const { repository, role } of HOSTED_CONTROLLER_PROFILES) {
               assert.equal(result.code, 1);
               assert.match(
                 stderr,
-                /private Actions minutes are insufficient: used=2006.+requested=2/,
+                /private Actions budget is insufficient: used=\$12\.000000.+requested=\$0\.010000/,
               );
               await command("bash", [
                 "-c",
@@ -208,7 +208,7 @@ for (const { repository, role } of HOSTED_CONTROLLER_PROFILES) {
             [work + "/minutes-calls"],
             work,
           );
-          assert.equal(calls, "native\n".repeat(7 * trials.length));
+          assert.equal(calls, "native\n".repeat(trials.length));
         } else {
           await command("bash", ["-c", "test ! -e minutes-calls"], work);
         }

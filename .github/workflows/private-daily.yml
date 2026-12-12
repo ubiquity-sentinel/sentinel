@@ -1,8 +1,7 @@
-# Private deployment only (ubiquity-sentinel-private/sentinel, GitHub Free:
-# 2,000 Actions minutes a month, spending limit $0). Check every six hours
-# for a supervisor dispatch within the accrued UTC monthly allowance.
-# The public deployment skips this job (no runner, 0 billed minutes).
-# A guard refusal ends green with one log line.
+# Private deployment only (ubiquity-sentinel-private/sentinel). Check every
+# six hours for a supervisor dispatch within the operator's accrued monthly
+# Actions budget in dollars. The public deployment skips this job (no runner,
+# 0 billed minutes). A guard refusal ends green with one log line.
 name: sentinel-private-daily
 
 on:
@@ -50,32 +49,34 @@ jobs:
             exit 1
           fi
       # Dispatch only when there is no active supervisor, the launcher's own
-      # test-local is green and the month-to-date estimate is below allowance.
-      - name: Start a supervisor cycle within the accrued allowance
+      # test-local is green and the month-to-date dollar spend is below the
+      # pro-rated operator budget.
+      - name: Start a supervisor cycle within the accrued dollar budget
         if: steps.binding.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SENTINEL_PRIVATE_ACTIONS_BUDGET_USD: ${{ vars.SENTINEL_PRIVATE_ACTIONS_BUDGET_USD }}
           SENTINEL_PRIVATE_GATE_ENROLLMENT: ${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT }}
           SENTINEL_SUPERVISOR_APP_PRIVATE_KEY: ${{ vars.SENTINEL_PRIVATE_GATE_ENROLLMENT != '' && secrets.SENTINEL_SUPERVISOR_APP_PRIVATE_KEY || '' }}
         # Every listing is captured before it is used, and a failed read (an
         # HTTP error with or without a body, a timeout, a failed later page)
-        # or a non-numeric answer ends the check green with one line.
+        # or a non-decimal answer ends the check green with one line.
         run: |
           set -euo pipefail
           none() {
             echo "no cycle: $1"
             exit 0
           }
-          number() {
-            [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]] || none "unreadable $2"
+          decimal() {
+            [[ "$1" =~ ^(0|[1-9][0-9]*)\.[0-9]{6}$ ]] || none "unreadable $2"
           }
           require_idle_supervisor() {
             local status active
             # Read queued first to catch runs transitioning to in_progress.
             for status in queued in_progress; do
               active=$(gh api "repos/$GH_REPO/actions/workflows/supervisor.yml/runs?status=$status&per_page=1" --jq .total_count 2>/dev/null) || none "$status supervisor runs are unreadable"
-              number "$active" "$status supervisor run count"
+              [[ "$active" =~ ^(0|[1-9][0-9]*)$ ]] || none "unreadable $status supervisor run count"
               if [ "$active" != 0 ]; then
                 none "a supervisor run is $status"
               fi
@@ -85,10 +86,10 @@ jobs:
           [[ "$today" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]] || none "the UTC date is unreadable"
           month="${today%-*}-01"
           day="${today##*-}"
-          allowance=$((60 * 10#$day))
-          if [ "$allowance" -gt 1800 ]; then
-            allowance=1800
-          fi
+          budget="${SENTINEL_PRIVATE_ACTIONS_BUDGET_USD:-12}"
+          [[ "$budget" =~ ^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$ ]] || none "the monthly Actions budget is unreadable"
+          days=$(date -u -d "$month +1 month -1 day" +%d 2>/dev/null) || none "the month length is unreadable"
+          allowance=$(awk -v budget="$budget" -v day="$day" -v days="$days" 'BEGIN { value = budget * day / days; if (value > budget) value = budget; printf "%.6f", value }')
           require_idle_supervisor
           launcher=$(git rev-parse HEAD)
           ci=$(gh api "repos/$GH_REPO/commits/$launcher/check-runs?check_name=test-local&filter=latest&per_page=100" --jq '[.check_runs[] | select(.app.slug == "github-actions")] | if length > 0 and all(.status == "completed" and .conclusion == "success") then "green" else "not_green" end' 2>/dev/null) || none "the launcher's checks are unreadable"
@@ -96,12 +97,12 @@ jobs:
             none "launcher $launcher has no green test-local yet (running, red or absent)"
           fi
           used=$(bash ops/private-actions-minutes.sh "$month" 2>&1) || none "${used%%$'\n'*}"
-          number "$used" 'month-to-date estimated minutes'
-          budget="month-to-date billed minutes (estimate): used=$used allowance=$allowance"
-          if [ "$used" -ge "$allowance" ]; then
-            none "$budget decision=hold"
+          decimal "$used" 'month-to-date Actions spend'
+          budget_line="month-to-date Actions spend: used=\$$used budget=\$$budget allowance=\$$allowance"
+          if awk -v used="$used" -v allowance="$allowance" 'BEGIN { exit !(used >= allowance) }'; then
+            none "$budget_line decision=hold"
           fi
           # Billing listings can take time. Recheck before dispatch.
           require_idle_supervisor
-          echo "$budget decision=dispatch"
+          echo "$budget_line decision=dispatch"
           gh workflow run supervisor.yml --repo "$GH_REPO" --ref sentinel-supervisor

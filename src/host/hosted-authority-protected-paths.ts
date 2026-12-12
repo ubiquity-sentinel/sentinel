@@ -76,6 +76,7 @@ export const HOSTED_AUTHORITY_PROTECTED_PATHS: readonly string[] = Object
     "ops/agent-jobs-intake.ts",
     "ops/agent-jobs-launcher.ts",
     "ops/agent-jobs-minutes.ts",
+    "ops/private-actions-rates.json",
     "ops/agent-jobs-native-review.ts",
     "ops/agent-jobs-plan.ts",
     "ops/agent-jobs-prepare.ts",
