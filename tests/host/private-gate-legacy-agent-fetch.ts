@@ -105,7 +105,10 @@ globalThis.fetch = (input, init) => {
       });
     });
   } else if (url.pathname === `/repos/${target}`) {
-    assert.equal(auth, role === "private" ? `Bearer ${readToken}` : null);
+    assert.equal(
+      auth,
+      `Bearer ${role === "private" ? readToken : nativeToken}`,
+    );
     body = {
       full_name: target,
       default_branch: "main",
@@ -113,7 +116,10 @@ globalThis.fetch = (input, init) => {
       private: role === "private",
     };
   } else if (url.pathname === `/repos/${target}/branches/main`) {
-    assert.equal(auth, role === "private" ? `Bearer ${readToken}` : null);
+    assert.equal(
+      auth,
+      `Bearer ${role === "private" ? readToken : nativeToken}`,
+    );
     body = { name: "main", commit: { sha: Deno.env.get("GITHUB_SHA") } };
   } else {
     throw new Error(
